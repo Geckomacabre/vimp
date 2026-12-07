@@ -97,6 +97,11 @@ default resources end to end with two and three clients (`tests/resources.rs`), 
 | `combat` | 1 | other players' weapon in hand, aiming and shots are sent and shown |
 | `friendly_fire` | 1 | your hits on other players (and on cars/peds they own) are sent to them; theirs are applied to you |
 | `max_shots_per_s` | 20 | most of your shots sent a second |
+| `population` | 1 | population sync: players near each other see the same ambient peds and traffic |
+| `population_priority` | 1 | who runs the shared population (highest near, then lowest id); 0 on a slow PC |
+| `population_radius`, `population_peds`, `population_vehicles` | 110, 20, 12 | shared within this distance of the other players, at most this many |
+| `population_cleanup` | 1 | showing another player's population removes your game's own ambient peds/cars near you |
+| `cull_range` | 400 | others' entities further than this are not made in your game (0: all) |
 
 Every key can be set by an environment variable `VIMP_<KEY>` (`VIMP_NAME`, `VIMP_PORT`,
 `VIMP_JOIN`, `VIMP_HOST`...), over the file; `VIMP_INI` points at another ini file.
@@ -104,7 +109,8 @@ Every key can be set by an environment variable `VIMP_<KEY>` (`VIMP_NAME`, `VIMP
 ### server.cfg
 
 FiveM's console syntax: `endpoint_add_udp`, `sv_hostname`, `sv_maxclients`, `sv_password`
-(vimp's), `sv_friendlyFire 0|1` (vimp's; default 1), `rcon_password`, `sv_rendezvous` (vimp's), `set`/`sets`/`setr` (convars; `setr` ones
+(vimp's), `sv_friendlyFire 0|1`, `sv_population 0|1`, `sv_populationRange <m>` (vimp's; defaults 1, 1,
+200), `rcon_password`, `sv_rendezvous` (vimp's), `set`/`sets`/`setr` (convars; `setr` ones
 reach clients' `GetConvar`), `ensure`/`start`/`stop`/`restart`, `exec`, `add_ace`/`remove_ace`/
 `add_principal`/`remove_principal`. Resources are found under `resources\` next to the cfg,
 `[category]` folders included. The server console (and rcon) also has `status`, `say`,
@@ -185,8 +191,13 @@ well beyond a plugin table slot.
 
 ## Known gaps vs FiveM
 
-- No OneSync-style world: only players, their vehicles and script-made entities are
-  networked; ambient traffic and peds are each game's own.
+- Population sync is OneSync's idea on what this build allows: the server makes one player of
+  each group within `sv_populationRange` the population host; the host networks its game's
+  ambient peds and cars near the others (found by sampling `GET_CLOSEST_PED`/`GET_CLOSEST_VEHICLE`
+  around them, since Larp's Script Hook VI has no pool walk: `world_get_all` is unsupported),
+  drivers with their cars, nearest first and budget-limited, streamed at a distance-scaled rate;
+  followers set the density multipliers to 0 each frame and remove their own ambient entities
+  near them. Players apart (or with `sv_population 0`) each keep their own.
 - Combat follows FiveM's model: the shooter's game decides hits on a replica and sends the
   damage to the victim's owner, who applies it (`APPLY_DAMAGE_TO_PED`); replicas follow their
   owner's health and death. Shots are replayed on the shooter's replica as visual bullets

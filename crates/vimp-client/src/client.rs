@@ -17,6 +17,7 @@ use vimp_proto::{
 };
 
 use crate::combat::{self, CombatConfig, HealthTrack};
+use crate::population::{self, PopulationConfig, Role};
 
 use crate::game::{Game, GameRef, SpawnStatus, Ticket, valid};
 use crate::interp::Buffer;
@@ -85,6 +86,8 @@ pub struct ClientConfig {
     pub motion: MotionConfig,
     /// Weapons, shots and damage (vimp.ini: combat, friendly_fire).
     pub combat: CombatConfig,
+    /// Shared ambient peds and traffic (vimp.ini: population...).
+    pub population: PopulationConfig,
 }
 
 impl Default for ClientConfig {
@@ -100,6 +103,7 @@ impl Default for ClientConfig {
             snap_distance: 6.0,
             motion: MotionConfig::default(),
             combat: CombatConfig::default(),
+            population: PopulationConfig::default(),
         }
     }
 }
@@ -123,17 +127,23 @@ enum Slot {
     Retry { at_ms: u64 },
 }
 
-struct Remote {
-    buf: Buffer<PlayerState>,
-    ped: Slot,
-    seated: Option<(u32, i8)>,
+/// A ped moved by tasks (remote players, ped clones): placed yet; the next re-task, whether it
+/// was last sent moving, the JUMPING flag last seen, and the end of a jump being played (no
+/// re-tasks until then).
+#[derive(Debug, Clone, Copy, Default)]
+struct Foot {
     placed: bool,
-    /// Tasks mode: next re-task, whether it was last sent moving, the JUMPING flag last seen,
-    /// and the end of a jump being played (no re-tasks until then).
     next_task_ms: u64,
     moving: bool,
     was_jumping: bool,
     jump_until_ms: u64,
+}
+
+struct Remote {
+    buf: Buffer<PlayerState>,
+    ped: Slot,
+    seated: Option<(u32, i8)>,
+    foot: Foot,
     /// Combat: the weapon put in its hand, whether it is shown aiming, its health here.
     weapon: u32,
     aiming: bool,
@@ -146,11 +156,7 @@ impl Remote {
             buf: Buffer::new(delay_ms),
             ped: Slot::None,
             seated: None,
-            placed: false,
-            next_task_ms: 0,
-            moving: false,
-            was_jumping: false,
-            jump_until_ms: 0,
+            foot: Foot::default(),
             weapon: 0,
             aiming: false,
             health: HealthTrack::default(),
@@ -174,6 +180,11 @@ struct NetEnt {
     off_since: Option<u64>,
     /// Combat: its health here against its owner's.
     health: HealthTrack,
+    /// A ped clone: its walking, and the vehicle (net id) and seat it sits in here.
+    foot: Foot,
+    seated: Option<(u32, i8)>,
+    /// Owned: states made, for the distance-scaled send rate.
+    sends: u32,
 }
 
 struct Partial {
@@ -220,6 +231,14 @@ pub struct Client {
     shared: HashSet<GameRef>,
     /// The last shot sent (ms), for the shot rate cap.
     last_shot_ms: Option<u64>,
+    /// Population: our role, our game's ambient entities found (by probing), those asked to be
+    /// networked, those networked (net id -> entity), the probe cycle and the next selection.
+    pub role: Role,
+    pop_known: HashMap<GameRef, EntityKind>,
+    pop_pending: HashSet<GameRef>,
+    pop_live: HashMap<u32, GameRef>,
+    probe_cursor: usize,
+    next_pop_pass_ms: u64,
 }
 
 impl Client {
@@ -253,6 +272,12 @@ impl Client {
             external: Vec::new(),
             shared: HashSet::new(),
             last_shot_ms: None,
+            role: Role::Solo,
+            pop_known: HashMap::new(),
+            pop_pending: HashSet::new(),
+            pop_live: HashMap::new(),
+            probe_cursor: 0,
+            next_pop_pass_ms: 0,
         }
     }
 
@@ -390,6 +415,10 @@ impl Client {
         self.external.clear();
         self.shared.clear();
         self.downloads.clear();
+        self.role = Role::Solo;
+        self.pop_known.clear();
+        self.pop_pending.clear();
+        self.pop_live.clear();
         let mut w = self.world.borrow_mut();
         let log = std::mem::take(&mut w.log);
         *w = ClientWorld { log, ..Default::default() };
@@ -449,6 +478,7 @@ impl Client {
             self.requests();
             self.remote_players(now_ms);
             self.net_entities(now_ms);
+            self.population(now_ms);
             let out = std::mem::take(&mut self.world.borrow_mut().out);
             for m in out {
                 let ch = match m {
@@ -576,6 +606,8 @@ impl Client {
                 self.set_status(format!("playing on {name}"));
                 let loaded = self.loaded_resources();
                 self.downloads.clear();
+                let priority = if self.cfg.population.enabled { self.cfg.population.priority } else { 0 };
+                self.send(Channel::Reliable, &ClientMsg::Prefs { population_priority: priority });
                 self.scripts.start(&self.world, loaded);
             }
             ServerMsg::PlayerJoined { id, name } => {
@@ -631,6 +663,9 @@ impl Client {
                 {
                     // Ours already: the entity the request was for (a script's spawn is ours to delete).
                     slot = Slot::Live { entity: r, model, ours: false };
+                    if self.pop_pending.remove(&r) {
+                        self.pop_live.insert(net_id, r);
+                    }
                 }
                 self.ents.insert(
                     net_id,
@@ -645,13 +680,20 @@ impl Client {
                         placed: false,
                         off_since: None,
                         health: HealthTrack::default(),
+                        foot: Foot::default(),
+                        seated: None,
+                        sends: 0,
                     },
                 );
                 let game = if let Slot::Live { entity, .. } = slot { Some(entity) } else { None };
                 self.world.borrow_mut().entities.insert(net_id, EntityInfo { kind, model, owner, game });
             }
             ServerMsg::EntityDeleted { net_id } => {
-                if let Some(e) = self.ents.remove(&net_id)
+                // Our own population entity: the game's, kept.
+                let ambient = self.pop_live.remove(&net_id).is_some();
+                if ambient {
+                    self.ents.remove(&net_id);
+                } else if let Some(e) = self.ents.remove(&net_id)
                     && let Slot::Live { entity, .. } = e.slot
                 {
                     // Not the vehicle we sit in, even if the server lets it go.
@@ -665,6 +707,10 @@ impl Client {
                 self.world.borrow_mut().bags.remove(&BagId::Entity(net_id));
             }
             ServerMsg::EntityOwner { net_id, owner } => {
+                if owner != self.world.borrow().me {
+                    // Someone else drives our ambient car now: no longer ours to share.
+                    self.pop_live.remove(&net_id);
+                }
                 if let Some(e) = self.ents.get_mut(&net_id) {
                     e.owner = owner;
                     // Fresh samples from the new owner only.
@@ -684,6 +730,17 @@ impl Client {
             ServerMsg::ChatLine { author, text, rgb } => self.ui.add_chat(&author, &text, rgb, now_ms),
             ServerMsg::Shot { player, from, to, weapon } => self.on_shot(player, from, to, weapon),
             ServerMsg::Damage { attacker, victim, amount, weapon } => self.on_damage(attacker, victim, amount, weapon),
+            ServerMsg::Population { host, followers } => {
+                let me = self.world.borrow().me;
+                let role = Role::from_msg(me, host, followers);
+                if !matches!(role, Role::Host(_)) {
+                    self.unshare_population();
+                }
+                if role != self.role {
+                    self.log(&format!("vimp: population: {role:?}"));
+                }
+                self.role = role;
+            }
             ServerMsg::ResourceStart(info) => {
                 if self.phase == Phase::Ready {
                     // Fetched like at join; started when complete.
@@ -856,7 +913,7 @@ impl Client {
                     };
                     self.pending_creates.insert(local_id, v.entity);
                     let pos = local.state.pos;
-                    let msg = ClientMsg::EntityCreate { local_id, kind: EntityKind::Vehicle, model: v.model, pos, heading: local.state.heading };
+                    let msg = ClientMsg::EntityCreate { local_id, kind: EntityKind::Vehicle, model: v.model, pos, heading: local.state.heading, population: false };
                     self.send(Channel::Reliable, &msg);
                 }
                 None => {}
@@ -874,24 +931,40 @@ impl Client {
         let mut states = Vec::new();
         let mut gone = Vec::new();
         {
+            // Others' positions: entities far from everyone are sent less often.
+            let others: Vec<[f32; 3]> = {
+                let w = self.world.borrow();
+                w.players.iter().filter(|(id, _)| **id != me).filter_map(|(_, p)| p.state.map(|s| s.pos)).collect()
+            };
+            let my_vehicle = local.vehicle.map(|v| v.entity);
+            let refs: HashMap<GameRef, u32> = self.ents.iter().filter_map(|(id, e)| if let Slot::Live { entity, .. } = e.slot { Some((entity, *id)) } else { None }).collect();
             let mut g = self.game.borrow_mut();
-            for (id, e) in &self.ents {
+            for (id, e) in self.ents.iter_mut() {
                 if e.owner != me {
                     continue;
                 }
-                if let Slot::Live { entity, .. } = e.slot
-                    && self.shared.contains(&entity)
-                    && !g.exists(entity)
-                {
+                let Slot::Live { entity, .. } = e.slot else { continue };
+                if self.shared.contains(&entity) && !g.exists(entity) {
                     gone.push((*id, entity));
                     continue;
                 }
-                if let Slot::Live { entity, .. } = e.slot
-                    && let Some(mut s) = g.entity_state(entity)
-                {
-                    s.time_ms = now_ms as u32;
-                    states.push((*id, s));
+                let Some(mut s) = g.entity_state(entity) else { continue };
+                if self.cfg.population.enabled && Some(entity) != my_vehicle {
+                    let nearest = others.iter().map(|p| motion::dist(*p, s.pos)).fold(f32::MAX, f32::min);
+                    e.sends = e.sends.wrapping_add(1);
+                    if e.sends % crate::population::send_every(nearest) != 0 {
+                        continue;
+                    }
                 }
+                if e.kind == EntityKind::Ped
+                    && let Some((v, seat)) = g.ped_vehicle(entity)
+                    && let Some(net) = refs.get(&v)
+                {
+                    s.vehicle = *net;
+                    s.seat = seat;
+                }
+                s.time_ms = now_ms as u32;
+                states.push((*id, s));
             }
         }
         for (net_id, entity) in gone {
@@ -932,7 +1005,7 @@ impl Client {
             };
             self.pending_creates.insert(local_id, entity);
             self.shared.insert(entity);
-            self.send(Channel::Reliable, &ClientMsg::EntityCreate { local_id, kind, model, pos: s.pos, heading: s.rot[2] });
+            self.send(Channel::Reliable, &ClientMsg::EntityCreate { local_id, kind, model, pos: s.pos, heading: s.rot[2], population: false });
         }
     }
 
@@ -981,7 +1054,7 @@ impl Client {
                         }
                     }
                     self.pending_creates.insert(local_id, r);
-                    self.send(Channel::Reliable, &ClientMsg::EntityCreate { local_id, kind, model, pos, heading });
+                    self.send(Channel::Reliable, &ClientMsg::EntityCreate { local_id, kind, model, pos, heading, population: false });
                 }
                 SpawnStatus::Failed(why) => {
                     self.world.borrow_mut().pending_handles.remove(&local_id);
@@ -1017,7 +1090,7 @@ impl Client {
                     SpawnStatus::Pending => {}
                     SpawnStatus::Done(e) => {
                         r.ped = Slot::Live { entity: e, model, ours: true };
-                        r.placed = false;
+                        r.foot.placed = false;
                     }
                     SpawnStatus::Failed(why) => {
                         drop(g);
@@ -1067,7 +1140,7 @@ impl Client {
                             (None, _) => {
                                 g.seat_ped(entity, None, 0);
                                 r.seated = None;
-                                r.placed = false;
+                                r.foot.placed = false;
                             }
                             _ => {}
                         }
@@ -1076,11 +1149,11 @@ impl Client {
                         let err = g.entity_pos(entity).map_or(f32::MAX, |p| dist(p, target.pos));
                         match mc.remote_motion {
                             RemoteMotion::Place => {
-                                let snap_now = !r.placed || err > snap;
+                                let snap_now = !r.foot.placed || err > snap;
                                 g.drive_ped(entity, &target, snap_now);
-                                r.placed = true;
+                                r.foot.placed = true;
                             }
-                            RemoteMotion::Tasks => drive_on_foot(&mut *g, &mc, r, entity, &target, err, now_ms),
+                            RemoteMotion::Tasks => drive_on_foot(&mut *g, &mc, &mut r.foot, entity, &target, err, now_ms),
                         }
                     }
                     if cc.combat && !dead {
@@ -1198,18 +1271,23 @@ impl Client {
         let me = self.world.borrow().me;
         let mc = self.cfg.motion;
         let cc = self.cfg.combat;
-        let (my_ped, my_vehicle, my_weapon) = self.world.borrow().local.map_or(([0, 0], None, 0), |l| (l.ped, l.vehicle.map(|v| v.entity), l.state.weapon));
+        let pc = self.cfg.population;
+        let (my_ped, my_vehicle, my_weapon, my_pos) =
+            self.world.borrow().local.map_or(([0, 0], None, 0, None), |l| (l.ped, l.vehicle.map(|v| v.entity), l.state.weapon, Some(l.state.pos)));
         let mut damage = Vec::new();
+        // Replicas to make: nearest first, a few at a time; none beyond the cull range.
+        let spawning = self.ents.values().filter(|e| matches!(e.slot, Slot::Spawning { .. })).count();
+        let mut to_spawn: Vec<(u32, f32)> = Vec::new();
         let ids: Vec<u32> = self.ents.keys().copied().collect();
         for id in ids {
             let Some(e) = self.ents.get_mut(&id) else { continue };
+            let at = e.buf.latest().map_or(e.spawn_pos, |s| s.pos);
+            let d = my_pos.map_or(0.0, |p| dist(p, at));
+            let culled = e.owner != me && pc.cull_range > 0.0 && d > pc.cull_range;
             let mut g = self.game.borrow_mut();
             match e.slot.clone() {
-                Slot::None => {
-                    let (pos, heading) = e.buf.latest().map_or((e.spawn_pos, e.heading), |s| (s.pos, s.rot[2]));
-                    let t = g.spawn(e.kind, e.model, pos, heading);
-                    e.slot = Slot::Spawning { ticket: t, model: e.model };
-                }
+                Slot::None if culled => {}
+                Slot::None => to_spawn.push((id, d)),
                 Slot::Retry { at_ms } if now_ms >= at_ms => e.slot = Slot::None,
                 Slot::Retry { .. } => {}
                 Slot::Spawning { ticket, model } => match g.spawn_status(ticket) {
@@ -1224,52 +1302,301 @@ impl Client {
                     }
                     SpawnStatus::Failed(_) => e.slot = Slot::Retry { at_ms: now_ms + 3000 },
                 },
-                Slot::Live { entity, .. } => {
+                Slot::Live { entity, ours, .. } => {
                     if e.owner == me {
                         continue;
                     }
+                    if culled && ours && my_vehicle != Some(entity) {
+                        // Too far to matter: removed here until it comes near again.
+                        g.delete(entity);
+                        e.slot = Slot::None;
+                        e.placed = false;
+                        e.foot = Foot::default();
+                        e.seated = None;
+                        drop(g);
+                        let mut w = self.world.borrow_mut();
+                        if let Some(info) = w.entities.get_mut(&id) {
+                            info.game = None;
+                        }
+                        w.handles.forget(entity);
+                        continue;
+                    }
                     // A replica: follow the owner's stream.
-                    if let Some(target) = e.buf.sample(now_ms) {
-                        if (cc.combat || cc.friendly_fire) && e.kind != EntityKind::Object {
-                            let out = e.health.update(&mut *g, &cc, entity, my_ped, my_vehicle, i32::from(target.health), target.has(entity_flags::DEAD), now_ms);
-                            if let Some(a) = out.damage {
-                                damage.push(ClientMsg::Damage { victim: Victim::Entity(id), amount: a, weapon: my_weapon });
+                    let Some(target) = e.buf.sample(now_ms) else { continue };
+                    if (cc.combat || cc.friendly_fire) && e.kind != EntityKind::Object {
+                        let out = e.health.update(&mut *g, &cc, entity, my_ped, my_vehicle, i32::from(target.health), target.has(entity_flags::DEAD), now_ms);
+                        if let Some(a) = out.damage {
+                            damage.push(ClientMsg::Damage { victim: Victim::Entity(id), amount: a, weapon: my_weapon });
+                        }
+                        if out.respawn && my_vehicle != Some(entity) {
+                            g.delete(entity);
+                            e.slot = Slot::None;
+                            e.placed = false;
+                            e.foot = Foot::default();
+                            e.seated = None;
+                            drop(g);
+                            let mut w = self.world.borrow_mut();
+                            if let Some(info) = w.entities.get_mut(&id) {
+                                info.game = None;
                             }
-                            if out.respawn {
-                                let mine = my_vehicle == Some(entity);
-                                if !mine {
-                                    g.delete(entity);
-                                    e.slot = Slot::None;
-                                    e.placed = false;
-                                    drop(g);
-                                    let mut w = self.world.borrow_mut();
-                                    if let Some(info) = w.entities.get_mut(&id) {
-                                        info.game = None;
+                            w.handles.forget(entity);
+                            continue;
+                        }
+                        if target.has(entity_flags::DEAD) {
+                            // A wreck or a body: left where it fell.
+                            continue;
+                        }
+                    }
+                    if e.kind == EntityKind::Ped {
+                        // A ped clone: in its vehicle's clone, or walking by tasks.
+                        let want = (target.vehicle != 0).then_some((target.vehicle, target.seat));
+                        if want != e.seated {
+                            match want {
+                                Some((v, seat)) => {
+                                    if let Some(Slot::Live { entity: ve, .. }) = self.ents.get(&v).map(|x| x.slot.clone()) {
+                                        g.seat_ped(entity, Some(ve), seat);
+                                        if let Some(e) = self.ents.get_mut(&id) {
+                                            e.seated = want;
+                                        }
                                     }
-                                    w.handles.forget(entity);
-                                    continue;
+                                }
+                                None => {
+                                    g.seat_ped(entity, None, 0);
+                                    e.seated = None;
+                                    e.foot.placed = false;
                                 }
                             }
-                            if target.has(entity_flags::DEAD) {
-                                // A wreck or a body: left where it fell.
-                                continue;
-                            }
                         }
-                        let cur = g.entity_pos(entity);
-                        let err = cur.map_or(f32::MAX, |p| dist(p, target.pos));
-                        if mc.vehicle_smoothing && e.kind == EntityKind::Vehicle {
-                            steer_vehicle(&mut *g, &mc, e, entity, &target, cur, err, now_ms);
-                        } else {
-                            let snap = !e.placed || err > 8.0;
-                            g.drive_entity(entity, &target, snap);
+                        let Some(e) = self.ents.get_mut(&id) else { continue };
+                        if e.seated.is_some() || want.is_some() {
+                            continue;
+                        }
+                        let ps = PlayerState { time_ms: target.time_ms, pos: target.pos, heading: target.rot[2], vel: target.vel, ..Default::default() };
+                        let err = g.entity_pos(entity).map_or(f32::MAX, |p| dist(p, target.pos));
+                        match mc.remote_motion {
+                            RemoteMotion::Tasks => drive_on_foot(&mut *g, &mc, &mut e.foot, entity, &ps, err, now_ms),
+                            RemoteMotion::Place => g.drive_entity(entity, &target, !e.placed || err > 8.0),
                         }
                         e.placed = true;
+                        continue;
                     }
+                    let cur = g.entity_pos(entity);
+                    let err = cur.map_or(f32::MAX, |p| dist(p, target.pos));
+                    if mc.vehicle_smoothing && e.kind == EntityKind::Vehicle {
+                        steer_vehicle(&mut *g, &mc, e, entity, &target, cur, err, now_ms);
+                    } else {
+                        let snap = !e.placed || err > 8.0;
+                        g.drive_entity(entity, &target, snap);
+                    }
+                    e.placed = true;
                 }
             }
         }
+        to_spawn.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        let room = if pc.max_spawning == 0 { usize::MAX } else { pc.max_spawning.saturating_sub(spawning) };
+        for (id, _) in to_spawn.into_iter().take(room) {
+            let Some(e) = self.ents.get_mut(&id) else { continue };
+            let (pos, heading) = e.buf.latest().map_or((e.spawn_pos, e.heading), |s| (s.pos, s.rot[2]));
+            let t = self.game.borrow_mut().spawn(e.kind, e.model, pos, heading);
+            e.slot = Slot::Spawning { ticket: t, model: e.model };
+        }
         for m in damage {
             self.send(Channel::Reliable, &m);
+        }
+    }
+
+    // ---- population
+
+    /// Stops sharing our population: networked ambient entities are let go (the game keeps them).
+    fn unshare_population(&mut self) {
+        let live: Vec<u32> = self.pop_live.keys().copied().collect();
+        for net_id in live {
+            self.drop_population(net_id);
+        }
+        self.pop_pending.clear();
+    }
+
+    fn drop_population(&mut self, net_id: u32) {
+        if let Some(r) = self.pop_live.remove(&net_id) {
+            self.send(Channel::Reliable, &ClientMsg::EntityDelete { net_id });
+            self.ents.remove(&net_id);
+            let mut w = self.world.borrow_mut();
+            w.entities.remove(&net_id);
+            w.handles.forget(r);
+        }
+    }
+
+    /// One frame of population sync (see [`crate::population`]).
+    fn population(&mut self, now_ms: u64) {
+        let pc = self.cfg.population;
+        if !pc.enabled {
+            return;
+        }
+        let Some(local) = self.world.borrow().local else { return };
+        match self.role.clone() {
+            Role::Solo => {}
+            Role::Follower(_) => {
+                self.game.borrow_mut().suppress_population();
+                if pc.cleanup {
+                    // Our game's own ambient peds and cars near us go: what we see is the host's.
+                    let mine: HashSet<GameRef> = self.game_refs();
+                    for _ in 0..pc.probes_per_frame {
+                        let (off, r) = population::probe(self.probe_cursor);
+                        self.probe_cursor = self.probe_cursor.wrapping_add(1);
+                        let at = [local.state.pos[0] + off[0], local.state.pos[1] + off[1], local.state.pos[2]];
+                        let kind = if self.probe_cursor % 2 == 0 { EntityKind::Ped } else { EntityKind::Vehicle };
+                        let mut g = self.game.borrow_mut();
+                        if let Some(e) = g.closest_ambient(kind, at, r)
+                            && !mine.contains(&e)
+                            && e != local.ped
+                            && local.vehicle.is_none_or(|v| v.entity != e)
+                        {
+                            if kind == EntityKind::Vehicle
+                                && let Some(d) = g.vehicle_driver(e)
+                                && d != local.ped
+                                && !mine.contains(&d)
+                            {
+                                g.delete(d);
+                            }
+                            g.delete(e);
+                        }
+                    }
+                }
+            }
+            Role::Host(followers) => {
+                let centres: Vec<[f32; 3]> = {
+                    let w = self.world.borrow();
+                    followers.iter().filter_map(|f| w.players.get(f).and_then(|p| p.state).map(|s| s.pos)).collect()
+                };
+                if centres.is_empty() {
+                    return;
+                }
+                // Find: a few probes a frame around the followers.
+                let mine: HashSet<GameRef> = self.game_refs();
+                for _ in 0..pc.probes_per_frame {
+                    let i = self.probe_cursor;
+                    self.probe_cursor = self.probe_cursor.wrapping_add(1);
+                    let c = centres[(i / population::probe_count()) % centres.len()];
+                    let (off, r) = population::probe(i);
+                    let at = [c[0] + off[0], c[1] + off[1], c[2]];
+                    let kind = if i % 2 == 0 { EntityKind::Ped } else { EntityKind::Vehicle };
+                    let found = self.game.borrow_mut().closest_ambient(kind, at, r);
+                    if let Some(e) = found
+                        && !mine.contains(&e)
+                        && e != local.ped
+                        && local.vehicle.is_none_or(|v| v.entity != e)
+                    {
+                        self.pop_known.insert(e, kind);
+                    }
+                }
+                if now_ms < self.next_pop_pass_ms {
+                    return;
+                }
+                self.next_pop_pass_ms = now_ms + 250;
+                self.select_population(&centres, &local);
+            }
+        }
+    }
+
+    /// Game entities vimp already knows (replicas, owned, remote players' peds).
+    fn game_refs(&self) -> HashSet<GameRef> {
+        let mut s: HashSet<GameRef> = self.ents.values().filter_map(|e| if let Slot::Live { entity, .. } = e.slot { Some(entity) } else { None }).collect();
+        s.extend(self.remotes.values().filter_map(|r| if let Slot::Live { entity, .. } = r.ped { Some(entity) } else { None }));
+        s.extend(self.pending_creates.values().copied());
+        s
+    }
+
+    /// The host's selection: the nearest ambient peds and vehicles to its followers are
+    /// networked (drivers with their cars), the rest let go.
+    fn select_population(&mut self, centres: &[[f32; 3]], local: &crate::game::LocalPlayer) {
+        let pc = self.cfg.population;
+        let nearest = |p: [f32; 3]| centres.iter().map(|c| dist(*c, p)).fold(f32::MAX, f32::min);
+        let live: HashMap<GameRef, u32> = self.pop_live.iter().map(|(n, r)| (*r, *n)).collect();
+        let mut peds = Vec::new();
+        let mut vehicles = Vec::new();
+        let mut gone = Vec::new();
+        {
+            let mut g = self.game.borrow_mut();
+            for (&e, &kind) in &self.pop_known {
+                let pos = if g.exists(e) { g.entity_pos(e) } else { None };
+                let Some(pos) = pos else {
+                    gone.push(e);
+                    continue;
+                };
+                let d = nearest(pos);
+                if d > pc.radius * 1.5 && !live.contains_key(&e) {
+                    gone.push(e);
+                    continue;
+                }
+                match kind {
+                    EntityKind::Vehicle => vehicles.push((e, d)),
+                    _ => peds.push((e, d)),
+                }
+            }
+        }
+        for e in &gone {
+            self.pop_known.remove(e);
+        }
+        let chosen_vehicles = population::choose(vehicles, pc.radius, pc.max_vehicles);
+        // Drivers first: a shared car is driven, not empty.
+        let mut chosen: Vec<(GameRef, EntityKind)> = chosen_vehicles.iter().map(|v| (*v, EntityKind::Vehicle)).collect();
+        let mut ped_budget = pc.max_peds;
+        {
+            let mut g = self.game.borrow_mut();
+            for v in &chosen_vehicles {
+                if ped_budget == 0 {
+                    break;
+                }
+                if let Some(d) = g.vehicle_driver(*v)
+                    && d != local.ped
+                    && !chosen.iter().any(|(c, _)| *c == d)
+                {
+                    chosen.push((d, EntityKind::Ped));
+                    self.pop_known.insert(d, EntityKind::Ped);
+                    ped_budget -= 1;
+                }
+            }
+        }
+        for p in population::choose(peds, pc.radius, pc.max_peds) {
+            if ped_budget == 0 {
+                break;
+            }
+            if !chosen.iter().any(|(c, _)| *c == p) {
+                chosen.push((p, EntityKind::Ped));
+                ped_budget -= 1;
+            }
+        }
+        // Let go of what is no longer chosen (or gone).
+        let keep: HashSet<GameRef> = chosen.iter().map(|(e, _)| *e).collect();
+        let drop: Vec<u32> = self.pop_live.iter().filter(|(_, r)| !keep.contains(*r)).map(|(n, _)| *n).collect();
+        for n in drop {
+            self.drop_population(n);
+        }
+        // Network the new ones: vehicles before peds (a driver needs its car's net id), a few a pass.
+        chosen.sort_by_key(|(_, k)| if *k == EntityKind::Vehicle { 0 } else { 1 });
+        let mut budget = 8usize;
+        let known = self.game_refs();
+        for (e, kind) in chosen {
+            if budget == 0 {
+                break;
+            }
+            if live.contains_key(&e) || self.pop_pending.contains(&e) || known.contains(&e) {
+                continue;
+            }
+            let (model, state) = {
+                let mut g = self.game.borrow_mut();
+                (g.entity_model(e), g.entity_state(e))
+            };
+            let Some(s) = state.filter(|_| model != 0) else { continue };
+            let local_id = {
+                let mut w = self.world.borrow_mut();
+                w.next_local_id = w.next_local_id.wrapping_add(1).max(1);
+                w.next_local_id
+            };
+            self.pending_creates.insert(local_id, e);
+            self.pop_pending.insert(e);
+            self.send(Channel::Reliable, &ClientMsg::EntityCreate { local_id, kind, model, pos: s.pos, heading: s.rot[2], population: true });
+            budget -= 1;
         }
     }
 
@@ -1351,7 +1678,7 @@ fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
 /// every `task_interval_ms` (and at once on starting or stopping) toward a point a little ahead
 /// of where it should be, at the sender's gait; jumps replayed; teleported only when far off.
 #[allow(clippy::too_many_arguments)]
-fn drive_on_foot(g: &mut dyn Game, mc: &MotionConfig, r: &mut Remote, ped: GameRef, t: &PlayerState, err: f32, now_ms: u64) {
+fn drive_on_foot(g: &mut dyn Game, mc: &MotionConfig, r: &mut Foot, ped: GameRef, t: &PlayerState, err: f32, now_ms: u64) {
     let jumping = t.has(flags::JUMPING);
     let jump_edge = mc.jumps && jumping && !r.was_jumping;
     r.was_jumping = jumping;

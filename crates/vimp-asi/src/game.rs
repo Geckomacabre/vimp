@@ -669,7 +669,7 @@ impl Game for LarpGame {
         let vel = self.velocity_of(entity, pos);
         let health = self.n.call("GET_ENTITY_HEALTH", &[entity[0], entity[1]]).map_or(0, |r| (r[0] as u32 as i32).clamp(0, 65535) as u16);
         let dead = self.flag("IS_ENTITY_DEAD", entity);
-        Some(EntityState { time_ms: self.uptime_ms() as u32, pos, rot, vel, health, flags: if dead { entity_flags::DEAD } else { 0 } })
+        Some(EntityState { time_ms: self.uptime_ms() as u32, pos, rot, vel, health, flags: if dead { entity_flags::DEAD } else { 0 }, ..Default::default() })
     }
 
     fn drive_entity(&mut self, entity: GameRef, target: &EntityState, snap: bool) {
@@ -748,6 +748,75 @@ impl Game for LarpGame {
         if at.is_some() {
             self.set_heading(ped, heading);
         }
+    }
+
+    /// GET_CLOSEST_PED(xy, z, radius, 0, 1, &ped, 0, 1, 1, 0) -> bool:
+    /// the game's scripts. GET_CLOSEST_VEHICLE(xy, z, radius, model 0, flags) ->
+    /// vehicle: the game's scripts (the title's own wrapper; flags as GTA V's 70, which includes
+    /// occupied cars). Mission entities (scripts', vimp's replicas) and players are skipped
+    /// (IS_ENTITY_A_MISSION_ENTITY(e): the game's scripts; IS_PED_A_PLAYER(ped)), and
+    /// dead ones.
+    fn closest_ambient(&mut self, kind: EntityKind, at: [f32; 3], radius: f32) -> Option<GameRef> {
+        let e = match kind {
+            EntityKind::Ped => {
+                let mut out = [0u64; 4];
+                let p = out.as_mut_ptr() as u64;
+                let found = self.n.call("GET_CLOSEST_PED", &[pack_xy(at[0], at[1]), f2c(at[2]), f2c(radius), 0, 1, p, 0, 1, 1, 0])?;
+                if found[0] & 0xFF == 0 {
+                    return None;
+                }
+                [out[0], out[1]]
+            }
+            EntityKind::Vehicle => {
+                let r = self.n.call("GET_CLOSEST_VEHICLE", &[pack_xy(at[0], at[1]), f2c(at[2]), f2c(radius), 0, 70])?;
+                [r[0], r[1]]
+            }
+            EntityKind::Object => return None,
+        };
+        if e == [0, 0] || !self.flag("DOES_ENTITY_EXIST", e) || self.flag("IS_ENTITY_A_MISSION_ENTITY", e) || self.flag("IS_ENTITY_DEAD", e) {
+            return None;
+        }
+        if kind == EntityKind::Ped && self.flag("IS_PED_A_PLAYER", e) {
+            return None;
+        }
+        Some(e)
+    }
+
+    /// The density multipliers at 0 for this frame, as the title's scripts do:
+    /// _SET_AMBIENT_PED_DENSITY_MULTIPLIER_THIS_FRAME(0), SET_SCENARIO_PED_DENSITY_MULTIPLIER_
+    /// THIS_FRAME(f) the game's scripts, SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME(0),
+    /// SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME(0), SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_
+    /// THIS_FRAME(0) (40, 42 and 12 calls with 0 in the scripts).
+    fn suppress_population(&mut self) {
+        let zero = f2c(0.0);
+        self.n.call("_SET_AMBIENT_PED_DENSITY_MULTIPLIER_THIS_FRAME", &[zero]);
+        self.n.call("SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME", &[zero]);
+        self.n.call("SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME", &[zero]);
+        self.n.call("SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME", &[zero]);
+        self.n.call("SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME", &[zero]);
+    }
+
+    /// IS_PED_IN_ANY_VEHICLE(ped, 0, 0, 1): the game's scripts;
+    /// GET_VEHICLE_PED_IS_USING(ped, 0): :27313; the driver from GET_PED_IN_VEHICLE_SEAT(v, -1).
+    fn ped_vehicle(&mut self, ped: GameRef) -> Option<(GameRef, i8)> {
+        let inside = self.n.call("IS_PED_IN_ANY_VEHICLE", &[ped[0], ped[1], 0, 0, 1]).is_some_and(|r| r[0] & 0xFF != 0);
+        if !inside {
+            return None;
+        }
+        let r = self.n.call("GET_VEHICLE_PED_IS_USING", &[ped[0], ped[1], 0])?;
+        let v = [r[0], r[1]];
+        if v == [0, 0] {
+            return None;
+        }
+        let seat = if self.vehicle_driver(v) == Some(ped) { -1 } else { 0 };
+        Some((v, seat))
+    }
+
+    /// GET_PED_IN_VEHICLE_SEAT(v, -1) -> ped (as vimp's local player code calls it).
+    fn vehicle_driver(&mut self, vehicle: GameRef) -> Option<GameRef> {
+        let r = self.n.call("GET_PED_IN_VEHICLE_SEAT", &[vehicle[0], vehicle[1], (-1i64) as u64])?;
+        let d = [r[0], r[1]];
+        (d != [0, 0]).then_some(d)
     }
 
     fn teleport_local(&mut self, pos: [f32; 3], heading: f32) {

@@ -79,6 +79,12 @@ pub struct ServerConfig {
     pub combat_range: f32,
     /// Damage between players (and to entities others own) is passed on (`sv_friendlyFire`).
     pub friendly_fire: bool,
+    /// Population sync (`sv_population`): players this near share one game's ambient peds and
+    /// traffic (`sv_populationRange`, m).
+    pub population: bool,
+    pub population_range: f32,
+    /// Most population entities one client may share at once.
+    pub max_population_per_player: u32,
 }
 
 impl Default for ServerConfig {
@@ -93,6 +99,9 @@ impl Default for ServerConfig {
             max_entities_per_player: 64,
             combat_range: 350.0,
             friendly_fire: true,
+            population: true,
+            population_range: 200.0,
+            max_population_per_player: 96,
         }
     }
 }
@@ -251,7 +260,11 @@ impl Server {
         }
         if now.saturating_duration_since(self.last_owner_pass) >= Duration::from_millis(500) {
             self.last_owner_pass = now;
-            self.world.borrow_mut().migrate_ownership(self.cfg.owner_range);
+            let mut w = self.world.borrow_mut();
+            w.migrate_ownership(self.cfg.owner_range);
+            if self.cfg.population {
+                w.population_roles(self.cfg.population_range);
+            }
         }
         self.flush_out();
         self.net.flush(now);
@@ -423,15 +436,22 @@ impl Server {
                 let Ok(v) = Value::from_msgpack(&value) else { return };
                 self.world.borrow_mut().bag_set(bag, &key, v, replicated, id);
             }
-            ClientMsg::EntityCreate { local_id, kind, model, pos, heading } => {
+            ClientMsg::EntityCreate { local_id, kind, model, pos, heading, population } => {
                 let mut w = self.world.borrow_mut();
                 let made = w.players.get(&id).map_or(0, |p| p.entities_made);
-                let mine = w.entities.values().filter(|e| e.creator == Some(id)).count() as u32;
-                if mine >= self.cfg.max_entities_per_player {
+                let mine = w.entities.values().filter(|e| e.creator == Some(id) && e.population == population).count() as u32;
+                let limit = if population { self.cfg.max_population_per_player } else { self.cfg.max_entities_per_player };
+                if population && !self.cfg.population {
+                    return;
+                }
+                if mine >= limit {
                     w.print(format!("player {id}: entity limit reached"));
                     return;
                 }
                 let net_id = w.create_entity(kind, model, pos, heading, Some(id), id);
+                if let Some(e) = w.entities.get_mut(&net_id) {
+                    e.population = population;
+                }
                 if let Some(p) = w.players.get_mut(&id) {
                     p.entities_made = made + 1;
                 }
@@ -504,6 +524,11 @@ impl Server {
                     w.out.push(crate::world::Outgoing { to: Target::One(to_id), lane: Lane::Unreliable, msg: ServerMsg::Shot { player: id, from, to, weapon } });
                 }
             }
+            ClientMsg::Prefs { population_priority } => {
+                if let Some(p) = self.world.borrow_mut().players.get_mut(&id) {
+                    p.pop_priority = population_priority;
+                }
+            }
             ClientMsg::Damage { victim, amount, weapon } => {
                 // FiveM's weapon damage event: the attacker's game saw the hit; the victim's owner
                 // applies it. Self-damage and damage to unowned entities go nowhere.
@@ -564,6 +589,9 @@ impl Server {
                 joined_ms: now_ms,
                 last_state_ms: 0,
                 entities_made: 0,
+                pop_priority: 1,
+                pop_host: SERVER_ID,
+                pop_followers: Vec::new(),
             },
         );
         self.conn_player.insert(conn, id);

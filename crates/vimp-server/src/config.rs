@@ -122,6 +122,12 @@ impl Boot {
                 "sv_password" => self.cfg.password = arg(1),
                 // vimp's: players hurt each other (and each other's entities); default on.
                 "sv_friendlyfire" => self.cfg.friendly_fire = !matches!(arg(1).to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"),
+                // vimp's: players near each other share one game's ambient peds and traffic.
+                "sv_population" => self.cfg.population = !matches!(arg(1).to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"),
+                "sv_populationrange" => match arg(1).parse::<f32>() {
+                    Ok(r) if (20.0..=2000.0).contains(&r) => self.cfg.population_range = r,
+                    _ => self.warnings.push(format!("sv_populationRange: bad number {:?}", arg(1))),
+                },
                 "rcon_password" => self.rcon_password = arg(1),
                 "sv_rendezvous" => self.rendezvous = Some(arg(1)).filter(|s| !s.is_empty()),
                 "exec" => {

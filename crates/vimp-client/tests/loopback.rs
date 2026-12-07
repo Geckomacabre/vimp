@@ -468,4 +468,62 @@ fn combat_weapons_shots_damage_and_death() {
     }
 }
 
+/// Population sync (OneSync's): Ann and Bob are near each other, so the server makes Ann (lower
+/// id) the population host. Bob's game makes no population and loses its own ambient ped; Bob
+/// sees Ann's ambient peds and her ambient car, driven by its driver's clone. Far ones are not
+/// shared. Bob hurts a clone: Ann's ped takes it; it dies at Ann's: its clone dies. Ann's game
+/// drops the car: Bob's clone goes.
+#[test]
+fn population_is_shared_by_the_nearest_host() {
+    const PED: u64 = 0x1111;
+    const DRIVER: u64 = 0x2222;
+    const FAR: u64 = 0x3333;
+    const BOBS: u64 = 0x4444;
+    let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
+    let a = rig.add("Ann", [100.0, 200.0, 30.0], "");
+    rig.until("Ann joined", |r| r.c(a).phase == Phase::Ready);
+    let b = rig.add("Bob", [150.0, 200.0, 30.0], "");
+    rig.until("Bob joined", |r| r.c(b).phase == Phase::Ready);
+    let ida = rig.c(a).me();
+    let (p1, car, driver) = {
+        let mut g = rig.g(a);
+        let p1 = g.make_ambient(EntityKind::Ped, PED, [155.0, 205.0, 30.0]);
+        let car = g.make_ambient(EntityKind::Vehicle, CAR, [160.0, 200.0, 30.0]);
+        let driver = g.make_ambient(EntityKind::Ped, DRIVER, [160.0, 200.0, 30.0]);
+        g.entities.get_mut(&driver).unwrap().vehicle = Some((car, -1));
+        g.make_ambient(EntityKind::Ped, FAR, [400.0, 200.0, 30.0]);
+        (p1, car, driver)
+    };
+    let bobs = rig.g(b).make_ambient(EntityKind::Ped, BOBS, [152.0, 202.0, 30.0]);
+    rig.until("roles: Ann hosts Bob", |r| r.c(a).role == vimp_client::Role::Host(vec![r.c(b).me()]) && r.c(b).role == vimp_client::Role::Follower(ida));
+    let clone_of = |r: &Rig, model: u64| r.g(b).entities.iter().find(|(_, e)| e.model == model && !e.ambient).map(|(k, _)| *k);
+    rig.until("Bob has Ann's ped, car and driver, the driver at the wheel", |r| {
+        let (Some(_), Some(c), Some(d)) = (clone_of(r, PED), clone_of(r, CAR), clone_of(r, DRIVER)) else { return false };
+        r.g(b).entities[&d].vehicle == Some((c, -1))
+    });
+    assert!(clone_of(&rig, FAR).is_none(), "beyond the radius: not shared");
+    rig.until("Bob's own ambient ped is gone", |r| !r.g(b).entities.contains_key(&bobs));
+    assert!(rig.g(b).suppressed > 0, "Bob's game makes no population");
+    assert_eq!(rig.g(a).suppressed, 0, "Ann's does");
+    assert!(rig.g(a).entities.contains_key(&p1) && rig.g(a).entities.contains_key(&driver), "Ann keeps her own");
+
+    // Bob shoots Ann's ped's clone: Ann's ped takes it.
+    let pc = clone_of(&rig, PED).unwrap();
+    let bob = rig.g(b).player.unwrap();
+    rig.run_for(100);
+    rig.g(b).hurt(pc, 30, bob);
+    rig.until("Ann's ped took 30", |r| r.g(a).entities[&p1].health == 170);
+    // It dies at Ann's: the clone dies at Bob's.
+    rig.g(a).entities.get_mut(&p1).unwrap().health = 0;
+    rig.until("the clone died", |r| r.g(b).entities.get(&pc).is_some_and(|e| e.health <= 0));
+
+    // Ann's game despawns the car and its driver: their clones go.
+    {
+        let mut g = rig.g(a);
+        g.entities.remove(&car);
+        g.entities.remove(&driver);
+    }
+    rig.until("Bob's car and driver clones are gone", |r| clone_of(r, CAR).is_none() && clone_of(r, DRIVER).is_none());
+}
+
 fn _shared_is_rc(_: &Shared) {}

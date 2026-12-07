@@ -11,7 +11,7 @@
 use crate::codec::{DecodeError, Reader, Result, Writer};
 
 /// Bumped on every incompatible change; Hello carries it and the server refuses others.
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 /// Player id meaning "the server" (event source) or "nobody" (entity owner).
 pub const SERVER_ID: u16 = 0xFFFF;
 /// Largest file chunk sent in one message.
@@ -155,6 +155,9 @@ pub struct EntityState {
     pub health: u16,
     /// [`entity_flags`].
     pub flags: u8,
+    /// A ped's vehicle (net id; 0 on foot or not networked) and seat (-1 the driver).
+    pub vehicle: u32,
+    pub seat: i8,
 }
 
 impl EntityState {
@@ -163,6 +166,7 @@ impl EntityState {
     }
     fn write(&self, w: &mut Writer) {
         w.u32(self.time_ms).vec3(self.pos).vec3(self.rot).vec3(self.vel).u16(self.health).u8(self.flags);
+        w.var(u64::from(self.vehicle)).u8(self.seat as u8);
     }
     fn read(r: &mut Reader) -> Result<Self> {
         Ok(Self {
@@ -172,6 +176,8 @@ impl EntityState {
             vel: finite3(r.vec3()?),
             health: r.u16()?,
             flags: r.u8()?,
+            vehicle: r.var()? as u32,
+            seat: r.u8()? as i8,
         })
     }
 }
@@ -298,7 +304,9 @@ pub enum ClientMsg {
     Event { name: String, payload: Vec<u8> },
     StateBag { bag: BagId, key: String, value: Vec<u8>, replicated: bool },
     /// A networked entity this client made (it owns it); `local_id` comes back in EntityCreated.
-    EntityCreate { local_id: u32, kind: EntityKind, model: u64, pos: [f32; 3], heading: f32 },
+    /// `population`: an ambient ped or vehicle of this client's game shared with the players
+    /// near it (OneSync's population sync).
+    EntityCreate { local_id: u32, kind: EntityKind, model: u64, pos: [f32; 3], heading: f32, population: bool },
     EntityDelete { net_id: u32 },
     EntityStates(Vec<(u32, EntityState)>),
     Command { line: String },
@@ -309,6 +317,8 @@ pub enum ClientMsg {
     /// This player hurt someone else's ped or entity here (FiveM's weapon damage event): its
     /// owner applies it.
     Damage { victim: Victim, amount: u16, weapon: u32 },
+    /// This client's wish to run the shared population (higher first; 0 never if another can).
+    Prefs { population_priority: u8 },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -343,6 +353,10 @@ pub enum ServerMsg {
     Shot { player: u16, from: [f32; 3], to: [f32; 3], weapon: u32 },
     /// Damage `attacker` did to something this client owns (its own ped or an entity).
     Damage { attacker: u16, victim: Victim, amount: u16, weapon: u32 },
+    /// Who runs the ambient population this client sees: `host` = this client: it shares its
+    /// own with `followers`; another player: this client shows that player's and suppresses its
+    /// own; SERVER_ID: its own, unshared.
+    Population { host: u16, followers: Vec<u16> },
 }
 
 fn write_states(w: &mut Writer, s: &[(u32, EntityState)]) {
@@ -394,8 +408,8 @@ impl ClientMsg {
                 bag.write(&mut w);
                 w.str(key).bytes(value).bool(*replicated);
             }
-            ClientMsg::EntityCreate { local_id, kind, model, pos, heading } => {
-                w.u8(6).var(u64::from(*local_id)).u8(*kind as u8).u64(*model).vec3(*pos).f32(*heading);
+            ClientMsg::EntityCreate { local_id, kind, model, pos, heading, population } => {
+                w.u8(6).var(u64::from(*local_id)).u8(*kind as u8).u64(*model).vec3(*pos).f32(*heading).bool(*population);
             }
             ClientMsg::EntityDelete { net_id } => {
                 w.u8(7).var(u64::from(*net_id));
@@ -421,6 +435,9 @@ impl ClientMsg {
                 victim.write(&mut w);
                 w.u16(*amount).u32(*weapon);
             }
+            ClientMsg::Prefs { population_priority } => {
+                w.u8(14).u8(*population_priority);
+            }
         }
         w.into_inner()
     }
@@ -440,6 +457,7 @@ impl ClientMsg {
                 model: r.u64()?,
                 pos: finite3(r.vec3()?),
                 heading: finite(r.f32()?),
+                population: r.bool()?,
             },
             7 => ClientMsg::EntityDelete { net_id: r.var()? as u32 },
             8 => ClientMsg::EntityStates(read_states(&mut r)?),
@@ -448,6 +466,7 @@ impl ClientMsg {
             11 => ClientMsg::Bye,
             12 => ClientMsg::Shot { from: finite3(r.vec3()?), to: finite3(r.vec3()?), weapon: r.u32()? },
             13 => ClientMsg::Damage { victim: Victim::read(&mut r)?, amount: r.u16()?, weapon: r.u32()? },
+            14 => ClientMsg::Prefs { population_priority: r.u8()? },
             t => return Err(DecodeError::BadTag("client message", u64::from(t))),
         };
         r.finish()?;
@@ -531,6 +550,12 @@ impl ServerMsg {
                 victim.write(&mut w);
                 w.u16(*amount).u32(*weapon);
             }
+            ServerMsg::Population { host, followers } => {
+                w.u8(19).u16(*host).var(followers.len() as u64);
+                for f in followers {
+                    w.u16(*f);
+                }
+            }
         }
         w.into_inner()
     }
@@ -581,6 +606,15 @@ impl ServerMsg {
             16 => ServerMsg::Kick { reason: r.str()? },
             17 => ServerMsg::Shot { player: r.u16()?, from: finite3(r.vec3()?), to: finite3(r.vec3()?), weapon: r.u32()? },
             18 => ServerMsg::Damage { attacker: r.u16()?, victim: Victim::read(&mut r)?, amount: r.u16()?, weapon: r.u32()? },
+            19 => {
+                let host = r.u16()?;
+                let n = r.list_len()?;
+                let mut followers = Vec::with_capacity(n);
+                for _ in 0..n {
+                    followers.push(r.u16()?);
+                }
+                ServerMsg::Population { host, followers }
+            }
             t => return Err(DecodeError::BadTag("server message", u64::from(t))),
         };
         r.finish()?;

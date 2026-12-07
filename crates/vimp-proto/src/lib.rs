@@ -72,7 +72,7 @@ mod fuzz {
             }
         }
         fn es(&mut self) -> EntityState {
-            EntityState { time_ms: self.next() as u32, pos: self.v3(), rot: self.v3(), vel: self.v3(), health: self.next() as u16, flags: self.next() as u8 }
+            EntityState { time_ms: self.next() as u32, pos: self.v3(), rot: self.v3(), vel: self.v3(), health: self.next() as u16, flags: self.next() as u8, vehicle: self.next() as u32, seat: self.next() as i8 }
         }
         fn bag(&mut self) -> BagId {
             match self.below(3) {
@@ -94,25 +94,26 @@ mod fuzz {
             if self.below(2) == 0 { Victim::Player(self.next() as u16) } else { Victim::Entity(self.next() as u32) }
         }
         fn client(&mut self) -> ClientMsg {
-            match self.below(14) {
+            match self.below(15) {
                 0 => ClientMsg::Hello { proto: self.next() as u16, name: self.s(), build: self.s(), password: self.s() },
                 1 => ClientMsg::ResourcesReady { manifest: [self.next() as u8; 16] },
                 2 => ClientMsg::RequestFile { resource: self.s(), path: self.s() },
                 3 => ClientMsg::State(self.state()),
                 4 => ClientMsg::Event { name: self.s(), payload: self.value(0).to_msgpack() },
                 5 => ClientMsg::StateBag { bag: self.bag(), key: self.s(), value: self.value(0).to_msgpack(), replicated: self.below(2) == 0 },
-                6 => ClientMsg::EntityCreate { local_id: self.next() as u32, kind: self.kind(), model: self.next(), pos: self.v3(), heading: self.f() },
+                6 => ClientMsg::EntityCreate { local_id: self.next() as u32, kind: self.kind(), model: self.next(), pos: self.v3(), heading: self.f(), population: self.below(2) == 0 },
                 7 => ClientMsg::EntityDelete { net_id: self.next() as u32 },
                 8 => ClientMsg::EntityStates((0..self.below(10)).map(|_| (self.next() as u32, self.es())).collect()),
                 9 => ClientMsg::Command { line: self.s() },
                 10 => ClientMsg::Chat { text: self.s() },
                 11 => ClientMsg::Shot { from: self.v3(), to: self.v3(), weapon: self.next() as u32 },
                 12 => ClientMsg::Damage { victim: self.victim(), amount: self.next() as u16, weapon: self.next() as u32 },
+                13 => ClientMsg::Prefs { population_priority: self.next() as u8 },
                 _ => ClientMsg::Bye,
             }
         }
         fn server(&mut self) -> ServerMsg {
-            match self.below(19) {
+            match self.below(20) {
                 0 => ServerMsg::Welcome {
                     proto: self.next() as u16,
                     player_id: self.next() as u16,
@@ -152,6 +153,7 @@ mod fuzz {
                 15 => ServerMsg::ResourceStop { name: self.s() },
                 16 => ServerMsg::Shot { player: self.next() as u16, from: self.v3(), to: self.v3(), weapon: self.next() as u32 },
                 17 => ServerMsg::Damage { attacker: self.next() as u16, victim: self.victim(), amount: self.next() as u16, weapon: self.next() as u32 },
+                18 => ServerMsg::Population { host: self.next() as u16, followers: (0..self.below(6)).map(|_| self.next() as u16).collect() },
                 _ => ServerMsg::Kick { reason: self.s() },
             }
         }

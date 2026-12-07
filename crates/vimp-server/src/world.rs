@@ -25,6 +25,11 @@ pub struct Player {
     pub joined_ms: u64,
     pub last_state_ms: u64,
     pub entities_made: u32,
+    /// Its wish to run the shared population (ClientMsg::Prefs; 1 by default).
+    pub pop_priority: u8,
+    /// The population role last sent: whose population it sees, and (a host) who follows it.
+    pub pop_host: u16,
+    pub pop_followers: Vec<u16>,
 }
 
 #[derive(Debug, Clone)]
@@ -38,6 +43,9 @@ pub struct Entity {
     pub creator: Option<u16>,
     pub state: EntityState,
     pub heading: f32,
+    /// An ambient ped or vehicle its owner's game made (population sync): stays with its owner
+    /// (unless someone drives it) and goes when the owner does.
+    pub population: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,7 +187,7 @@ impl World {
         let net_id = self.next_net_id;
         self.next_net_id = self.next_net_id.wrapping_add(1).max(1);
         let state = EntityState { time_ms: 0, pos, rot: [0.0, 0.0, heading], vel: [0.0; 3], ..Default::default() };
-        self.entities.insert(net_id, Entity { net_id, kind, model, owner, creator, state, heading });
+        self.entities.insert(net_id, Entity { net_id, kind, model, owner, creator, state, heading, population: false });
         net_id
     }
 
@@ -224,14 +232,26 @@ impl World {
             .collect();
         let positions: Vec<(u16, [f32; 3])> = self.active().filter_map(|p| p.state.map(|s| (p.id, s.pos))).collect();
         let dist = |a: [f32; 3], b: [f32; 3]| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+        let mut adopted = Vec::new();
         for e in self.entities.values() {
             if let Some(&d) = drivers.get(&e.net_id) {
                 if d != e.owner {
                     changes.push((e.net_id, d));
                 }
+                if e.population {
+                    // Someone drives it: a networked vehicle like any other from now on.
+                    adopted.push(e.net_id);
+                }
                 continue;
             }
             let owner_ok = self.is_active(e.owner);
+            if e.population {
+                // Population stays with the game that made it, and goes with it.
+                if !owner_ok {
+                    doomed.push(e.net_id);
+                }
+                continue;
+            }
             let nearest = positions
                 .iter()
                 .map(|(id, p)| (*id, dist(*p, e.state.pos)))
@@ -254,6 +274,11 @@ impl World {
                 changes.push((e.net_id, id));
             }
         }
+        for net_id in adopted {
+            if let Some(e) = self.entities.get_mut(&net_id) {
+                e.population = false;
+            }
+        }
         for net_id in doomed {
             self.delete_entity(net_id);
         }
@@ -264,6 +289,56 @@ impl World {
             self.send(Target::All, ServerMsg::EntityOwner { net_id, owner });
         }
         changes
+    }
+
+    /// OneSync-style population hosts: players within `range` of each other see one game's
+    /// ambient peds and traffic. Players are taken by priority (then id); each joins the nearest
+    /// host in range (its current one up to 1.25 x range, so roles do not flap at the edge) or
+    /// becomes a host. A host nobody follows runs its own population, unshared. Changed roles
+    /// are sent (ServerMsg::Population).
+    pub fn population_roles(&mut self, range: f32) {
+        let mut players: Vec<(u16, [f32; 3], u8, u16)> = self.active().filter_map(|p| p.state.map(|s| (p.id, s.pos, p.pop_priority, p.pop_host))).collect();
+        players.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
+        let d = |a: [f32; 3], b: [f32; 3]| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+        let mut hosts: Vec<(u16, [f32; 3])> = Vec::new();
+        let mut assign: BTreeMap<u16, u16> = BTreeMap::new();
+        for &(id, pos, _, cur) in &players {
+            let near = hosts
+                .iter()
+                .map(|(h, hp)| (*h, d(*hp, pos)))
+                .filter(|(h, dd)| *dd <= if *h == cur { range * 1.25 } else { range })
+                .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+            match near {
+                Some((h, _)) => {
+                    assign.insert(id, h);
+                }
+                None => {
+                    hosts.push((id, pos));
+                    assign.insert(id, id);
+                }
+            }
+        }
+        let mut followers: BTreeMap<u16, Vec<u16>> = BTreeMap::new();
+        for (&id, &h) in &assign {
+            if id != h {
+                followers.entry(h).or_default().push(id);
+            }
+        }
+        let mut sends = Vec::new();
+        for (&id, &h) in &assign {
+            let f = if h == id { followers.get(&id).cloned().unwrap_or_default() } else { Vec::new() };
+            let host = if h == id && f.is_empty() { SERVER_ID } else { h };
+            if let Some(p) = self.players.get_mut(&id)
+                && (p.pop_host != host || p.pop_followers != f)
+            {
+                p.pop_host = host;
+                p.pop_followers = f.clone();
+                sends.push((id, ServerMsg::Population { host, followers: f }));
+            }
+        }
+        for (id, m) in sends {
+            self.send(Target::One(id), m);
+        }
     }
 }
 
@@ -284,8 +359,63 @@ mod tests {
                 joined_ms: 0,
                 last_state_ms: 0,
                 entities_made: 0,
+                pop_priority: 1,
+                pop_host: SERVER_ID,
+                pop_followers: Vec::new(),
             },
         );
+    }
+
+    fn roles(w: &World) -> Vec<(u16, u16, Vec<u16>)> {
+        w.players.values().map(|p| (p.id, p.pop_host, p.pop_followers.clone())).collect()
+    }
+
+    #[test]
+    fn population_hosts_by_priority_range_and_hysteresis() {
+        let mut w = World::new("t", 8);
+        player(&mut w, 1, [0.0, 0.0, 0.0]);
+        player(&mut w, 2, [100.0, 0.0, 0.0]);
+        player(&mut w, 3, [5000.0, 0.0, 0.0]);
+        w.population_roles(200.0);
+        assert_eq!(roles(&w), vec![(1, 1, vec![2]), (2, 1, vec![]), (3, SERVER_ID, vec![])], "1 hosts 2; 3 alone runs its own");
+        let sent = w.out.len();
+        w.population_roles(200.0);
+        assert_eq!(w.out.len(), sent, "nothing changed, nothing sent");
+        // 2 drifts to 230 m: still 1's (hysteresis); at 260 m on its own.
+        w.players.get_mut(&2).unwrap().state.as_mut().unwrap().pos = [230.0, 0.0, 0.0];
+        w.population_roles(200.0);
+        assert_eq!(w.players[&2].pop_host, 1);
+        w.players.get_mut(&2).unwrap().state.as_mut().unwrap().pos = [260.0, 0.0, 0.0];
+        w.population_roles(200.0);
+        assert_eq!(roles(&w)[..2], [(1, SERVER_ID, vec![]), (2, SERVER_ID, vec![])]);
+        // 1 would rather not host (a slow PC): 2 hosts when they meet again.
+        w.players.get_mut(&1).unwrap().pop_priority = 0;
+        w.players.get_mut(&2).unwrap().state.as_mut().unwrap().pos = [50.0, 0.0, 0.0];
+        w.population_roles(200.0);
+        assert_eq!(roles(&w)[..2], [(1, 2, vec![]), (2, 2, vec![1])]);
+    }
+
+    #[test]
+    fn population_entities_stay_with_their_game() {
+        let mut w = World::new("t", 8);
+        player(&mut w, 1, [0.0; 3]);
+        player(&mut w, 2, [1000.0, 0.0, 0.0]);
+        let ped = w.create_entity(EntityKind::Ped, 5, [999.0, 0.0, 0.0], 0.0, Some(1), 1);
+        let car = w.create_entity(EntityKind::Vehicle, 6, [999.0, 0.0, 0.0], 0.0, Some(1), 1);
+        w.entities.get_mut(&ped).unwrap().population = true;
+        w.entities.get_mut(&car).unwrap().population = true;
+        assert!(w.migrate_ownership(400.0).is_empty(), "far from 1, near 2: still 1's");
+        // 2 drives the car: 2's, and no longer population.
+        let s = w.players.get_mut(&2).unwrap().state.as_mut().unwrap();
+        s.vehicle = car;
+        s.seat = -1;
+        assert_eq!(w.migrate_ownership(400.0), vec![(car, 2)]);
+        assert!(!w.entities[&car].population);
+        // 1 leaves: its population goes, the car 2 drives stays.
+        w.players.remove(&1);
+        w.migrate_ownership(400.0);
+        assert!(!w.entities.contains_key(&ped));
+        assert!(w.entities.contains_key(&car));
     }
 
     #[test]

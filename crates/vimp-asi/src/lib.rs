@@ -28,7 +28,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use vimp_client::ui::UiAction;
-use vimp_client::{Client, ClientConfig, ClientResources, CombatConfig, MotionConfig, NoClientScripts, RemoteMotion, SharedGame};
+use vimp_client::{Client, ClientConfig, ClientResources, CombatConfig, MotionConfig, NoClientScripts, PopulationConfig, RemoteMotion, SharedGame};
 use vimp_script::NativeTable;
 
 use crate::game::LarpGame;
@@ -295,6 +295,7 @@ fn run() {
         rendezvous,
         motion: motion_config(&ini),
         combat: combat_config(&ini),
+        population: population_config(&ini),
         ..Default::default()
     };
     let mut larp = LarpGame::new();
@@ -357,9 +358,38 @@ fn combat_config(ini: &Ini) -> CombatConfig {
     }
 }
 
+/// Population settings from vimp.ini (missing keys: the defaults, on).
+fn population_config(ini: &Ini) -> PopulationConfig {
+    let d = PopulationConfig::default();
+    let on = |k: &str, def: bool| if ini.get(k).is_empty() { def } else { ini.flag(k) };
+    PopulationConfig {
+        enabled: on("population", d.enabled),
+        radius: ini.num("population_radius", d.radius).clamp(20.0, 400.0),
+        max_peds: ini.num("population_peds", d.max_peds).clamp(0, 96),
+        max_vehicles: ini.num("population_vehicles", d.max_vehicles).clamp(0, 96),
+        cleanup: on("population_cleanup", d.cleanup),
+        priority: ini.num("population_priority", d.priority),
+        cull_range: ini.num("cull_range", d.cull_range).clamp(0.0, 5000.0),
+        ..d
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn population_settings() {
+        let d = PopulationConfig::default();
+        assert_eq!(population_config(&Ini::parse(ini::TEMPLATE)), d);
+        assert_eq!(population_config(&Ini::parse("")), d);
+        let p = population_config(&Ini::parse("population = 0
+population_priority = 0
+population_peds = 5
+"));
+        assert!(!p.enabled);
+        assert_eq!((p.priority, p.max_peds), (0, 5));
+    }
 
     #[test]
     fn combat_settings() {

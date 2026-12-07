@@ -32,6 +32,8 @@ pub struct StubEntity {
     pub shots: Vec<([f32; 3], [f32; 3], u32)>,
     pub damage_taken: Vec<(i32, GameRef, u32)>,
     pub aiming_at: Option<[f32; 3]>,
+    /// Population: made by the game itself (ambient), not by a script or vimp.
+    pub ambient: bool,
 }
 
 #[derive(Debug, Default)]
@@ -55,6 +57,8 @@ pub struct StubGame {
     /// Canned native answers by hash.
     pub answers: HashMap<u64, [u64; 4]>,
     pub teleports: Vec<([f32; 3], f32)>,
+    /// Frames the population was suppressed.
+    pub suppressed: u32,
 }
 
 impl StubGame {
@@ -89,6 +93,7 @@ impl StubGame {
                 shots: Vec::new(),
                 damage_taken: Vec::new(),
                 aiming_at: None,
+                ambient: false,
             },);
         r
     }
@@ -131,6 +136,15 @@ impl StubGame {
             let r = self.make(kind, model, pos, heading);
             self.tickets.get_mut(&t).expect("listed").1 = Some(r);
         }
+    }
+
+    /// An ambient ped or vehicle, as the game's population makes them.
+    pub fn make_ambient(&mut self, kind: EntityKind, model: u64, pos: [f32; 3]) -> GameRef {
+        let r = self.make(kind, model, pos, 0.0);
+        if let Some(e) = self.entities.get_mut(&r) {
+            e.ambient = true;
+        }
+        r
     }
 
     /// Something in this game hurts `e` (a bullet from `by`).
@@ -237,6 +251,8 @@ impl Game for StubGame {
             vel: e.vel,
             health: e.health.clamp(0, 65535) as u16,
             flags: if e.health <= 0 { vimp_proto::entity_flags::DEAD } else { 0 },
+            vehicle: 0,
+            seat: 0,
         })
     }
     fn drive_entity(&mut self, entity: GameRef, target: &EntityState, snap: bool) {
@@ -299,6 +315,23 @@ impl Game for StubGame {
                 e.heading = heading;
             }
         }
+    }
+    fn closest_ambient(&mut self, kind: EntityKind, at: [f32; 3], radius: f32) -> Option<GameRef> {
+        let d = |p: [f32; 3]| ((p[0] - at[0]).powi(2) + (p[1] - at[1]).powi(2) + (p[2] - at[2]).powi(2)).sqrt();
+        self.entities
+            .iter()
+            .filter(|(_, e)| e.ambient && e.kind == kind && e.health > 0 && d(e.pos) <= radius)
+            .min_by(|a, b| d(a.1.pos).partial_cmp(&d(b.1.pos)).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(r, _)| *r)
+    }
+    fn suppress_population(&mut self) {
+        self.suppressed += 1;
+    }
+    fn ped_vehicle(&mut self, ped: GameRef) -> Option<(GameRef, i8)> {
+        self.entities.get(&ped).and_then(|e| e.vehicle)
+    }
+    fn vehicle_driver(&mut self, vehicle: GameRef) -> Option<GameRef> {
+        self.entities.iter().find(|(_, e)| e.vehicle == Some((vehicle, -1))).map(|(r, _)| *r)
     }
     fn teleport_local(&mut self, pos: [f32; 3], heading: f32) {
         self.teleports.push((pos, heading));

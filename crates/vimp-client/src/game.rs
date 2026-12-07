@@ -112,6 +112,23 @@ pub trait Game {
             self.ped_face(ped, heading);
         }
     }
+    // ---- population (`population = 1`). The defaults find nothing and suppress nothing.
+
+    /// The ambient ped or vehicle (the game's: not a mission entity, not a player) nearest `at`
+    /// within `radius` m, alive.
+    fn closest_ambient(&mut self, _kind: EntityKind, _at: [f32; 3], _radius: f32) -> Option<GameRef> {
+        None
+    }
+    /// Keeps the game from making ambient peds and traffic this frame (said every frame).
+    fn suppress_population(&mut self) {}
+    /// The vehicle a ped is in, and its seat (-1 the driver).
+    fn ped_vehicle(&mut self, _ped: GameRef) -> Option<(GameRef, i8)> {
+        None
+    }
+    /// A vehicle's driver.
+    fn vehicle_driver(&mut self, _vehicle: GameRef) -> Option<GameRef> {
+        None
+    }
     /// Moves the local player (radians; a NaN heading keeps the current one).
     fn teleport_local(&mut self, pos: [f32; 3], heading: f32);
     /// The side panel (overlay text format) or none.
