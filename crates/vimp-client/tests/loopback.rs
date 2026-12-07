@@ -537,11 +537,11 @@ fn population_is_found_by_listing_when_the_game_lists() {
     const BOBS: u64 = 0x4444;
     let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
     let a = rig.add("Ann", [100.0, 200.0, 30.0], "");
+    rig.g(a).lists = true;
     rig.until("Ann joined", |r| r.c(a).phase == Phase::Ready);
     let b = rig.add("Bob", [150.0, 200.0, 30.0], "");
-    rig.until("Bob joined", |r| r.c(b).phase == Phase::Ready);
-    rig.g(a).lists = true;
     rig.g(b).lists = true;
+    rig.until("Bob joined", |r| r.c(b).phase == Phase::Ready);
     {
         let mut g = rig.g(a);
         g.make_ambient(EntityKind::Ped, PED, [155.0, 205.0, 30.0]);

@@ -252,6 +252,8 @@ pub struct Client {
     /// The game lists its entities (`Game::ambient_near`): no probing. Tried first; off when it
     /// answers `None`.
     pop_listed: bool,
+    /// A follower's own ambient entities listed near it, deleted a few a frame.
+    pop_doomed: Vec<(GameRef, EntityKind)>,
 }
 
 impl Client {
@@ -292,6 +294,7 @@ impl Client {
             probe_cursor: 0,
             next_pop_pass_ms: 0,
             pop_listed: true,
+            pop_doomed: Vec::new(),
         }
     }
 
@@ -1498,27 +1501,33 @@ impl Client {
             Role::Follower(_) => {
                 self.game.borrow_mut().suppress_population();
                 if pc.cleanup && self.pop_listed {
-                    // The game lists its entities: a few of those near us go each pass.
+                    // The game lists its entities: those near us are listed each pass and go a few
+                    // a frame.
                     if now_ms >= self.next_pop_pass_ms {
                         self.next_pop_pass_ms = now_ms + 250;
                         match self.list_ambient(&[local.state.pos], pc.radius) {
-                            Some(found) => {
-                                let mine: HashSet<GameRef> = self.game_refs();
-                                let mut g = self.game.borrow_mut();
-                                let found = found.into_iter().filter(|(e, _)| !mine.contains(e) && *e != local.ped && local.vehicle.is_none_or(|v| v.entity != *e));
-                                for (e, kind) in found.take(pc.probes_per_frame) {
-                                    if kind == EntityKind::Vehicle
-                                        && let Some(d) = g.vehicle_driver(e)
-                                        && d != local.ped
-                                        && !mine.contains(&d)
-                                    {
-                                        g.delete(d);
-                                    }
-                                    g.delete(e);
-                                }
+                            Some(found) => self.pop_doomed = found,
+                            None => {
+                                self.pop_listed = false;
+                                self.pop_doomed.clear();
                             }
-                            None => self.pop_listed = false,
                         }
+                    }
+                    let mine: HashSet<GameRef> = self.game_refs();
+                    let mut g = self.game.borrow_mut();
+                    for _ in 0..pc.probes_per_frame {
+                        let Some((e, kind)) = self.pop_doomed.pop() else { break };
+                        if mine.contains(&e) || e == local.ped || local.vehicle.is_some_and(|v| v.entity == e) || !g.exists(e) {
+                            continue;
+                        }
+                        if kind == EntityKind::Vehicle
+                            && let Some(d) = g.vehicle_driver(e)
+                            && d != local.ped
+                            && !mine.contains(&d)
+                        {
+                            g.delete(d);
+                        }
+                        g.delete(e);
                     }
                 } else if pc.cleanup {
                     // Our game's own ambient peds and cars near us go: what we see is the host's.
