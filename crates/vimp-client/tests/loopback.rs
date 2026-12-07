@@ -729,4 +729,56 @@ fn time_and_weather_from_the_server() {
     assert!(g.weather_sets.is_empty() && g.clock_sets.is_empty() && !g.weather_frozen, "off: nothing touched");
 }
 
+/// Appearance: Ann's worn items reach Bob's replica of her (and only when they change), a late
+/// joiner's replica of her is dressed at once, and a remade replica is dressed again.
+#[test]
+fn looks_reach_replicas() {
+    let mut rig = Rig::new(Box::new(OneResource { data: b"print('hi')".to_vec(), lie: false }), ServerConfig::default());
+    let a = rig.add("Ann", [100.0, 200.0, 30.0], "");
+    {
+        let mut g = rig.g(a);
+        let me = g.player.unwrap();
+        g.entities.get_mut(&me).unwrap().look = vec![0x44E2_1C90_0000_0011, 0x0000_0001_0000_0022];
+    }
+    rig.until("Ann joined", |r| r.c(a).phase == Phase::Ready);
+    let b = rig.add("Bob", [110.0, 200.0, 30.0], "");
+    rig.until("Bob's replica of Ann wears her look", |r| {
+        r.c(b).remote_peds().first().is_some_and(|(_, p)| r.g(b).entities[p].look == vec![0x44E2_1C90_0000_0011, 0x0000_0001_0000_0022])
+    });
+    let (_, ped) = rig.c(b).remote_peds()[0];
+    rig.run_for(1500);
+    assert_eq!(rig.g(b).entities[&ped].looks_applied, 1, "dressed once: nothing changed");
+
+    // Ann takes her hat off: Bob's replica follows; the same items in another order are no change.
+    {
+        let mut g = rig.g(a);
+        let me = g.player.unwrap();
+        g.entities.get_mut(&me).unwrap().look = vec![0x0000_0001_0000_0022];
+    }
+    rig.until("the hat comes off", |r| r.g(b).entities[&ped].look == vec![0x0000_0001_0000_0022]);
+    assert_eq!(rig.g(b).entities[&ped].looks_applied, 2);
+
+    // A late joiner gets Ann's look with her.
+    let c = rig.add("Cat", [120.0, 200.0, 30.0], "");
+    rig.until("Cat's replica of Ann is dressed", |r| {
+        let ida = r.c(a).me();
+        r.c(c).remote_peds().iter().any(|(id, p)| *id == ida && r.g(c).entities[p].look == vec![0x0000_0001_0000_0022])
+    });
+
+    // Bob's replica of Ann is deleted (the game removed it): remade and dressed again.
+    rig.g(b).entities.remove(&ped);
+    rig.until("a new replica, dressed", |r| {
+        r.c(b).remote_peds().first().is_some_and(|(_, p)| *p != ped && r.g(b).entities.get(p).is_some_and(|e| e.look == vec![0x0000_0001_0000_0022]))
+    });
+
+    // Bob turns appearance off: his replicas stay in the model's own look.
+    let d = rig.add_with(
+        ClientConfig { name: "Dan".into(), appearance: vimp_client::AppearanceConfig { enabled: false, interval_ms: 1000 }, ..Default::default() },
+        [130.0, 200.0, 30.0],
+    );
+    rig.until("Dan sees Ann", |r| !r.c(d).remote_peds().is_empty());
+    rig.run_for(500);
+    assert!(rig.c(d).remote_peds().iter().all(|(_, p)| rig.g(d).entities.get(p).is_none_or(|e| e.looks_applied == 0)));
+}
+
 fn _shared_is_rc(_: &Shared) {}

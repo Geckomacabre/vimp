@@ -242,6 +242,24 @@ impl Server {
         }
     }
 
+    /// Looks held back by the relay rate go out.
+    fn look_pass(&mut self, now_ms: u64) {
+        let mut w = self.world.borrow_mut();
+        let due: Vec<(u16, u64, Vec<u64>)> = w
+            .players
+            .values_mut()
+            .filter(|p| p.look_pending && now_ms.saturating_sub(p.look_sent_ms) >= crate::world::LOOK_RELAY_MS)
+            .filter_map(|p| {
+                p.look_pending = false;
+                p.look_sent_ms = now_ms;
+                p.look.clone().map(|(m, i)| (p.id, m, i))
+            })
+            .collect();
+        for (player, model, items) in due {
+            w.send(Target::AllExcept(player), ServerMsg::Look { player, model, items });
+        }
+    }
+
     pub fn local_addr(&self) -> SocketAddr {
         self.net.local_addr().unwrap_or(self.cfg.endpoint)
     }
@@ -334,6 +352,7 @@ impl Server {
             }
         }
         self.world_pass(now_ms, elect);
+        self.look_pass(now_ms);
         self.flush_out();
         self.net.flush(now);
     }
@@ -603,6 +622,26 @@ impl Server {
                 let now_ms = w.now_ms;
                 w.sync.report(id, st, now_ms);
             }
+            ClientMsg::Look { model, items } => {
+                // Kept for late joiners; passed on at most every LOOK_RELAY_MS (the rest by
+                // look_pass), so a client sending fast cannot flood the others.
+                let mut w = self.world.borrow_mut();
+                let now_ms = w.now_ms;
+                let Some(p) = w.players.get_mut(&id) else { return };
+                let look = (model, items);
+                if p.look.as_ref() == Some(&look) {
+                    return;
+                }
+                p.look = Some(look);
+                if now_ms.saturating_sub(p.look_sent_ms) >= crate::world::LOOK_RELAY_MS {
+                    p.look_sent_ms = now_ms;
+                    p.look_pending = false;
+                    let (model, items) = p.look.clone().unwrap_or_default();
+                    w.send(Target::AllExcept(id), ServerMsg::Look { player: id, model, items });
+                } else {
+                    p.look_pending = true;
+                }
+            }
             ClientMsg::Damage { victim, amount, weapon } => {
                 // FiveM's weapon damage event: the attacker's game saw the hit; the victim's owner
                 // applies it. Self-damage and damage to unowned entities go nowhere.
@@ -667,6 +706,9 @@ impl Server {
                 pop_host: SERVER_ID,
                 pop_followers: Vec::new(),
                 world_sync: true,
+                look: None,
+                look_sent_ms: 0,
+                look_pending: false,
             },
         );
         self.conn_player.insert(conn, id);
@@ -744,6 +786,9 @@ impl Server {
             let mut msgs = vec![ServerMsg::Ready];
             for o in w.active().filter(|o| o.id != id) {
                 msgs.push(ServerMsg::PlayerJoined { id: o.id, name: o.name.clone() });
+                if let Some((model, items)) = &o.look {
+                    msgs.push(ServerMsg::Look { player: o.id, model: *model, items: items.clone() });
+                }
             }
             for (bag, entries) in &w.bags {
                 for (k, e) in entries.iter().filter(|(_, e)| e.replicated) {

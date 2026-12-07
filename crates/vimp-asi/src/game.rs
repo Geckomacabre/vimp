@@ -26,9 +26,10 @@ use vimp_proto::{EntityKind, EntityState, PlayerState, entity_flags, flags};
 use vimp_script::natives::{c2f, f2c, pack_xy, sdk_hash, vec_of};
 
 use crate::ffi;
+use crate::look::{Dresser, LookNatives, Worn, guarded_read, parse_worn};
 
 /// The title's "native" script program and its creation wrappers (build b99f876b74d4a77f).
-const PROGRAM: u32 = 0x4839_1B87;
+pub(crate) const PROGRAM: u32 = 0x4839_1B87;
 const PED_WRAPPER: u32 = 0x1_8247;
 const OBJECT_WRAPPER: u32 = 0x1_BE38;
 const VEHICLE_WRAPPER: u32 = 0xFFFF_FF01;
@@ -101,6 +102,26 @@ pub struct LarpGame {
     cam_degrees: Option<bool>,
     /// Larp lists entities (`world_get_all`): false once it said it cannot.
     lists: bool,
+    /// Appearance: replicas being dressed; the worn list last read (checked against the game);
+    /// reading turned off (a list not shaped as expected, or the last run stopped while reading);
+    /// the marker file kept while the first read runs.
+    dresser: Dresser,
+    worn_checked: Option<Vec<Worn>>,
+    worn_off: bool,
+    worn_tried: bool,
+    pub look_marker: Option<std::path::PathBuf>,
+}
+
+/// Natives for the dresser (a borrow of LarpGame's table).
+struct LookCtx<'a>(&'a mut Natives);
+
+impl LookNatives for LookCtx<'_> {
+    fn native(&mut self, name: &'static str, args: &[u64]) -> Option<[u64; 4]> {
+        self.0.call(name, args)
+    }
+    fn ped_exists(&mut self, ped: GameRef) -> bool {
+        self.0.call("DOES_ENTITY_EXIST", &[ped[0], ped[1]]).is_some_and(|r| r[0] & 0xFF != 0)
+    }
 }
 
 impl Default for LarpGame {
@@ -129,6 +150,11 @@ impl LarpGame {
             last_ammo: None,
             cam_degrees: None,
             lists: true,
+            dresser: Dresser::default(),
+            worn_checked: None,
+            worn_off: false,
+            worn_tried: false,
+            look_marker: None,
         }
     }
 
@@ -436,8 +462,17 @@ impl LarpGame {
         }
     }
 
-    /// Moves the spawn queue on: called each tick from vimp's script fiber.
+    /// Moves the spawn queue on, then the dressing of replicas (a new one only while no spawn is
+    /// in flight): called each tick from vimp's script fiber.
     pub fn pump_spawns(&mut self) {
+        self.pump_entities();
+        let may_start = !matches!(self.spawns.front().map(|s| &s.job), Some(Job::Running { .. }));
+        if self.dresser.busy() {
+            self.dresser.pump(&mut LookCtx(&mut self.n), may_start);
+        }
+    }
+
+    fn pump_entities(&mut self) {
         let Some(mut s) = self.spawns.pop_front() else { return };
         let now = Instant::now();
         let job = std::mem::replace(&mut s.job, Job::Queued);
@@ -512,8 +547,67 @@ impl LarpGame {
         }
     }
 
+    /// The worn list read and checked (see `look`). None: off, or not readable now.
+    fn read_worn(&mut self, ped: GameRef) -> Option<Vec<u64>> {
+        if self.worn_off {
+            return None;
+        }
+        let first = !self.worn_tried;
+        if first {
+            self.worn_tried = true;
+            if let Some(m) = &self.look_marker {
+                if m.exists() {
+                    self.worn_off = true;
+                    ffi::log(&format!(
+                        "vimp: the last run stopped while reading your clothes for the first time: your look is not sent (delete {} to try again)",
+                        m.display()
+                    ));
+                    return None;
+                }
+                let _ = std::fs::write(m, b"vimp was reading the worn clothes list
+");
+            }
+            ffi::log("vimp: reading your worn clothes for appearance sync (first time)");
+        }
+        // _0x21657BA953693A3B(ped) -> the worn array the game's scripts.
+        let arr = self.n.call("_0x21657BA953693A3B", &[ped[0], ped[1]]).map(|r| r[0]);
+        let parsed = match arr {
+            Some(a) => parse_worn(a, &mut guarded_read),
+            None => Err("the native is not in native-names.txt".into()),
+        };
+        if first && let Some(m) = &self.look_marker {
+            let _ = std::fs::remove_file(m);
+        }
+        let worn = match parsed {
+            Ok(w) => w,
+            Err(why) => {
+                self.worn_off = true;
+                ffi::log(&format!("vimp: your worn clothes cannot be read ({why}): your look is not sent"));
+                return None;
+            }
+        };
+        if self.worn_checked.as_ref() != Some(&worn) {
+            // Each new list: every slot as the game names it (_0xDD880D8F2B9452E2(item),
+            // the game's scripts, else this is not the list it seems.
+            for w in &worn {
+                let slot = self.n.call("_0xDD880D8F2B9452E2", &[w.key & 0xFFFF_FFFF]).map(|r| r[0] as u32);
+                if slot != Some(w.slot) {
+                    self.worn_off = true;
+                    ffi::log(&format!("vimp: your worn clothes list does not check out (item {:#x}: slot {:#x}, the game says {slot:x?}): your look is not sent", w.key & 0xFFFF_FFFF, w.slot));
+                    return None;
+                }
+            }
+            if first || self.worn_checked.is_none() {
+                ffi::log(&format!("vimp: you wear {} items; your look is sent to the others", worn.len()));
+            }
+            self.worn_checked = Some(worn.clone());
+        }
+        Some(worn.iter().map(|w| w.key).collect())
+    }
+
     /// Lets go of every request (vimp unloading).
     pub fn cancel_spawns(&mut self) {
+        self.dresser.cancel(&mut LookCtx(&mut self.n));
         for s in self.spawns.drain(..) {
             if let Job::Running { pin, .. } = s.job {
                 Self::unpin(pin);
@@ -954,6 +1048,14 @@ impl Game for LarpGame {
 
     /// The scripts' own restore: PAUSE_CLOCK(0, 0) (as above); CLEAR_WEATHER_TYPE_PERSIST(),
     /// CLEAR_OVERRIDE_WEATHER(), _SET_WEATHER_TYPE_FROZEN(0) the game's scripts.
+    fn worn_look(&mut self, ped: GameRef) -> Option<Vec<u64>> {
+        self.read_worn(ped)
+    }
+
+    fn apply_look(&mut self, ped: GameRef, items: &[u64]) {
+        self.dresser.push(ped, items);
+    }
+
     fn release_world(&mut self) {
         self.n.call("PAUSE_CLOCK", &[0, 0]);
         self.n.call("CLEAR_WEATHER_TYPE_PERSIST", &[]);

@@ -37,6 +37,9 @@ pub struct StubEntity {
     /// Vehicles: the last steering bias given, and whether the engine was started.
     pub steer: Option<f32>,
     pub engine: bool,
+    /// Appearance: what it wears (keys), and looks applied to it.
+    pub look: Vec<u64>,
+    pub looks_applied: u32,
 }
 
 #[derive(Debug, Default)]
@@ -112,6 +115,8 @@ impl StubGame {
                 ambient: false,
                 steer: None,
                 engine: false,
+                look: Vec::new(),
+                looks_applied: 0,
             },);
         r
     }
@@ -390,6 +395,15 @@ impl Game for StubGame {
     }
     fn freeze_weather(&mut self, frozen: bool) {
         self.weather_frozen = frozen;
+    }
+    fn worn_look(&mut self, ped: GameRef) -> Option<Vec<u64>> {
+        self.entities.get(&ped).map(|e| e.look.clone())
+    }
+    fn apply_look(&mut self, ped: GameRef, items: &[u64]) {
+        if let Some(e) = self.entities.get_mut(&ped) {
+            e.look = items.to_vec();
+            e.looks_applied += 1;
+        }
     }
     fn release_world(&mut self) {
         self.clock_paused = false;

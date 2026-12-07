@@ -32,7 +32,15 @@ pub struct Player {
     pub pop_followers: Vec<u16>,
     /// It takes part in time and weather sync (ClientMsg::Prefs; on by default).
     pub world_sync: bool,
+    /// Its look (model, appearance items) as last sent, when it was last passed on, and whether
+    /// a newer one waits (at most [`LOOK_RELAY_MS`] apart).
+    pub look: Option<(u64, Vec<u64>)>,
+    pub look_sent_ms: u64,
+    pub look_pending: bool,
 }
+
+/// A player's looks are passed on at most this often (ms); the last one always goes.
+pub const LOOK_RELAY_MS: u64 = 250;
 
 #[derive(Debug, Clone)]
 pub struct Entity {
@@ -367,6 +375,9 @@ mod tests {
                 pop_host: SERVER_ID,
                 pop_followers: Vec::new(),
                 world_sync: true,
+                look: None,
+                look_sent_ms: 0,
+                look_pending: false,
             },
         );
     }

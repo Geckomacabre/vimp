@@ -18,6 +18,7 @@ pub mod ffi;
 pub mod game;
 pub mod host;
 pub mod ini;
+pub mod look;
 
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -28,7 +29,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use vimp_client::ui::UiAction;
-use vimp_client::{Client, ClientConfig, ClientResources, CombatConfig, MotionConfig, NoClientScripts, PopulationConfig, RemoteMotion, SharedGame, WorldConfig};
+use vimp_client::{Client, ClientConfig, ClientResources, CombatConfig, MotionConfig, NoClientScripts, PopulationConfig, RemoteMotion, SharedGame, WorldConfig, AppearanceConfig};
 use vimp_script::NativeTable;
 
 use crate::game::LarpGame;
@@ -297,11 +298,15 @@ fn run() {
         combat: combat_config(&ini),
         population: population_config(&ini),
         world: world_config(&ini),
+        appearance: appearance_config(&ini),
         ..Default::default()
     };
     let mut larp = LarpGame::new();
     larp.combat = cfg.combat.combat;
     larp.friendly_fire = cfg.combat.friendly_fire;
+    // Kept while the worn clothes list is read the first time: found at the next start, that
+    // read stopped the game, and it is not tried again (see look.rs).
+    larp.look_marker = Some(dir.join("vimp-look-check.tmp"));
     let game = Rc::new(RefCell::new(larp));
     let shared: SharedGame = game.clone();
     let mut client = Client::new(cfg, shared.clone(), Box::new(NoClientScripts));
@@ -384,6 +389,15 @@ fn world_config(ini: &Ini) -> WorldConfig {
     WorldConfig { enabled: if ini.get("world_sync").is_empty() { d.enabled } else { ini.flag("world_sync") } }
 }
 
+/// Appearance sync from vimp.ini (a missing key: on, every second).
+fn appearance_config(ini: &Ini) -> AppearanceConfig {
+    let d = AppearanceConfig::default();
+    AppearanceConfig {
+        enabled: if ini.get("appearance").is_empty() { d.enabled } else { ini.flag("appearance") },
+        interval_ms: ini.num("appearance_interval_ms", d.interval_ms).clamp(250, 10_000),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -410,6 +424,18 @@ population_peds = 5
 friendly_fire = 0
 "));
         assert!(!c.combat && !c.friendly_fire);
+    }
+
+    #[test]
+    fn appearance_settings() {
+        let d = AppearanceConfig::default();
+        assert_eq!(appearance_config(&Ini::parse(ini::TEMPLATE)), d);
+        assert_eq!(appearance_config(&Ini::parse("")), d);
+        let a = appearance_config(&Ini::parse("appearance = 0
+appearance_interval_ms = 5
+"));
+        assert!(!a.enabled);
+        assert_eq!(a.interval_ms, 250, "clamped");
     }
 
     #[test]

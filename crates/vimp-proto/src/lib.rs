@@ -13,7 +13,7 @@ pub mod weather;
 
 pub use codec::DecodeError;
 pub use msg::{
-    BagId, ClientMsg, EntityKind, EntityState, FileInfo, PROTOCOL_VERSION, PlayerState, ResourceInfo, SERVER_ID, ServerMsg, Victim,
+    BagId, ClientMsg, EntityKind, EntityState, FileInfo, MAX_LOOK_ITEMS, PROTOCOL_VERSION, PlayerState, ResourceInfo, SERVER_ID, ServerMsg, Victim,
     WorldState, entity_flags, file_hash, flags, manifest_hash,
 };
 pub use value::Value;
@@ -103,8 +103,11 @@ mod fuzz {
                 weather: self.next() as u32,
             }
         }
+        fn items(&mut self) -> Vec<u64> {
+            (0..self.below(MAX_LOOK_ITEMS as u64 + 1)).map(|_| self.next()).collect()
+        }
         fn client(&mut self) -> ClientMsg {
-            match self.below(16) {
+            match self.below(17) {
                 0 => ClientMsg::Hello { proto: self.next() as u16, name: self.s(), build: self.s(), password: self.s() },
                 1 => ClientMsg::ResourcesReady { manifest: [self.next() as u8; 16] },
                 2 => ClientMsg::RequestFile { resource: self.s(), path: self.s() },
@@ -120,11 +123,12 @@ mod fuzz {
                 12 => ClientMsg::Damage { victim: self.victim(), amount: self.next() as u16, weapon: self.next() as u32 },
                 13 => ClientMsg::Prefs { population_priority: self.next() as u8, world_sync: self.below(2) == 0 },
                 14 => ClientMsg::World(self.world()),
+                15 => ClientMsg::Look { model: self.next(), items: self.items() },
                 _ => ClientMsg::Bye,
             }
         }
         fn server(&mut self) -> ServerMsg {
-            match self.below(21) {
+            match self.below(22) {
                 0 => ServerMsg::Welcome {
                     proto: self.next() as u16,
                     player_id: self.next() as u16,
@@ -171,6 +175,7 @@ mod fuzz {
                     transition: self.below(600) as f32,
                     forced: self.below(2) == 0,
                 },
+                20 => ServerMsg::Look { player: self.next() as u16, model: self.next(), items: self.items() },
                 _ => ServerMsg::Kick { reason: self.s() },
             }
         }
@@ -218,6 +223,22 @@ mod fuzz {
         let s = PlayerState { pos: [f32::NAN, 1.0, f32::INFINITY], ..Default::default() };
         let ClientMsg::State(back) = ClientMsg::decode(&ClientMsg::State(s).encode()).unwrap() else { panic!() };
         assert_eq!(back.pos, [0.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn looks_are_capped() {
+        let items: Vec<u64> = (0..MAX_LOOK_ITEMS as u64 + 10).collect();
+        let m = ClientMsg::Look { model: 7, items: items.clone() };
+        let ClientMsg::Look { items: back, .. } = ClientMsg::decode(&m.encode()).unwrap() else { panic!() };
+        assert_eq!(back, items[..MAX_LOOK_ITEMS], "sent capped");
+        // A hostile count (65) is refused, not read.
+        let mut bytes = ServerMsg::Look { player: 1, model: 7, items: vec![1; MAX_LOOK_ITEMS] }.encode();
+        assert_eq!(bytes[11], MAX_LOOK_ITEMS as u8);
+        bytes[11] = MAX_LOOK_ITEMS as u8 + 1;
+        bytes.extend_from_slice(&[0; 8]);
+        assert!(ServerMsg::decode(&bytes).is_err());
+        let empty = ServerMsg::Look { player: 1, model: 7, items: vec![] };
+        assert_eq!(ServerMsg::decode(&empty.encode()).unwrap(), empty, "an empty look is a look");
     }
 
     #[test]

@@ -57,6 +57,14 @@ Larp only (title build b99f876b74d4a77f).
   once the first time) and the game's own weather cycle is frozen in between. The console and
   scripts (`world_weather`, `SetWorldWeather`...) override in both modes, the source's game
   included. Leaving gives each game its own clock and weather back.
+- **Appearance.** Each client reads its player's worn items (clothing, hair: the title's worn
+  list, `_0x21657BA953693A3B`) every second and sends its look (model + item keys) when it
+  changes; the server keeps it for late joiners. A replica with that model is dressed the way
+  the title's scripts dress a ped: a new appearance request, the replica's own body captured,
+  each item that has a slot and fits the body added, then finalized and applied through
+  Larp's look wrappers (`script_call` 0xFFFFFF05/0xFFFFFF06, Larp 2026-12-06 or later), the
+  request released. Re-dressed when the look changes or the replica is remade. Population
+  clones keep the game's own look.
 
 ## Building
 
@@ -119,6 +127,7 @@ default resources end to end with two and three clients (`tests/resources.rs`), 
 | `population_radius`, `population_peds`, `population_vehicles` | 110, 20, 12 | shared within this distance of the other players, at most this many |
 | `population_cleanup` | 1 | showing another player's population removes your game's own ambient peds/cars near you |
 | `cull_range` | 400 | others' entities further than this are not made in your game (0: all) |
+| `appearance`, `appearance_interval_ms` | 1, 1000 | your clothes and hair are sent and others' shown on their peds; how often yours are read |
 | `world_sync` | 1 | your game shows the server's time and weather (and may be the source others follow); 0: your own |
 
 Every key can be set by an environment variable `VIMP_<KEY>` (`VIMP_NAME`, `VIMP_PORT`,

@@ -78,6 +78,10 @@ cull_range = 400
 ; Time and weather sync: your game shows the server's clock and weather (1), and may be the one
 ; others follow (the host's server.cfg picks: sv_worldSync host|server|off), or keeps its own (0).
 world_sync = 1
+; Appearance sync: others see your clothes and hair on your ped, and you theirs (1), or the
+; model's default look (0). Your worn items are read this often (ms).
+appearance = 1
+appearance_interval_ms = 1000
 ";
 
 #[derive(Debug, Clone, Default)]

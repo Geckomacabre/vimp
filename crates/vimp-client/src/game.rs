@@ -162,6 +162,17 @@ pub trait Game {
     /// Gives the clock and the weather back to the game (left the server, sync off).
     fn release_world(&mut self) {}
 
+    // ---- appearance (`appearance = 1`). The defaults know nothing and do nothing.
+
+    /// What a ped wears (clothing, hair): appearance keys `item | variant << 32`, in the game's
+    /// order. None: not known now (never sent as an empty look); Some(empty): wears nothing.
+    fn worn_look(&mut self, _ped: GameRef) -> Option<Vec<u64>> {
+        None
+    }
+    /// Dresses a ped (a replica) in these keys over its own body. Asynchronous; a newer look for
+    /// the same ped replaces one not started yet.
+    fn apply_look(&mut self, _ped: GameRef, _items: &[u64]) {}
+
     /// Moves the local player (radians; a NaN heading keeps the current one).
     fn teleport_local(&mut self, pos: [f32; 3], heading: f32);
     /// The side panel (overlay text format) or none.

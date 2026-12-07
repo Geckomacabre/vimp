@@ -24,6 +24,7 @@ use crate::interp::Buffer;
 use crate::motion::{self, JumpDetector, MotionConfig, RemoteMotion};
 use crate::ui::{Status, Ui, UiAction};
 use crate::world::{ClientWorld, EntityInfo, PlayerInfo, ScriptRequest};
+use crate::look::{AppearanceConfig, LookSender, RemoteLook};
 use crate::worldsync::{WorldClient, WorldConfig};
 
 pub type CShared = Rc<RefCell<ClientWorld>>;
@@ -91,6 +92,8 @@ pub struct ClientConfig {
     pub population: PopulationConfig,
     /// The server's time and weather (vimp.ini: world_sync).
     pub world: WorldConfig,
+    /// Other players' clothing and hair on their replicas (vimp.ini: appearance...).
+    pub appearance: AppearanceConfig,
 }
 
 impl Default for ClientConfig {
@@ -108,6 +111,7 @@ impl Default for ClientConfig {
             combat: CombatConfig::default(),
             population: PopulationConfig::default(),
             world: WorldConfig::default(),
+            appearance: AppearanceConfig::default(),
         }
     }
 }
@@ -154,6 +158,8 @@ struct Remote {
     health: HealthTrack,
     /// Seated: the next check that it still is.
     next_seat_check_ms: u64,
+    /// What the player wears, and the replica dressed in it.
+    look: RemoteLook,
 }
 
 impl Remote {
@@ -167,6 +173,7 @@ impl Remote {
             aiming: false,
             health: HealthTrack::default(),
             next_seat_check_ms: 0,
+            look: RemoteLook::default(),
         }
     }
 }
@@ -260,6 +267,8 @@ pub struct Client {
     pop_doomed: Vec<(GameRef, EntityKind)>,
     /// Time and weather: the server's, applied here (or ours, reported).
     pub sync: WorldClient,
+    /// Appearance: our look as last sent.
+    looks: LookSender,
 }
 
 impl Client {
@@ -302,6 +311,7 @@ impl Client {
             pop_listed: true,
             pop_doomed: Vec::new(),
             sync: WorldClient::new(),
+            looks: LookSender::default(),
         }
     }
 
@@ -451,6 +461,7 @@ impl Client {
             let mut g = self.game.borrow_mut();
             self.sync.reset(&mut *g);
         }
+        self.looks.reset();
         self.pop_known.clear();
         self.pop_pending.clear();
         self.pop_live.clear();
@@ -783,6 +794,11 @@ impl Client {
                 }
                 self.role = role;
             }
+            ServerMsg::Look { player, model, items } => {
+                if let Some(r) = self.remotes.get_mut(&player) {
+                    r.look.set(model, items);
+                }
+            }
             ServerMsg::World { source, state, transition, forced } => {
                 if source != self.sync.source {
                     let me = self.world.borrow().me;
@@ -946,6 +962,13 @@ impl Client {
         let Some(local) = local else { return };
         if let Some(p) = self.world.borrow_mut().players.get_mut(&me) {
             p.ped = Some(local.ped);
+        }
+        let look = {
+            let mut g = self.game.borrow_mut();
+            self.looks.poll(&mut *g, &self.cfg.appearance, local.ped, local.state.model, now_ms)
+        };
+        if let Some((model, items)) = look {
+            self.send(Channel::Reliable, &ClientMsg::Look { model, items });
         }
         let mut state = local.state;
         state.vehicle = 0;
@@ -1169,6 +1192,8 @@ impl Client {
                     SpawnStatus::Done(e) => {
                         r.ped = Slot::Live { entity: e, model, ours: true };
                         r.foot.placed = false;
+                        // A new replica: dressed again.
+                        r.look.forget_replica();
                     }
                     SpawnStatus::Failed(why) => {
                         drop(g);
@@ -1187,6 +1212,7 @@ impl Client {
                         r.weapon = 0;
                         continue;
                     }
+                    r.look.dress(&mut *g, &self.cfg.appearance, entity, model);
                     let dead = target.has(flags::DEAD);
                     if cc.combat || cc.friendly_fire {
                         let out = r.health.update(&mut *g, &cc, entity, my_ped, my_vehicle, i32::from(target.health), dead, now_ms);

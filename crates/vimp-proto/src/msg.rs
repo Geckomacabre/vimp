@@ -11,9 +11,11 @@
 use crate::codec::{DecodeError, Reader, Result, Writer};
 
 /// Bumped on every incompatible change; Hello carries it and the server refuses others.
-pub const PROTOCOL_VERSION: u16 = 5;
+pub const PROTOCOL_VERSION: u16 = 6;
 /// Player id meaning "the server" (event source) or "nobody" (entity owner).
 pub const SERVER_ID: u16 = 0xFFFF;
+/// Most appearance items (clothing, hair) in one look.
+pub const MAX_LOOK_ITEMS: usize = 64;
 /// Largest file chunk sent in one message.
 pub const CHUNK: usize = 16 * 1024;
 
@@ -360,6 +362,9 @@ pub enum ClientMsg {
     Prefs { population_priority: u8, world_sync: bool },
     /// The world sync authority's game clock and weather (only taken from the authority).
     World(WorldState),
+    /// This player's look: its ped model and the appearance items it wears (clothing, hair),
+    /// each a key `item | variant << 32`, in the game's order (at most [`MAX_LOOK_ITEMS`]).
+    Look { model: u64, items: Vec<u64> },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -403,6 +408,28 @@ pub enum ServerMsg {
     /// when the server keeps them itself. `state` None: nothing known yet. `transition`: seconds
     /// a weather change takes (0: at once).
     World { source: u16, state: Option<WorldState>, transition: f32, forced: bool },
+    /// Another player's look (as [`ClientMsg::Look`]): shown on its replica when the model matches.
+    Look { player: u16, model: u64, items: Vec<u64> },
+}
+
+fn write_look(w: &mut Writer, model: u64, items: &[u64]) {
+    w.u64(model).var(items.len().min(MAX_LOOK_ITEMS) as u64);
+    for k in items.iter().take(MAX_LOOK_ITEMS) {
+        w.u64(*k);
+    }
+}
+
+fn read_look(r: &mut Reader) -> Result<(u64, Vec<u64>)> {
+    let model = r.u64()?;
+    let n = r.list_len()?;
+    if n > MAX_LOOK_ITEMS {
+        return Err(DecodeError::TooLong(n));
+    }
+    let mut items = Vec::with_capacity(n);
+    for _ in 0..n {
+        items.push(r.u64()?);
+    }
+    Ok((model, items))
 }
 
 fn write_states(w: &mut Writer, s: &[(u32, EntityState)]) {
@@ -488,6 +515,10 @@ impl ClientMsg {
                 w.u8(15);
                 st.write(&mut w);
             }
+            ClientMsg::Look { model, items } => {
+                w.u8(16);
+                write_look(&mut w, *model, items);
+            }
         }
         w.into_inner()
     }
@@ -518,6 +549,10 @@ impl ClientMsg {
             13 => ClientMsg::Damage { victim: Victim::read(&mut r)?, amount: r.u16()?, weapon: r.u32()? },
             14 => ClientMsg::Prefs { population_priority: r.u8()?, world_sync: r.bool()? },
             15 => ClientMsg::World(WorldState::read(&mut r)?),
+            16 => {
+                let (model, items) = read_look(&mut r)?;
+                ClientMsg::Look { model, items }
+            }
             t => return Err(DecodeError::BadTag("client message", u64::from(t))),
         };
         r.finish()?;
@@ -614,6 +649,10 @@ impl ServerMsg {
                 }
                 w.f32(*transition).bool(*forced);
             }
+            ServerMsg::Look { player, model, items } => {
+                w.u8(21).u16(*player);
+                write_look(&mut w, *model, items);
+            }
         }
         w.into_inner()
     }
@@ -678,6 +717,11 @@ impl ServerMsg {
                 let state = if r.bool()? { Some(WorldState::read(&mut r)?) } else { None };
                 let transition = finite(r.f32()?).clamp(0.0, 600.0);
                 ServerMsg::World { source, state, transition, forced: r.bool()? }
+            }
+            21 => {
+                let player = r.u16()?;
+                let (model, items) = read_look(&mut r)?;
+                ServerMsg::Look { player, model, items }
             }
             t => return Err(DecodeError::BadTag("server message", u64::from(t))),
         };
