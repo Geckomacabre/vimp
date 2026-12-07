@@ -31,9 +31,14 @@ Larp only (title build b99f876b74d4a77f).
   each file's hash checked), computes the manifest hash itself and sends it back; a mismatch
   refuses the join. Then the world: players, replicated state bags, networked entities.
 - **Players.** Each client streams its ped's state (position, heading, velocity, model,
-  vehicle and seat, health, flags) 20 times a second on the unsequenced channel; the server
-  relays snapshots; clients show remote players as peds driven along an interpolation buffer
-  (100 ms in the past, short extrapolation).
+  vehicle and seat, health, flags) 20 times a second on a fixed schedule (not every frame) on
+  the unsequenced channel; the server relays snapshots; clients show remote players as peds
+  driven along an interpolation buffer (100 ms in the past, more for a sender whose updates
+  arrive sparse or late, then extrapolation).
+- **Vehicles.** A car's owner also sends its turn rate (from its rotation between sends).
+  Copies are steered by physics (velocity and rotation, eased the same at any frame rate),
+  extrapolated along the turn when updates are late, their wheels turned to match the turn
+  rate and their engine running; passengers sit in their real seat, re-checked every second.
 - **Entities.** Networked vehicles/peds/objects have net ids from the server and one owner
   that simulates and streams them. The server decides ownership: a vehicle's driver owns it;
   an entity whose owner left goes to the nearest player in range (client-made ones with nobody
@@ -93,7 +98,10 @@ default resources end to end with two and three clients (`tests/resources.rs`), 
 | `menu_key`, `chat_key` | F7, T | |
 | `server_cfg` | `vimp-server\server.cfg` | the listen server's config |
 | `natives`, `natives_json` | the Script Hook VI folder's `native-names.txt` | native names (and optional NativeDB signatures) for scripts |
-| `interp_delay_ms`, `send_rate` | 100, 20 | |
+| `interp_delay_ms`, `send_rate` | 100, 20 | the interpolation delay; updates you send a second (a fixed rate, whatever your fps) |
+| `adaptive_delay` | 1 | the delay grows for a player whose updates arrive sparse or late (up to 400 ms) |
+| `vehicle_smoothing`, `vehicle_turn` | 1, 0.25 | cars driven by physics, not placed; how fast their rotation follows (per 60 Hz frame) |
+| `vehicle_steer` | 1 | other players' cars turn their wheels to match their turn rate |
 | `combat` | 1 | other players' weapon in hand, aiming and shots are sent and shown |
 | `friendly_fire` | 1 | your hits on other players (and on cars/peds they own) are sent to them; theirs are applied to you |
 | `max_shots_per_s` | 20 | most of your shots sent a second |

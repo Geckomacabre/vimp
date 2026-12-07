@@ -148,18 +148,21 @@ struct Remote {
     weapon: u32,
     aiming: bool,
     health: HealthTrack,
+    /// Seated: the next check that it still is.
+    next_seat_check_ms: u64,
 }
 
 impl Remote {
-    fn new(delay_ms: i64) -> Self {
+    fn new(buf: Buffer<PlayerState>) -> Self {
         Self {
-            buf: Buffer::new(delay_ms),
+            buf,
             ped: Slot::None,
             seated: None,
             foot: Foot::default(),
             weapon: 0,
             aiming: false,
             health: HealthTrack::default(),
+            next_seat_check_ms: 0,
         }
     }
 }
@@ -183,8 +186,15 @@ struct NetEnt {
     /// A ped clone: its walking, and the vehicle (net id) and seat it sits in here.
     foot: Foot,
     seated: Option<(u32, i8)>,
-    /// Owned: states made, for the distance-scaled send rate.
+    /// Owned: states made, for the distance-scaled send rate; the rotation last sampled and the
+    /// angular velocity from it.
     sends: u32,
+    last_rot: Option<([f32; 3], u64)>,
+    ang_vel: [f32; 3],
+    /// A replica vehicle: the last frame it was steered (for frame-rate independent easing),
+    /// and whether its engine was started here.
+    last_drive_ms: Option<u64>,
+    engine: bool,
 }
 
 struct Partial {
@@ -279,6 +289,13 @@ impl Client {
             probe_cursor: 0,
             next_pop_pass_ms: 0,
         }
+    }
+
+    /// An interpolation buffer with the configured delay (adaptive unless turned off).
+    fn new_buf<S: crate::interp::Sample>(&self) -> Buffer<S> {
+        let mut b = Buffer::new(self.cfg.interp_delay_ms);
+        b.adaptive = self.cfg.motion.adaptive_delay;
+        b
     }
 
     pub fn set_scripts(&mut self, scripts: Box<dyn ClientScripts>) {
@@ -612,7 +629,8 @@ impl Client {
             }
             ServerMsg::PlayerJoined { id, name } => {
                 self.world.borrow_mut().players.insert(id, PlayerInfo { name: name.clone(), ..Default::default() });
-                self.remotes.insert(id, Remote::new(self.cfg.interp_delay_ms));
+                let buf = self.new_buf();
+                self.remotes.insert(id, Remote::new(buf));
                 if self.phase == Phase::Ready {
                     self.ui.add_chat("vimp", &format!("{name} joined"), 0xA0E0A0, now_ms);
                 }
@@ -674,7 +692,7 @@ impl Client {
                         model,
                         owner,
                         slot: slot.clone(),
-                        buf: Buffer::new(self.cfg.interp_delay_ms),
+                        buf: self.new_buf(),
                         spawn_pos: pos,
                         heading,
                         placed: false,
@@ -683,6 +701,10 @@ impl Client {
                         foot: Foot::default(),
                         seated: None,
                         sends: 0,
+                        last_rot: None,
+                        ang_vel: [0.0; 3],
+                        last_drive_ms: None,
+                        engine: false,
                     },
                 );
                 let game = if let Slot::Live { entity, .. } = slot { Some(entity) } else { None };
@@ -715,6 +737,7 @@ impl Client {
                     e.owner = owner;
                     // Fresh samples from the new owner only.
                     e.buf = Buffer::new(self.cfg.interp_delay_ms);
+                    e.buf.adaptive = self.cfg.motion.adaptive_delay;
                 }
                 if let Some(e) = self.world.borrow_mut().entities.get_mut(&net_id) {
                     e.owner = owner;
@@ -919,11 +942,14 @@ impl Client {
                 None => {}
             }
         }
+        // A fixed schedule (not "interval since the last send"): at 20 fps with a 20/s rate every
+        // frame sends, where frames a little under 50 ms apart used to skip every other one. A
+        // game slower than the rate sends every frame.
         let interval = 1000 / u64::from(self.cfg.send_rate.max(1));
-        if now_ms.saturating_sub(self.last_send_ms) < interval {
+        if now_ms < self.last_send_ms {
             return;
         }
-        self.last_send_ms = now_ms;
+        self.last_send_ms = if now_ms - self.last_send_ms > interval { now_ms + interval } else { self.last_send_ms + interval };
         state.time_ms = now_ms as u32;
         self.send(Channel::Sequenced, &ClientMsg::State(state));
         // Entities we own; shared spawns that are gone here (deleted by the plugin that made them)
@@ -949,6 +975,17 @@ impl Client {
                     continue;
                 }
                 let Some(mut s) = g.entity_state(entity) else { continue };
+                // Angular velocity from the rotation since the last sample sent.
+                if let Some((r0, t0)) = e.last_rot {
+                    let dt = now_ms.saturating_sub(t0) as f32 / 1000.0;
+                    if dt > 0.005 && dt < 1.0 {
+                        let w = |i: usize| crate::interp::lerp_angle(0.0, s.rot[i] - r0[i], 1.0) / dt;
+                        let raw = [w(0), w(1), w(2)];
+                        s.ang_vel = [e.ang_vel[0] * 0.3 + raw[0] * 0.7, e.ang_vel[1] * 0.3 + raw[1] * 0.7, e.ang_vel[2] * 0.3 + raw[2] * 0.7];
+                    }
+                }
+                e.last_rot = Some((s.rot, now_ms));
+                e.ang_vel = s.ang_vel;
                 if self.cfg.population.enabled && Some(entity) != my_vehicle {
                     let nearest = others.iter().map(|p| motion::dist(*p, s.pos)).fold(f32::MAX, f32::min);
                     e.sends = e.sends.wrapping_add(1);
@@ -1143,6 +1180,25 @@ impl Client {
                                 r.foot.placed = false;
                             }
                             _ => {}
+                        }
+                    } else if let Some((v, seat)) = r.seated
+                        && now_ms >= r.next_seat_check_ms
+                    {
+                        // Still in its seat? (Thrown out, jacked, the car remade): seated again.
+                        r.next_seat_check_ms = now_ms + 1000;
+                        let veh = self.ents.get(&v).and_then(|e| match e.slot {
+                            Slot::Live { entity, .. } => Some(entity),
+                            _ => None,
+                        });
+                        if let Some(ve) = veh
+                            && g.ped_vehicle(entity).is_some_and(|(pv, _)| pv != ve)
+                        {
+                            g.seat_ped(entity, Some(ve), seat);
+                        } else if let Some(ve) = veh
+                            && g.ped_vehicle(entity).is_none()
+                            && g.exists(ve)
+                        {
+                            g.seat_ped(entity, Some(ve), seat);
                         }
                     }
                     if r.seated.is_none() && !dead {
@@ -1719,15 +1775,26 @@ fn drive_on_foot(g: &mut dyn Game, mc: &MotionConfig, r: &mut Foot, ped: GameRef
 
 /// `vehicle_smoothing = 1`: a vehicle someone else drives keeps its physics (gravity, collision,
 /// suspension); it gets the sender's velocity plus a capped correction toward where it should
-/// be, and its rotation eased toward the sender's. Teleported only when far off, overturned, or
-/// stuck off its track.
+/// be, and its rotation eased toward the sender's (at the same pace whatever the frame rate; the
+/// target is extrapolated along the angular velocity between sparse updates). Its wheels are
+/// turned to the steering its turn rate implies, and its engine runs. Teleported only when far
+/// off, overturned, or stuck off its track.
 #[allow(clippy::too_many_arguments)]
 fn steer_vehicle(g: &mut dyn Game, mc: &MotionConfig, e: &mut NetEnt, entity: GameRef, t: &EntityState, cur: Option<[f32; 3]>, err: f32, now_ms: u64) {
     let rot = g.entity_rot(entity);
+    let dt_ms = e.last_drive_ms.map_or(16, |l| now_ms.saturating_sub(l).clamp(1, 250));
+    e.last_drive_ms = Some(now_ms);
     if err > 1.5 {
         e.off_since.get_or_insert(now_ms);
     } else {
         e.off_since = None;
+    }
+    if !e.engine && motion::horizontal_speed(t.vel) > 1.0 {
+        g.engine_on(entity);
+        e.engine = true;
+    }
+    if mc.vehicle_steer {
+        g.steer_wheels(entity, motion::steer_bias(t));
     }
     let stuck = e.off_since.is_some_and(|s| now_ms.saturating_sub(s) > 1500);
     if !e.placed || cur.is_none() || err > mc.vehicle_snap || stuck || motion::overturned(t, rot) {
@@ -1737,6 +1804,6 @@ fn steer_vehicle(g: &mut dyn Game, mc: &MotionConfig, e: &mut NetEnt, entity: Ga
         return;
     }
     let vel = motion::vehicle_velocity(mc, t, cur.unwrap_or(t.pos));
-    let r = motion::vehicle_rotation(mc, t, rot);
+    let r = motion::vehicle_rotation_dt(mc, t, rot, dt_ms as f32 / 1000.0);
     g.steer_entity(entity, vel, r, t);
 }

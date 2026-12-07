@@ -34,6 +34,9 @@ pub struct StubEntity {
     pub aiming_at: Option<[f32; 3]>,
     /// Population: made by the game itself (ambient), not by a script or vimp.
     pub ambient: bool,
+    /// Vehicles: the last steering bias given, and whether the engine was started.
+    pub steer: Option<f32>,
+    pub engine: bool,
 }
 
 #[derive(Debug, Default)]
@@ -94,6 +97,8 @@ impl StubGame {
                 damage_taken: Vec::new(),
                 aiming_at: None,
                 ambient: false,
+                steer: None,
+                engine: false,
             },);
         r
     }
@@ -253,6 +258,7 @@ impl Game for StubGame {
             flags: if e.health <= 0 { vimp_proto::entity_flags::DEAD } else { 0 },
             vehicle: 0,
             seat: 0,
+            ang_vel: [0.0; 3],
         })
     }
     fn drive_entity(&mut self, entity: GameRef, target: &EntityState, snap: bool) {
@@ -323,6 +329,16 @@ impl Game for StubGame {
             .filter(|(_, e)| e.ambient && e.kind == kind && e.health > 0 && d(e.pos) <= radius)
             .min_by(|a, b| d(a.1.pos).partial_cmp(&d(b.1.pos)).unwrap_or(std::cmp::Ordering::Equal))
             .map(|(r, _)| *r)
+    }
+    fn steer_wheels(&mut self, vehicle: GameRef, bias: f32) {
+        if let Some(e) = self.entities.get_mut(&vehicle) {
+            e.steer = Some(bias);
+        }
+    }
+    fn engine_on(&mut self, vehicle: GameRef) {
+        if let Some(e) = self.entities.get_mut(&vehicle) {
+            e.engine = true;
+        }
     }
     fn suppress_population(&mut self) {
         self.suppressed += 1;

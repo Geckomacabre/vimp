@@ -526,4 +526,46 @@ fn population_is_shared_by_the_nearest_host() {
     rig.until("Bob's car and driver clones are gone", |r| clone_of(r, CAR).is_none() && clone_of(r, DRIVER).is_none());
 }
 
+/// Vehicles from a slow sender (15 updates a second, as a 15 fps PC): Ann drives a left-hand
+/// circle; Bob's copy follows it, its engine runs and its wheels are turned left (the steering
+/// its turn rate implies, from the angular velocity Ann's client sends).
+#[test]
+fn sparse_vehicle_updates_turn_and_steer_the_copy() {
+    let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
+    let a = rig.add_with(ClientConfig { name: "Ann".into(), send_rate: 15, ..Default::default() }, [120.0, 200.0, 30.0]);
+    let b = rig.add("Bob", [100.0, 230.0, 30.0], "");
+    rig.until("both joined", |r| r.c(a).phase == Phase::Ready && r.c(b).phase == Phase::Ready);
+    let car = {
+        let mut g = rig.g(a);
+        let car = g.make(EntityKind::Vehicle, CAR, [120.0, 200.0, 30.0], 0.0);
+        g.local_vehicle = Some(car);
+        car
+    };
+    rig.until("the car is networked", |r| r.c(a).entity_refs().iter().any(|(_, _, g)| *g == Some(car)));
+    let net = rig.c(a).entity_refs().iter().find(|(_, _, g)| *g == Some(car)).unwrap().0;
+    let copy = |r: &Rig| r.c(b).entity_refs().iter().find(|(id, _, _)| *id == net).and_then(|e| e.2);
+    rig.until("Bob has a copy", |r| copy(r).is_some());
+    // A circle of 20 m around (100, 200) at 10 m/s: 0.5 rad/s to the left.
+    let (r0, w) = (20.0f32, 0.5f32);
+    let t0 = Instant::now();
+    let mut end = [0.0f32; 3];
+    while t0.elapsed() < Duration::from_millis(1500) {
+        let h = t0.elapsed().as_secs_f32() * w;
+        let pos = [100.0 + r0 * h.cos(), 200.0 + r0 * h.sin(), 30.0];
+        let vel = [-h.sin() * r0 * w, h.cos() * r0 * w, 0.0];
+        rig.g(a).walk(pos, h, vel);
+        end = pos;
+        rig.step();
+    }
+    let c = copy(&rig).unwrap();
+    {
+        let g = rig.g(b);
+        let e = &g.entities[&c];
+        assert!(e.engine, "engine started: {e:?}");
+        assert!(e.steer.is_some_and(|s| s > 0.1), "wheels turned left: {:?}", e.steer);
+        assert!(e.steers > 10, "steered, not placed: {e:?}");
+    }
+    rig.until("the copy ends where Ann stopped", |r| dist(r.g(b).entities[&c].pos, end) < 1.5);
+}
+
 fn _shared_is_rc(_: &Shared) {}

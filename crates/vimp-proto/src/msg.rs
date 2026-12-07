@@ -11,7 +11,7 @@
 use crate::codec::{DecodeError, Reader, Result, Writer};
 
 /// Bumped on every incompatible change; Hello carries it and the server refuses others.
-pub const PROTOCOL_VERSION: u16 = 3;
+pub const PROTOCOL_VERSION: u16 = 4;
 /// Player id meaning "the server" (event source) or "nobody" (entity owner).
 pub const SERVER_ID: u16 = 0xFFFF;
 /// Largest file chunk sent in one message.
@@ -151,6 +151,8 @@ pub struct EntityState {
     /// Pitch, roll, yaw in radians (yaw is the heading).
     pub rot: [f32; 3],
     pub vel: [f32; 3],
+    /// Angular velocity (pitch, roll, yaw rates in rad/s), for extrapolation and steering.
+    pub ang_vel: [f32; 3],
     /// Health in the owner's game (0 unknown).
     pub health: u16,
     /// [`entity_flags`].
@@ -165,7 +167,7 @@ impl EntityState {
         self.flags & flag != 0
     }
     fn write(&self, w: &mut Writer) {
-        w.u32(self.time_ms).vec3(self.pos).vec3(self.rot).vec3(self.vel).u16(self.health).u8(self.flags);
+        w.u32(self.time_ms).vec3(self.pos).vec3(self.rot).vec3(self.vel).vec3(self.ang_vel).u16(self.health).u8(self.flags);
         w.var(u64::from(self.vehicle)).u8(self.seat as u8);
     }
     fn read(r: &mut Reader) -> Result<Self> {
@@ -174,6 +176,7 @@ impl EntityState {
             pos: finite3(r.vec3()?),
             rot: finite3(r.vec3()?),
             vel: finite3(r.vec3()?),
+            ang_vel: finite3(r.vec3()?),
             health: r.u16()?,
             flags: r.u8()?,
             vehicle: r.var()? as u32,

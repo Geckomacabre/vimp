@@ -72,7 +72,7 @@ mod fuzz {
             }
         }
         fn es(&mut self) -> EntityState {
-            EntityState { time_ms: self.next() as u32, pos: self.v3(), rot: self.v3(), vel: self.v3(), health: self.next() as u16, flags: self.next() as u8, vehicle: self.next() as u32, seat: self.next() as i8 }
+            EntityState { time_ms: self.next() as u32, pos: self.v3(), rot: self.v3(), vel: self.v3(), ang_vel: self.v3(), health: self.next() as u16, flags: self.next() as u8, vehicle: self.next() as u32, seat: self.next() as i8 }
         }
         fn bag(&mut self) -> BagId {
             match self.below(3) {

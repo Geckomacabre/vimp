@@ -129,6 +129,32 @@ impl LarpGame {
         }
     }
 
+    /// The seat `ped` has in `v`: GET_PED_IN_VEHICLE_SEAT(v, seat) for the driver (-1) and the
+    /// seats after it, so passengers are not all put in the front seat (0) on the other side.
+    fn seat_of(&mut self, v: GameRef, ped: GameRef) -> i8 {
+        for seat in -1i8..=6 {
+            let Some(r) = self.n.call("GET_PED_IN_VEHICLE_SEAT", &[v[0], v[1], i64::from(seat) as u64]) else { return 0 };
+            if [r[0], r[1]] == ped {
+                return seat;
+            }
+        }
+        0
+    }
+
+    /// GET_ENTITY_SPEED_VECTOR(e, 0) -> Vector3 (world velocity): the game's scripts.
+    /// Used only where it agrees with the velocity from positions (`fallback`), in case its
+    /// second argument turns out to mean entity-relative here.
+    fn physics_velocity(&mut self, e: GameRef, fallback: [f32; 3]) -> [f32; 3] {
+        let Some(r) = self.n.call("GET_ENTITY_SPEED_VECTOR", &[e[0], e[1], 0]) else { return fallback };
+        let v = vec_of(&r);
+        if !v.iter().all(|c| c.is_finite()) {
+            return fallback;
+        }
+        let diff = ((v[0] - fallback[0]).powi(2) + (v[1] - fallback[1]).powi(2) + (v[2] - fallback[2]).powi(2)).sqrt();
+        let len = (fallback[0] * fallback[0] + fallback[1] * fallback[1] + fallback[2] * fallback[2]).sqrt();
+        if diff <= (len * 0.5).max(3.0) { v } else { fallback }
+    }
+
     // ---- combat (natives and layouts from the title's scripts, file:line at each)
 
     /// GET_PLAYER_INDEX() -> Player: the game's scripts.
@@ -536,8 +562,7 @@ impl Game for LarpGame {
         if in_vehicle && let Some(r) = self.n.call("GET_VEHICLE_PED_IS_USING", &[ped[0], ped[1], 0]) {
             let v = [r[0], r[1]];
             if v != [0, 0] {
-                let driver = self.n.call("GET_PED_IN_VEHICLE_SEAT", &[v[0], v[1], (-1i64) as u64]).map(|r| [r[0], r[1]]);
-                let seat = if driver == Some(ped) { -1 } else { 0 };
+                let seat = self.seat_of(v, ped);
                 let vm = self.model(v);
                 vehicle = Some(LocalVehicle { entity: v, model: vm, seat });
             }
@@ -667,6 +692,7 @@ impl Game for LarpGame {
             None => [0.0, 0.0, self.heading(entity)],
         };
         let vel = self.velocity_of(entity, pos);
+        let vel = self.physics_velocity(entity, vel);
         let health = self.n.call("GET_ENTITY_HEALTH", &[entity[0], entity[1]]).map_or(0, |r| (r[0] as u32 as i32).clamp(0, 65535) as u16);
         let dead = self.flag("IS_ENTITY_DEAD", entity);
         Some(EntityState { time_ms: self.uptime_ms() as u32, pos, rot, vel, health, flags: if dead { entity_flags::DEAD } else { 0 }, ..Default::default() })
@@ -808,7 +834,7 @@ impl Game for LarpGame {
         if v == [0, 0] {
             return None;
         }
-        let seat = if self.vehicle_driver(v) == Some(ped) { -1 } else { 0 };
+        let seat = self.seat_of(v, ped);
         Some((v, seat))
     }
 
@@ -817,6 +843,16 @@ impl Game for LarpGame {
         let r = self.n.call("GET_PED_IN_VEHICLE_SEAT", &[vehicle[0], vehicle[1], (-1i64) as u64])?;
         let d = [r[0], r[1]];
         (d != [0, 0]).then_some(d)
+    }
+
+    /// SET_VEHICLE_STEER_BIAS(v, f32): the game's scripts (0.25) and :168488 (-0.25).
+    fn steer_wheels(&mut self, vehicle: GameRef, bias: f32) {
+        self.n.call("SET_VEHICLE_STEER_BIAS", &[vehicle[0], vehicle[1], f2c(bias.clamp(-1.0, 1.0))]);
+    }
+
+    /// SET_VEHICLE_ENGINE_ON(v, 1, 1, 0): the game's scripts.
+    fn engine_on(&mut self, vehicle: GameRef) {
+        self.n.call("SET_VEHICLE_ENGINE_ON", &[vehicle[0], vehicle[1], 1, 1, 0]);
     }
 
     fn teleport_local(&mut self, pos: [f32; 3], heading: f32) {

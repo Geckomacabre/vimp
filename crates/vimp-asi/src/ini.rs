@@ -31,7 +31,7 @@ natives =
 natives_json =
 ; Remote players are shown this far in the past (ms), for smooth movement.
 interp_delay_ms = 100
-; Updates sent per second.
+; Updates sent per second, on a fixed schedule (a game slower than this sends every frame).
 send_rate = 20
 ; How other players on foot are shown: tasks (walk/run/sprint animations by the game) or
 ; place (their position set every frame: vimp's first behaviour, gliding).
@@ -47,6 +47,13 @@ vehicle_smoothing = 1
 ; Teleport a car when this far off (m); follow its pitch and roll (1) or yaw only (0).
 vehicle_snap = 4.0
 vehicle_tilt = 1
+; Rotation catch-up per 1/60 s (0..1; the same at any frame rate); turn a car's wheels to its
+; turn rate (1).
+vehicle_turn = 0.25
+vehicle_steer = 1
+; Show others further in the past when their updates come slowly (a 15 fps PC), so they are
+; interpolated instead of guessed (1), or always interp_delay_ms (0).
+adaptive_delay = 1
 ; Combat: other players' weapons, aiming and shots are shown (1) or not (0).
 combat = 1
 ; Hurting other players and their cars/peds: your hits are sent to their owner (1) or not (0).

@@ -53,6 +53,10 @@ pub struct MotionConfig {
     pub vehicle_turn: f32,
     /// Also follow the sender's pitch and roll (false: yaw only, physics tilts it).
     pub vehicle_tilt: bool,
+    /// Turn a replica's wheels to the steering its turn rate implies.
+    pub vehicle_steer: bool,
+    /// Interpolation delay grows to the sender's real update spacing (see interp::Buffer).
+    pub adaptive_delay: bool,
 }
 
 impl Default for MotionConfig {
@@ -73,6 +77,8 @@ impl Default for MotionConfig {
             vehicle_snap: 4.0,
             vehicle_turn: 0.25,
             vehicle_tilt: true,
+            vehicle_steer: true,
+            adaptive_delay: true,
         }
     }
 }
@@ -167,6 +173,28 @@ pub fn vehicle_rotation(cfg: &MotionConfig, target: &EntityState, current: Optio
     }
 }
 
+/// [`vehicle_rotation`] for a frame of `dt` seconds: `vehicle_turn` is the fraction closed per
+/// 1/60 s, so a 15 fps game turns its replicas as fast as a 60 fps one.
+pub fn vehicle_rotation_dt(cfg: &MotionConfig, target: &EntityState, current: Option<[f32; 3]>, dt: f32) -> [f32; 3] {
+    let turn = cfg.vehicle_turn.clamp(0.0, 1.0);
+    let k = 1.0 - (1.0 - turn).powf((dt * 60.0).max(0.0));
+    vehicle_rotation(&MotionConfig { vehicle_turn: k, ..*cfg }, target, current)
+}
+
+/// The steering (-1 right .. 1 left) a car turning at the target's yaw rate at its speed has:
+/// a bicycle model with a 2.7 m wheelbase and 0.6 rad full lock; reversing steers the other way.
+pub fn steer_bias(t: &EntityState) -> f32 {
+    let speed = horizontal_speed(t.vel);
+    if speed < 1.0 {
+        return 0.0;
+    }
+    let yaw = t.rot[2];
+    let forward = [-yaw.sin(), yaw.cos()];
+    let dir = if t.vel[0] * forward[0] + t.vel[1] * forward[1] < 0.0 { -1.0 } else { 1.0 };
+    let angle = (t.ang_vel[2] * 2.7 / speed).atan() * dir;
+    (angle / 0.6).clamp(-1.0, 1.0)
+}
+
 /// Upside down or on its side (roll or pitch past ~70 degrees) while the sender's is not.
 pub fn overturned(target: &EntityState, current: Option<[f32; 3]>) -> bool {
     let tipped = |r: [f32; 3]| r[0].abs() > 1.2 || r[1].abs() > 1.2;
@@ -234,6 +262,35 @@ mod tests {
         assert!((v[2] + 1.0).abs() < 1e-4, "1 m high: down at half gain {v:?}");
         let v = vehicle_velocity(&c, &t, [90.0, 0.0, 10.0]);
         assert!((v[0] - 26.0).abs() < 1e-3, "capped at 6 m/s: {v:?}");
+    }
+
+    #[test]
+    fn rotation_easing_does_not_depend_on_the_frame_rate() {
+        let c = MotionConfig { vehicle_turn: 0.25, vehicle_tilt: false, ..Default::default() };
+        let t = EntityState { rot: [0.0, 0.0, 1.0], ..Default::default() };
+        // One second at 60 fps and at 15 fps end in the same place.
+        let mut a = [0.0f32; 3];
+        for _ in 0..60 {
+            a = vehicle_rotation_dt(&c, &t, Some(a), 1.0 / 60.0);
+        }
+        let mut b = [0.0f32; 3];
+        for _ in 0..15 {
+            b = vehicle_rotation_dt(&c, &t, Some(b), 1.0 / 15.0);
+        }
+        assert!((a[2] - b[2]).abs() < 1e-3, "{a:?} {b:?}");
+        let one = vehicle_rotation_dt(&c, &t, Some([0.0; 3]), 1.0 / 60.0);
+        assert!((one[2] - 0.25).abs() < 1e-4, "a 60 fps frame closes vehicle_turn: {one:?}");
+    }
+
+    #[test]
+    fn steering_from_the_turn_rate() {
+        // 10 m/s north (yaw 0), turning left at 0.5 rad/s.
+        let t = EntityState { vel: [0.0, 10.0, 0.0], ang_vel: [0.0, 0.0, 0.5], ..Default::default() };
+        let s = steer_bias(&t);
+        assert!(s > 0.1 && s < 1.0, "left: {s}");
+        let back = EntityState { vel: [0.0, -5.0, 0.0], ..t };
+        assert!(steer_bias(&back) < 0.0, "reversing: the other way");
+        assert_eq!(steer_bias(&EntityState { ang_vel: [0.0, 0.0, 1.0], ..Default::default() }), 0.0, "standing");
     }
 
     #[test]

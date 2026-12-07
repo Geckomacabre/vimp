@@ -112,6 +112,13 @@ pub trait Game {
             self.ped_face(ped, heading);
         }
     }
+    // ---- vehicles
+
+    /// Turns a replica vehicle's wheels (-1 right .. 1 left).
+    fn steer_wheels(&mut self, _vehicle: GameRef, _bias: f32) {}
+    /// Starts a replica vehicle's engine (lights, sound).
+    fn engine_on(&mut self, _vehicle: GameRef) {}
+
     // ---- population (`population = 1`). The defaults find nothing and suppress nothing.
 
     /// The ambient ped or vehicle (the game's: not a mission entity, not a player) nearest `at`
