@@ -222,5 +222,57 @@ fn listen_server_getinfo_and_rcon() {
     assert!(replies.iter().any(|r| r == "print Invalid password."), "{replies:?}");
 }
 
+#[test]
+fn room_code_join_through_rendezvous() {
+    // The rendezvous service, the server registering with it, a client joining by room code.
+    let mut rv_host = vimp_net::Host::server("127.0.0.1:0".parse().unwrap(), 0).unwrap();
+    let rv_addr = rv_host.local_addr().unwrap();
+    let mut rv = vimp_net::punch::Rendezvous::new(7);
+    let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
+    rig.server.rendezvous = Some(rv_addr);
+    let pump_rv = |rv_host: &mut vimp_net::Host, rv: &mut vimp_net::punch::Rendezvous| {
+        let now = Instant::now();
+        rv_host.update(now);
+        while let Some(e) = rv_host.poll() {
+            if let vimp_net::Event::Oob(from, d) = e {
+                for (to, reply) in rv.handle(from, &String::from_utf8_lossy(&d), now) {
+                    rv_host.send_oob(to, reply.as_bytes());
+                }
+            }
+        }
+    };
+    let t = Instant::now();
+    while rig.server.room_code.is_none() && t.elapsed() < Duration::from_secs(5) {
+        rig.step();
+        pump_rv(&mut rv_host, &mut rv);
+    }
+    let code = rig.server.room_code.clone().expect("the server got a room code");
+    assert_eq!(code.len(), 6);
+    let game = Rc::new(RefCell::new(StubGame::new(PLAYER_MODEL, [0.0; 3])));
+    let cfg = ClientConfig { name: "Dee".into(), rendezvous: Some(rv_addr), ..Default::default() };
+    let mut c = Client::new(cfg, game.clone(), Box::new(NoClientScripts));
+    c.join(&code.to_lowercase());
+    rig.clients.push((c, game));
+    let i = rig.clients.len() - 1;
+    let t = Instant::now();
+    while rig.c(i).phase != Phase::Ready && t.elapsed() < Duration::from_secs(10) {
+        rig.step();
+        pump_rv(&mut rv_host, &mut rv);
+    }
+    assert_eq!(rig.c(i).phase, Phase::Ready, "joined by room code {code}");
+    // An unknown code fails cleanly.
+    let game = Rc::new(RefCell::new(StubGame::new(PLAYER_MODEL, [0.0; 3])));
+    let mut c = Client::new(ClientConfig { rendezvous: Some(rv_addr), ..Default::default() }, game.clone(), Box::new(NoClientScripts));
+    c.join(if code == "ZZZZZZ" { "YYYYYY" } else { "ZZZZZZ" });
+    rig.clients.push((c, game));
+    let j = rig.clients.len() - 1;
+    let t = Instant::now();
+    while !matches!(rig.c(j).phase, Phase::Failed(_)) && t.elapsed() < Duration::from_secs(10) {
+        rig.step();
+        pump_rv(&mut rv_host, &mut rv);
+    }
+    assert!(matches!(&rig.c(j).phase, Phase::Failed(w) if w.to_lowercase().contains("room")), "{:?}", rig.c(j).phase);
+}
+
 #[allow(dead_code)]
 fn _shared_is_rc(_: &Shared) {}

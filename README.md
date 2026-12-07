@@ -1,0 +1,203 @@
+# vimp
+
+Player-hosted multiplayer for GTA VI on the **Larp** emulator, modelled on FiveM: a server
+(listen, inside a player's game, or dedicated `vimp-server.exe`), clients that download the
+server's client resources, and Lua 5.4 resources with FiveM's scripting API
+(`fxmanifest.lua`, `Citizen.CreateThread`, events, exports, commands, state bags, natives by name).
+
+vimp is a Script Hook VI plugin (`vimp.asi`) for Larp's built-in Script Hook VI host. It targets
+Larp only (title build b99f876b74d4a77f).
+
+## Layout
+
+| crate | what |
+|---|---|
+| `crates/vimp-proto` | the wire protocol: versioned messages, MessagePack values, player/entity state, state bags, resource lists and chunked files, join codes, model keys |
+| `crates/vimp-net` | UDP transport: connections, reliable-ordered and unreliable-sequenced channels, fragmentation, acks and resends, heartbeats/timeouts, out-of-band packets; the rendezvous service (room codes, hole punching) |
+| `crates/vimp-script` | the Lua runtime: one Lua state per resource, the FiveM API (`prelude.lua`), manifests, NUI-lite pages, natives by name |
+| `crates/vimp-server` | the server: handshake, players, snapshots, events, state bags, server-authoritative entity ownership, deferrals, `server.cfg`, ACEs, resource manager and console; `vimp-server.exe` |
+| `crates/vimp-client` | the client core, independent of the game (`Game` trait): join, download and hash check, local player streaming, remote players and entities with interpolation, overlay UI (menu, chat), client resources; `StubGame` for tests |
+| `crates/vimp-asi` | `vimp.asi`: the client and listen server inside Larp, the `Game` trait on Script Hook VI natives and Larp's `script_call` |
+| `resources/` | default resources (original code): spawnmanager, mapmanager, sessionmanager, chat, playernames, basic-gamemode, hardcap, rconlog, and `example` |
+| `server.cfg` | the default config for those resources |
+
+## How it works
+
+- **Topology.** One process is the server (a hosting player's game runs it on its own thread;
+  or `vimp-server.exe`). Everyone, the host included, is a client of it over UDP.
+- **Join.** `Hello` (protocol version, name, password) -> scripts' `playerConnecting`
+  (deferrals, `setKickReason` + `CancelEvent`) -> `Welcome` with the client resource list and
+  their SHA-256 file hashes -> the client downloads what its cache lacks (16 KiB chunks,
+  each file's hash checked), computes the manifest hash itself and sends it back; a mismatch
+  refuses the join. Then the world: players, replicated state bags, networked entities.
+- **Players.** Each client streams its ped's state (position, heading, velocity, model,
+  vehicle and seat, health, flags) 20 times a second on the unsequenced channel; the server
+  relays snapshots; clients show remote players as peds driven along an interpolation buffer
+  (100 ms in the past, short extrapolation).
+- **Entities.** Networked vehicles/peds/objects have net ids from the server and one owner
+  that simulates and streams them. The server decides ownership: a vehicle's driver owns it;
+  an entity whose owner left goes to the nearest player in range (client-made ones with nobody
+  near are deleted); a far owner hands it to a player much nearer. A vehicle you drive that
+  the server does not know yet is registered as yours.
+- **Scripts.** Server resources run on the server; client resources run in each game. Net
+  events carry MessagePack argument arrays; only `RegisterNetEvent`ed names are taken from the
+  network. State bags: global (server-set), player (its own client may set), entity (its owner
+  may set); `replicated` keys go to everyone.
+
+## Building
+
+```
+cargo build --release
+```
+
+- `target\release\vimp.dll` is the plugin: copy it as `vimp.asi` (a release build is staged
+  at `dist\vimp.asi`; `dist\` is not committed).
+- `target\release\vimp-server.exe` is the dedicated server.
+
+Tests (all offline, no game): `cargo test --workspace`. They include a loopback test with a
+real server and simulated clients over UDP (`crates/vimp-client/tests/loopback.rs`), the
+default resources end to end with two and three clients (`tests/resources.rs`), Lua API tests
+(`crates/vimp-script/tests/lua.rs`) and protocol fuzz/round-trip tests.
+
+## Installing (Larp)
+
+1. Larp with Script Hook VI on (`LARP_SHVI=1`), as for any plugin.
+2. Copy `vimp.asi` into the Script Hook VI `scripts` folder.
+3. For hosting, copy `server.cfg` and `resources\` into `scripts\vimp-server\` (or point
+   `server_cfg=` in `vimp.ini` at them).
+4. Start the game. vimp writes `vimp.ini` beside itself on first run.
+
+## Playing
+
+- **F7** opens the menu: Host, Join (type `ip:port`, an address code or a room code), Players,
+  Disconnect. **T** opens chat; `/command` runs a command (client commands first, then the
+  server's). Escape closes.
+- **Host** starts the listen server on `port` (UDP, default 30120) and joins it. The menu
+  shows an address code (your LAN address and port, e.g. `7ZQ3M-0FV8K`) that others can type
+  instead of the address; with a rendezvous service configured, a six-letter room code.
+- **Join** over the internet needs the host's UDP port forwarded, or both sides using a
+  rendezvous service (`vimp-server --rendezvous 0.0.0.0:30199` on any public machine;
+  `rendezvous=` in `vimp.ini` and `sv_rendezvous` in `server.cfg`), which punches through
+  most home NATs.
+
+### vimp.ini
+
+| key | default | |
+|---|---|---|
+| `name` | player | your name |
+| `password` | | the joined server's password |
+| `port` | 30120 | the port you host on (and the default when joining without one) |
+| `join` | | join this on load |
+| `host` | 0 | host on load |
+| `rendezvous` | | `host:port` of a rendezvous service |
+| `menu_key`, `chat_key` | F7, T | |
+| `server_cfg` | `vimp-server\server.cfg` | the listen server's config |
+| `natives`, `natives_json` | the Script Hook VI folder's `native-names.txt` | native names (and optional NativeDB signatures) for scripts |
+| `interp_delay_ms`, `send_rate` | 100, 20 | |
+
+Every key can be set by an environment variable `VIMP_<KEY>` (`VIMP_NAME`, `VIMP_PORT`,
+`VIMP_JOIN`, `VIMP_HOST`...), over the file; `VIMP_INI` points at another ini file.
+
+### server.cfg
+
+FiveM's console syntax: `endpoint_add_udp`, `sv_hostname`, `sv_maxclients`, `sv_password`
+(vimp's), `rcon_password`, `sv_rendezvous` (vimp's), `set`/`sets`/`setr` (convars; `setr` ones
+reach clients' `GetConvar`), `ensure`/`start`/`stop`/`restart`, `exec`, `add_ace`/`remove_ace`/
+`add_principal`/`remove_principal`. Resources are found under `resources\` next to the cfg,
+`[category]` folders included. The server console (and rcon) also has `status`, `say`,
+`kick <id> [reason]`, `refresh`, `resources`, and every command scripts register.
+
+Dedicated: `vimp-server +exec server.cfg` (or `vimp-server server.cfg`); console commands on
+standard input, `quit` to stop.
+
+## Testing in game (not done yet: needs the user)
+
+Nothing here has been run in the game; the offline tests cover the network, server, scripts
+and client core against a stub game. To try it:
+
+1. `cargo build --release -p vimp-asi`; copy `dist\vimp.asi` into Larp's Script Hook VI
+   `scripts` folder, and `server.cfg` plus `resources\` into `scripts\vimp-server\`.
+2. **Two PCs (simplest):** on the host start the game, F7 > Host (UDP 30120 must be allowed
+   through the host's firewall). On the other PC, F7 > Join and type the host's LAN address
+   (`192.168.x.y`, the port defaults to 30120) or the address code the host's menu shows.
+3. **Two Larp instances on one PC:** start the first with `VIMP_NAME=Ann` and `VIMP_HOST=1`,
+   the second with `VIMP_NAME=Bob` and `VIMP_JOIN=127.0.0.1:30120` (the environment overrides
+   `vimp.ini`, which both share). Only the host binds UDP 30120; clients use a free port.
+4. Check, in this order: both reach "connected" in the F7 menu; chat (T) both ways; each sees
+   the other as a ped that follows them; `/car` makes a car the other sees; driving it moves it
+   on the other screen; `/ping`, `/score`, `/panel` (the NUI-lite page, arrows + Enter); one
+   leaves and the other sees "... left".
+5. Larp's log has vimp's lines (`vimp:` and `vimp server:`), including every spawn failure.
+
+## Scripting (what FiveM resources get)
+
+- Manifests: `fx_version`, `game 'gta6'` (or `common`; `gta5`/`rdr3` resources are refused),
+  `client_script(s)`, `server_script(s)`, `shared_script(s)` (globs, `@resource/file`),
+  `file(s)`, `dependency`/`dependencies`, any metadata (`GetResourceMetadata`, including
+  `<key>_extra` tables as JSON), `nui_page` (vimp's NUI-lite).
+- Runtime: `Citizen.CreateThread/Wait/SetTimeout/CreateThreadNow/Await`, `promise`,
+  `AddEventHandler/RemoveEventHandler/RegisterNetEvent/TriggerEvent/TriggerServerEvent/
+  TriggerClientEvent` (+ Latent), `CancelEvent/WasEventCanceled`, `source`, function
+  references across resources and the network boundary of exports,
+  `exports('name', fn)` / `exports.res:name(...)`, `RegisterCommand` (restricted commands use
+  ACEs), `ExecuteCommand`, `GlobalState`, `Player(id).state`, `Entity(h).state`,
+  `LocalPlayer.state`, `AddStateBagChangeHandler`, `json`, `vector2/3/4` (math, swizzles, `#`),
+  `GetHashKey` (joaat), `GetModelKey` (GTA VI's 64-bit model key), resource functions
+  (`GetResourceState`, `StartResource`, `StopResource`, `LoadResourceFile`, `SaveResourceFile`
+  on the server, ...), `onResourceStart/Stop`, `onClientResourceStart`, `playerConnecting`
+  (deferrals), `playerJoining`, `playerDropped`, `chatMessage`.
+- Server functions: `GetPlayers`, `GetPlayerName`, `GetPlayerPed`, `GetPlayerEndpoint`,
+  `GetPlayerIdentifiers` (`license:` (a name hash), `ip:`, `name:`), `DropPlayer`, convars,
+  `CreateVehicle/CreatePed/CreateObject` (networked, server-made), `DeleteEntity`,
+  `GetEntityCoords/Heading/Model/Velocity/Type`, `SetEntityCoords`, `NetworkGetEntityOwner`,
+  `GetAllVehicles/Peds/Objects`, `IsPlayerAceAllowed`.
+- Client functions: `PlayerPedId`, `PlayerId` (vimp's player ids are server ids everywhere),
+  `GetActivePlayers`, `GetPlayerServerId`, `GetPlayerPed`, net id conversions, `CreateVehicle/
+  CreatePed/CreateObject` (networked when `isNetwork`; the handle is valid at once and the
+  entity appears a few ticks later, GTA VI creates entities asynchronously), `DeleteEntity`,
+  `GetConvar`, and **every native by name**: any global name that is not defined resolves to the
+  native of that name (`GetEntityCoords` -> `GET_ENTITY_COORDS`) from `native-names.txt`,
+  called through Script Hook VI. `Citizen.InvokeNative(hash or 'NAME', ...)` with
+  `Citizen.ResultAs*`, `Citizen.PointerValue*` and `Citizen.Entity(h)` (an entity argument for a
+  native without a known signature: GTA VI entity references are two cells).
+- Sandboxing: client resources come from servers, so their Lua has no `io`, no `os` beyond the
+  clock and dates, no binary chunks, a 256 MiB memory limit and a 3 s watchdog per call.
+
+### NUI-lite (honest version of NUI)
+
+FiveM's NUI is HTML in an embedded Chromium. Larp has no browser in the game, so vimp does not
+pretend to have one: `ui_page 'html/index.html'` is reported and ignored. Instead a resource
+may declare `nui_page 'page.lua'`: a Lua page that draws rows into the overlay's side panel.
+
+- Client script side (FiveM's API): `SendNUIMessage(msg)`, `RegisterNUICallback(name, fn(data, cb))`,
+  `SetNuiFocus(focus)`, `IsNuiFocused()`.
+- Page side: `OnMessage(msg)` receives `SendNUIMessage`s (and `{callback=, result=}` replies),
+  `OnKey(key)` gets `up/down/left/right/enter/back/escape/tab/space` or a character while
+  focused, `Render(rows)` draws (`{text=, value=, tone=, selected=, head=, title=, rule=}`),
+  `PostCallback(name, data)` calls a `RegisterNUICallback` handler (as an HTML page's `fetch`
+  would), `SetFocus(on)`.
+
+Full HTML NUI would need CEF (or another browser) rendering into Larp's overlay: a Larp change
+well beyond a plugin table slot.
+
+## Known gaps vs FiveM
+
+- No OneSync-style world: only players, their vehicles and script-made entities are
+  networked; ambient traffic and peds are each game's own.
+- Remote players are moved by setting their position, heading and velocity each frame: no
+  walking/running animation and no weapon or combat sync yet (ped task natives are not mapped
+  on this build). Vehicle pitch/roll are not synced (heading only).
+- No routing buckets, no `PerformHttpRequest`, no JS/C# runtimes, no streaming of custom
+  assets (`stream/` folders), no txAdmin, no server-side ped/vehicle natives beyond the
+  functions listed above (the server has no game).
+- Identifiers are not accounts: `license:` is a hash of the player's name. Use passwords and
+  ACEs on `ip:` principals for trust.
+- While a game is paused (pause menu, loading), its client does not tick: more than 10 s and
+  the server times it out. The listen server itself keeps running on its own thread.
+- One local game hosting is also a player: if the host leaves, the session ends (no host
+  migration).
+
+## Licence
+
+GPL-3.0-or-later. The default resources are original code following the shape of FiveM's
+cfx-server-data resources (MIT) without copying them.
