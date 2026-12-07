@@ -11,20 +11,53 @@
 use crate::codec::{DecodeError, Reader, Result, Writer};
 
 /// Bumped on every incompatible change; Hello carries it and the server refuses others.
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 /// Player id meaning "the server" (event source) or "nobody" (entity owner).
 pub const SERVER_ID: u16 = 0xFFFF;
 /// Largest file chunk sent in one message.
 pub const CHUNK: usize = 16 * 1024;
 
 pub mod flags {
-    pub const SPRINTING: u8 = 1;
-    pub const RUNNING: u8 = 2;
-    pub const JUMPING: u8 = 4;
-    pub const IN_VEHICLE: u8 = 8;
-    pub const DEAD: u8 = 16;
-    pub const ENTERING_VEHICLE: u8 = 32;
-    pub const WALKING: u8 = 64;
+    pub const SPRINTING: u16 = 1;
+    pub const RUNNING: u16 = 2;
+    pub const JUMPING: u16 = 4;
+    pub const IN_VEHICLE: u16 = 8;
+    pub const DEAD: u16 = 16;
+    pub const ENTERING_VEHICLE: u16 = 32;
+    pub const WALKING: u16 = 64;
+    /// Aiming a weapon (free aim, lock-on or from cover); `PlayerState::aim` is where.
+    pub const AIMING: u16 = 128;
+    /// Fired this sample (the shots themselves go as `Shot` messages).
+    pub const SHOOTING: u16 = 256;
+}
+
+/// [`EntityState::flags`].
+pub mod entity_flags {
+    /// Dead (a ped) or destroyed (a vehicle) in its owner's game.
+    pub const DEAD: u8 = 1;
+}
+
+/// Who a [`ClientMsg::Damage`] is for: a player's ped or a networked entity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Victim {
+    Player(u16),
+    Entity(u32),
+}
+
+impl Victim {
+    fn write(&self, w: &mut Writer) {
+        match self {
+            Victim::Player(id) => w.u8(0).var(u64::from(*id)),
+            Victim::Entity(id) => w.u8(1).var(u64::from(*id)),
+        };
+    }
+    fn read(r: &mut Reader) -> Result<Self> {
+        match r.u8()? {
+            0 => Ok(Victim::Player(r.var()? as u16)),
+            1 => Ok(Victim::Entity(r.var()? as u32)),
+            t => Err(DecodeError::BadTag("victim", u64::from(t))),
+        }
+    }
 }
 
 /// A player's state, sent by its client ~20 times a second (unreliable, sequenced).
@@ -44,16 +77,20 @@ pub struct PlayerState {
     /// Seat in that vehicle (-1 the driver).
     pub seat: i8,
     pub health: u16,
-    pub flags: u8,
+    pub flags: u16,
+    /// The weapon in hand (its 32-bit hash; 0 unknown or unarmed).
+    pub weapon: u32,
+    /// Where the player aims (world coordinates), while AIMING or SHOOTING.
+    pub aim: [f32; 3],
 }
 
 impl PlayerState {
-    pub fn has(&self, flag: u8) -> bool {
+    pub fn has(&self, flag: u16) -> bool {
         self.flags & flag != 0
     }
     fn write(&self, w: &mut Writer) {
         w.u32(self.time_ms).vec3(self.pos).f32(self.heading).vec3(self.vel).f32(self.speed).u64(self.model);
-        w.var(u64::from(self.vehicle)).u8(self.seat as u8).u16(self.health).u8(self.flags);
+        w.var(u64::from(self.vehicle)).u8(self.seat as u8).u16(self.health).u16(self.flags).u32(self.weapon).vec3(self.aim);
     }
     fn read(r: &mut Reader) -> Result<Self> {
         Ok(Self {
@@ -66,7 +103,9 @@ impl PlayerState {
             vehicle: r.var()? as u32,
             seat: r.u8()? as i8,
             health: r.u16()?,
-            flags: r.u8()?,
+            flags: r.u16()?,
+            weapon: r.u32()?,
+            aim: finite3(r.vec3()?),
         })
     }
 }
@@ -112,14 +151,28 @@ pub struct EntityState {
     /// Pitch, roll, yaw in radians (yaw is the heading).
     pub rot: [f32; 3],
     pub vel: [f32; 3],
+    /// Health in the owner's game (0 unknown).
+    pub health: u16,
+    /// [`entity_flags`].
+    pub flags: u8,
 }
 
 impl EntityState {
+    pub fn has(&self, flag: u8) -> bool {
+        self.flags & flag != 0
+    }
     fn write(&self, w: &mut Writer) {
-        w.u32(self.time_ms).vec3(self.pos).vec3(self.rot).vec3(self.vel);
+        w.u32(self.time_ms).vec3(self.pos).vec3(self.rot).vec3(self.vel).u16(self.health).u8(self.flags);
     }
     fn read(r: &mut Reader) -> Result<Self> {
-        Ok(Self { time_ms: r.u32()?, pos: finite3(r.vec3()?), rot: finite3(r.vec3()?), vel: finite3(r.vec3()?) })
+        Ok(Self {
+            time_ms: r.u32()?,
+            pos: finite3(r.vec3()?),
+            rot: finite3(r.vec3()?),
+            vel: finite3(r.vec3()?),
+            health: r.u16()?,
+            flags: r.u8()?,
+        })
     }
 }
 
@@ -251,6 +304,11 @@ pub enum ClientMsg {
     Command { line: String },
     Chat { text: String },
     Bye,
+    /// A shot this player fired: from its muzzle (about) toward `to`, with `weapon`.
+    Shot { from: [f32; 3], to: [f32; 3], weapon: u32 },
+    /// This player hurt someone else's ped or entity here (FiveM's weapon damage event): its
+    /// owner applies it.
+    Damage { victim: Victim, amount: u16, weapon: u32 },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -281,6 +339,10 @@ pub enum ServerMsg {
     ResourceStart(ResourceInfo),
     ResourceStop { name: String },
     Kick { reason: String },
+    /// A player's shot, for the others to replay on its replica (visual: no damage).
+    Shot { player: u16, from: [f32; 3], to: [f32; 3], weapon: u32 },
+    /// Damage `attacker` did to something this client owns (its own ped or an entity).
+    Damage { attacker: u16, victim: Victim, amount: u16, weapon: u32 },
 }
 
 fn write_states(w: &mut Writer, s: &[(u32, EntityState)]) {
@@ -351,6 +413,14 @@ impl ClientMsg {
             ClientMsg::Bye => {
                 w.u8(11);
             }
+            ClientMsg::Shot { from, to, weapon } => {
+                w.u8(12).vec3(*from).vec3(*to).u32(*weapon);
+            }
+            ClientMsg::Damage { victim, amount, weapon } => {
+                w.u8(13);
+                victim.write(&mut w);
+                w.u16(*amount).u32(*weapon);
+            }
         }
         w.into_inner()
     }
@@ -376,6 +446,8 @@ impl ClientMsg {
             9 => ClientMsg::Command { line: r.str()? },
             10 => ClientMsg::Chat { text: r.str()? },
             11 => ClientMsg::Bye,
+            12 => ClientMsg::Shot { from: finite3(r.vec3()?), to: finite3(r.vec3()?), weapon: r.u32()? },
+            13 => ClientMsg::Damage { victim: Victim::read(&mut r)?, amount: r.u16()?, weapon: r.u32()? },
             t => return Err(DecodeError::BadTag("client message", u64::from(t))),
         };
         r.finish()?;
@@ -451,6 +523,14 @@ impl ServerMsg {
             ServerMsg::Kick { reason } => {
                 w.u8(16).str(reason);
             }
+            ServerMsg::Shot { player, from, to, weapon } => {
+                w.u8(17).u16(*player).vec3(*from).vec3(*to).u32(*weapon);
+            }
+            ServerMsg::Damage { attacker, victim, amount, weapon } => {
+                w.u8(18).u16(*attacker);
+                victim.write(&mut w);
+                w.u16(*amount).u32(*weapon);
+            }
         }
         w.into_inner()
     }
@@ -499,6 +579,8 @@ impl ServerMsg {
             14 => ServerMsg::ResourceStart(ResourceInfo::read(&mut r)?),
             15 => ServerMsg::ResourceStop { name: r.str()? },
             16 => ServerMsg::Kick { reason: r.str()? },
+            17 => ServerMsg::Shot { player: r.u16()?, from: finite3(r.vec3()?), to: finite3(r.vec3()?), weapon: r.u32()? },
+            18 => ServerMsg::Damage { attacker: r.u16()?, victim: Victim::read(&mut r)?, amount: r.u16()?, weapon: r.u32()? },
             t => return Err(DecodeError::BadTag("server message", u64::from(t))),
         };
         r.finish()?;

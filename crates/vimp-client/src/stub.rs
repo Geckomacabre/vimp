@@ -24,6 +24,14 @@ pub struct StubEntity {
     pub jumps: u32,
     /// Vehicle smoothing: velocity/rotation steers.
     pub steers: u32,
+    /// Combat: health (dead at 0 or less), who last hurt it, the weapon in hand, shots replayed
+    /// (from, to, weapon), damage applied by the network (amount, attacker, weapon), aim.
+    pub health: i32,
+    pub damager: Option<GameRef>,
+    pub weapon: u32,
+    pub shots: Vec<([f32; 3], [f32; 3], u32)>,
+    pub damage_taken: Vec<(i32, GameRef, u32)>,
+    pub aiming_at: Option<[f32; 3]>,
 }
 
 #[derive(Debug, Default)]
@@ -61,7 +69,27 @@ impl StubGame {
     pub fn make(&mut self, kind: EntityKind, model: u64, pos: [f32; 3], heading: f32) -> GameRef {
         self.next += 1;
         let r = [0x1000 + self.next, 0xABCD];
-        self.entities.insert(r, StubEntity { kind, model, pos, heading, rot: [0.0, 0.0, heading], vel: [0.0; 3], vehicle: None, snaps: 0, drives: 0, task: None, tasks: 0, jumps: 0, steers: 0 });
+        self.entities.insert(r, StubEntity {
+                kind,
+                model,
+                pos,
+                heading,
+                rot: [0.0, 0.0, heading],
+                vel: [0.0; 3],
+                vehicle: None,
+                snaps: 0,
+                drives: 0,
+                task: None,
+                tasks: 0,
+                jumps: 0,
+                steers: 0,
+                health: 200,
+                damager: None,
+                weapon: 0,
+                shots: Vec::new(),
+                damage_taken: Vec::new(),
+                aiming_at: None,
+            },);
         r
     }
 
@@ -102,6 +130,14 @@ impl StubGame {
             }
             let r = self.make(kind, model, pos, heading);
             self.tickets.get_mut(&t).expect("listed").1 = Some(r);
+        }
+    }
+
+    /// Something in this game hurts `e` (a bullet from `by`).
+    pub fn hurt(&mut self, e: GameRef, amount: i32, by: GameRef) {
+        if let Some(x) = self.entities.get_mut(&e) {
+            x.health -= amount;
+            x.damager = Some(by);
         }
     }
 
@@ -194,7 +230,14 @@ impl Game for StubGame {
         }
     }
     fn entity_state(&mut self, entity: GameRef) -> Option<EntityState> {
-        self.entities.get(&entity).map(|e| EntityState { time_ms: 0, pos: e.pos, rot: e.rot, vel: e.vel })
+        self.entities.get(&entity).map(|e| EntityState {
+            time_ms: 0,
+            pos: e.pos,
+            rot: e.rot,
+            vel: e.vel,
+            health: e.health.clamp(0, 65535) as u16,
+            flags: if e.health <= 0 { vimp_proto::entity_flags::DEAD } else { 0 },
+        })
     }
     fn drive_entity(&mut self, entity: GameRef, target: &EntityState, snap: bool) {
         if let Some(e) = self.entities.get_mut(&entity) {
@@ -205,6 +248,55 @@ impl Game for StubGame {
                 e.snaps += 1;
             } else {
                 e.drives += 1;
+            }
+        }
+    }
+    fn health(&mut self, entity: GameRef) -> Option<i32> {
+        self.entities.get(&entity).map(|e| e.health)
+    }
+    fn set_health(&mut self, entity: GameRef, health: i32, _killer: GameRef) {
+        if let Some(e) = self.entities.get_mut(&entity) {
+            e.health = health;
+        }
+    }
+    fn is_dead(&mut self, entity: GameRef) -> bool {
+        self.entities.get(&entity).is_some_and(|e| e.health <= 0)
+    }
+    fn damaged_by(&mut self, victim: GameRef, attacker: GameRef) -> bool {
+        self.entities.get(&victim).is_some_and(|e| e.damager == Some(attacker))
+    }
+    fn clear_damage(&mut self, victim: GameRef) {
+        if let Some(e) = self.entities.get_mut(&victim) {
+            e.damager = None;
+        }
+    }
+    fn apply_damage(&mut self, entity: GameRef, _kind: EntityKind, amount: i32, attacker: GameRef, weapon: u32) {
+        if let Some(e) = self.entities.get_mut(&entity) {
+            e.health -= amount;
+            e.damage_taken.push((amount, attacker, weapon));
+        }
+        if Some(entity) == self.player {
+            self.local.health = self.local.health.saturating_sub(amount.clamp(0, 65535) as u16);
+            if self.local.health == 0 {
+                self.local.flags |= vimp_proto::flags::DEAD;
+            }
+        }
+    }
+    fn ped_weapon(&mut self, ped: GameRef, weapon: u32) {
+        if let Some(e) = self.entities.get_mut(&ped) {
+            e.weapon = weapon;
+        }
+    }
+    fn fire_shot(&mut self, shooter: GameRef, from: [f32; 3], to: [f32; 3], weapon: u32) {
+        if let Some(e) = self.entities.get_mut(&shooter) {
+            e.shots.push((from, to, weapon));
+        }
+    }
+    fn ped_aim(&mut self, ped: GameRef, at: Option<[f32; 3]>, heading: f32) {
+        if let Some(e) = self.entities.get_mut(&ped) {
+            e.aiming_at = at;
+            if at.is_some() {
+                e.heading = heading;
             }
         }
     }

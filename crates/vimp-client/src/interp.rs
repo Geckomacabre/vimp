@@ -50,6 +50,7 @@ impl Sample for PlayerState {
         let mut s = if t < 0.5 { *a } else { *b };
         s.pos = lerp3(a.pos, b.pos, t);
         s.vel = lerp3(a.vel, b.vel, t);
+        s.aim = lerp3(a.aim, b.aim, t);
         s.heading = lerp_angle(a.heading, b.heading, t);
         s.speed = lerp(a.speed, b.speed, t);
         s.time_ms = a.time_ms.wrapping_add(((b.time_ms.wrapping_sub(a.time_ms)) as f32 * t) as u32);
@@ -75,6 +76,8 @@ impl Sample for EntityState {
             pos: lerp3(a.pos, b.pos, t),
             rot: [lerp_angle(a.rot[0], b.rot[0], t), lerp_angle(a.rot[1], b.rot[1], t), lerp_angle(a.rot[2], b.rot[2], t)],
             vel: lerp3(a.vel, b.vel, t),
+            // Health and flags: the newer sample's once halfway.
+            ..if t < 0.5 { *a } else { *b }
         }
     }
     fn extrapolate(&self, dt: f32) -> Self {

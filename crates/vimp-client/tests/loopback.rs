@@ -382,4 +382,90 @@ fn shared_spawn_is_networked_while_parked() {
     assert!(rig.c(a).entity_refs().is_empty());
 }
 
+/// Combat (FiveM's model): Ann's weapon and aim show on her copy at Bob's and her shots are
+/// replayed there; Bob shooting Ann's copy sends the damage to Ann, whose game applies it and whose
+/// health comes back to Bob's copy; Ann dies and her copy dies. `sv_friendlyFire 0` stops damage.
+#[test]
+fn combat_weapons_shots_damage_and_death() {
+    use vimp_proto::flags;
+    const PISTOL: u32 = 0x1B06_D571;
+    for friendly_fire in [true, false] {
+        let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig { friendly_fire, ..Default::default() });
+        let a = rig.add("Ann", [100.0, 200.0, 30.0], "");
+        let b = rig.add("Bob", [110.0, 200.0, 30.0], "");
+        rig.until("both joined", |r| r.c(a).phase == Phase::Ready && r.c(b).phase == Phase::Ready);
+        let (ida, idb) = (rig.c(a).me(), rig.c(b).me());
+        let ped_of = |r: &Rig, i: usize, id: u16| r.c(i).remote_peds().into_iter().find(|(p, _)| *p == id).map(|p| p.1);
+        rig.until("each has the other's ped", |r| ped_of(r, b, ida).is_some() && ped_of(r, a, idb).is_some());
+        let ped = ped_of(&rig, b, ida).unwrap();
+        let bob_at_ann = ped_of(&rig, a, idb).unwrap();
+
+        // Ann draws a pistol and aims at Bob.
+        {
+            let mut g = rig.g(a);
+            g.local.weapon = PISTOL;
+            g.local.flags |= flags::AIMING;
+            g.local.aim = [110.0, 200.0, 30.5];
+        }
+        rig.until("Bob's copy of Ann holds the pistol and aims at Bob", |r| {
+            let g = r.g(b);
+            let e = &g.entities[&ped];
+            e.weapon == PISTOL && e.aiming_at.is_some_and(|p| dist(p, [110.0, 200.0, 30.5]) < 0.1)
+        });
+        assert!((rig.g(b).entities[&ped].heading + std::f32::consts::FRAC_PI_2).abs() < 0.01, "faces east, toward Bob");
+
+        // Ann fires for 200 ms: her shots are replayed from her copy, capped at 20 a second.
+        rig.g(a).local.flags |= flags::SHOOTING;
+        rig.run_for(200);
+        rig.g(a).local.flags &= !flags::SHOOTING;
+        rig.until("shots replayed", |r| !r.g(b).entities[&ped].shots.is_empty());
+        rig.run_for(100);
+        {
+            let g = rig.g(b);
+            let shots = &g.entities[&ped].shots;
+            assert!(shots.len() <= 6, "capped: {}", shots.len());
+            let (from, to, w) = shots[0];
+            assert_eq!(w, PISTOL);
+            assert!(dist(to, [110.0, 200.0, 30.5]) < 0.1, "at Ann's aim: {to:?}");
+            assert!(dist(from, [100.8, 200.0, 30.5]) < 0.2, "from her copy's muzzle: {from:?}");
+        }
+
+        // Bob shoots Ann's copy for 40: Ann's game applies it (attacker: Bob's ped there).
+        let bob = rig.g(b).player.unwrap();
+        rig.g(b).hurt(ped, 40, bob);
+        if !friendly_fire {
+            rig.run_for(400);
+            assert_eq!(rig.g(a).local.health, 200, "sv_friendlyFire 0: no damage passes");
+            continue;
+        }
+        rig.until("Ann took 40 from Bob", |r| r.g(a).local.health == 160);
+        {
+            let g = rig.g(a);
+            let me = g.player.unwrap();
+            assert_eq!(g.entities[&me].damage_taken, vec![(40, bob_at_ann, 0)], "once, from Bob's ped");
+        }
+        rig.until("Bob's copy shows Ann's health", |r| r.g(b).entities[&ped].health == 160);
+        // Someone else (an NPC in Bob's game) hurts the copy: not Bob's to report.
+        let npc = rig.g(b).make(EntityKind::Ped, 7, [105.0, 205.0, 30.0], 0.0);
+        rig.g(b).hurt(ped, 30, npc);
+        rig.run_for(300);
+        assert_eq!(rig.g(a).local.health, 160);
+
+        // Ann dies in her game: her copy dies at Bob's.
+        {
+            let mut g = rig.g(a);
+            g.local.health = 0;
+            g.local.flags |= flags::DEAD;
+        }
+        rig.until("Bob's copy of Ann is dead", |r| r.g(b).entities.get(&ped).is_some_and(|e| e.health <= 0));
+        // Ann respawns: her copy comes back alive.
+        {
+            let mut g = rig.g(a);
+            g.local.health = 200;
+            g.local.flags &= !flags::DEAD;
+        }
+        rig.until("a live copy of Ann again", |r| ped_of(r, b, ida).is_some_and(|p| r.g(b).entities.get(&p).is_some_and(|e| e.health > 0)));
+    }
+}
+
 fn _shared_is_rc(_: &Shared) {}

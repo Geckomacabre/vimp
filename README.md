@@ -94,6 +94,9 @@ default resources end to end with two and three clients (`tests/resources.rs`), 
 | `server_cfg` | `vimp-server\server.cfg` | the listen server's config |
 | `natives`, `natives_json` | the Script Hook VI folder's `native-names.txt` | native names (and optional NativeDB signatures) for scripts |
 | `interp_delay_ms`, `send_rate` | 100, 20 | |
+| `combat` | 1 | other players' weapon in hand, aiming and shots are sent and shown |
+| `friendly_fire` | 1 | your hits on other players (and on cars/peds they own) are sent to them; theirs are applied to you |
+| `max_shots_per_s` | 20 | most of your shots sent a second |
 
 Every key can be set by an environment variable `VIMP_<KEY>` (`VIMP_NAME`, `VIMP_PORT`,
 `VIMP_JOIN`, `VIMP_HOST`...), over the file; `VIMP_INI` points at another ini file.
@@ -101,7 +104,7 @@ Every key can be set by an environment variable `VIMP_<KEY>` (`VIMP_NAME`, `VIMP
 ### server.cfg
 
 FiveM's console syntax: `endpoint_add_udp`, `sv_hostname`, `sv_maxclients`, `sv_password`
-(vimp's), `rcon_password`, `sv_rendezvous` (vimp's), `set`/`sets`/`setr` (convars; `setr` ones
+(vimp's), `sv_friendlyFire 0|1` (vimp's; default 1), `rcon_password`, `sv_rendezvous` (vimp's), `set`/`sets`/`setr` (convars; `setr` ones
 reach clients' `GetConvar`), `ensure`/`start`/`stop`/`restart`, `exec`, `add_ace`/`remove_ace`/
 `add_principal`/`remove_principal`. Resources are found under `resources\` next to the cfg,
 `[category]` folders included. The server console (and rcon) also has `status`, `say`,
@@ -184,9 +187,13 @@ well beyond a plugin table slot.
 
 - No OneSync-style world: only players, their vehicles and script-made entities are
   networked; ambient traffic and peds are each game's own.
-- Remote players are moved by setting their position, heading and velocity each frame: no
-  walking/running animation and no weapon or combat sync yet (ped task natives are not mapped
-  on this build). Vehicle pitch/roll are not synced (heading only).
+- Combat follows FiveM's model: the shooter's game decides hits on a replica and sends the
+  damage to the victim's owner, who applies it (`APPLY_DAMAGE_TO_PED`); replicas follow their
+  owner's health and death. Shots are replayed on the shooter's replica as visual bullets
+  (`SHOOT_SINGLE_BULLET_BETWEEN_COORDS`, no damage). The weapon in a replica's hand is set
+  with `SET_CURRENT_PED_WEAPON`; this build's name table has no `GIVE_WEAPON_TO_PED`, so a
+  replica that does not own the weapon may show empty hands while its shots still show.
+  Clients raise `gameEventTriggered('CEventNetworkEntityDamage', {...})` when hurt.
 - No routing buckets, no `PerformHttpRequest`, no JS/C# runtimes, no streaming of custom
   assets (`stream/` folders), no txAdmin, no server-side ped/vehicle natives beyond the
   functions listed above (the server has no game).

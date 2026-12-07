@@ -82,6 +82,36 @@ pub trait Game {
     fn steer_entity(&mut self, entity: GameRef, _vel: [f32; 3], _rot: [f32; 3], target: &EntityState) {
         self.drive_entity(entity, target, false);
     }
+    // ---- combat (`combat = 1`, `friendly_fire = 1`). The defaults do nothing.
+
+    /// An entity's health (None if unknown).
+    fn health(&mut self, _entity: GameRef) -> Option<i32> {
+        None
+    }
+    /// Sets an entity's health (0 kills it); `killer` may be null.
+    fn set_health(&mut self, _entity: GameRef, _health: i32, _killer: GameRef) {}
+    /// Dead (a ped) or destroyed (a vehicle).
+    fn is_dead(&mut self, _entity: GameRef) -> bool {
+        false
+    }
+    /// Has `attacker` damaged `victim` since the record was last cleared?
+    fn damaged_by(&mut self, _victim: GameRef, _attacker: GameRef) -> bool {
+        false
+    }
+    /// Forgets who last damaged `victim`.
+    fn clear_damage(&mut self, _victim: GameRef) {}
+    /// Applies damage someone did to an entity we own (our ped or an owned entity).
+    fn apply_damage(&mut self, _entity: GameRef, _kind: EntityKind, _amount: i32, _attacker: GameRef, _weapon: u32) {}
+    /// Puts a weapon (32-bit hash; 0 unarmed) in a replica ped's hand.
+    fn ped_weapon(&mut self, _ped: GameRef, _weapon: u32) {}
+    /// Replays a remote player's shot from its replica (a visual bullet: no damage).
+    fn fire_shot(&mut self, _shooter: GameRef, _from: [f32; 3], _to: [f32; 3], _weapon: u32) {}
+    /// A replica ped aims at a point (or stops, `None`).
+    fn ped_aim(&mut self, ped: GameRef, at: Option<[f32; 3]>, heading: f32) {
+        if at.is_some() {
+            self.ped_face(ped, heading);
+        }
+    }
     /// Moves the local player (radians; a NaN heading keeps the current one).
     fn teleport_local(&mut self, pos: [f32; 3], heading: f32);
     /// The side panel (overlay text format) or none.

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use vimp_net::{Channel, ConnId, Event, Host};
 use vimp_proto::{
-    BagId, ClientMsg, EntityKind, PROTOCOL_VERSION, ResourceInfo, SERVER_ID, ServerMsg, Value, manifest_hash,
+    BagId, ClientMsg, EntityKind, PROTOCOL_VERSION, ResourceInfo, SERVER_ID, ServerMsg, Value, Victim, manifest_hash,
     msg::CHUNK,
 };
 
@@ -75,6 +75,10 @@ pub struct ServerConfig {
     pub owner_range: f32,
     /// Most entities one client may create.
     pub max_entities_per_player: u32,
+    /// Players further than this from a shooter do not get its shots (m).
+    pub combat_range: f32,
+    /// Damage between players (and to entities others own) is passed on (`sv_friendlyFire`).
+    pub friendly_fire: bool,
 }
 
 impl Default for ServerConfig {
@@ -87,6 +91,8 @@ impl Default for ServerConfig {
             send_rate: 20,
             owner_range: 400.0,
             max_entities_per_player: 64,
+            combat_range: 350.0,
+            friendly_fire: true,
         }
     }
 }
@@ -112,6 +118,10 @@ pub struct Server {
     pub room_code: Option<String>,
     rv_secret: String,
     rv_sent: Option<Instant>,
+}
+
+fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
 }
 
 /// Cleans a player name: no control characters, trimmed, 1..=32 characters.
@@ -480,6 +490,35 @@ impl Server {
                 }
             }
             ClientMsg::Bye => self.drop_player(id, "left"),
+            ClientMsg::Shot { from, to, weapon } => {
+                // Replayed on the shooter's replica by everyone near enough to see it.
+                let mut w = self.world.borrow_mut();
+                let at = w.player_pos(id).unwrap_or(from);
+                let range = self.cfg.combat_range;
+                let near: Vec<u16> = w
+                    .active()
+                    .filter(|p| p.id != id && p.state.is_none_or(|s| dist(s.pos, at) <= range))
+                    .map(|p| p.id)
+                    .collect();
+                for to_id in near {
+                    w.out.push(crate::world::Outgoing { to: Target::One(to_id), lane: Lane::Unreliable, msg: ServerMsg::Shot { player: id, from, to, weapon } });
+                }
+            }
+            ClientMsg::Damage { victim, amount, weapon } => {
+                // FiveM's weapon damage event: the attacker's game saw the hit; the victim's owner
+                // applies it. Self-damage and damage to unowned entities go nowhere.
+                if !self.cfg.friendly_fire {
+                    return;
+                }
+                let mut w = self.world.borrow_mut();
+                let owner = match victim {
+                    Victim::Player(p) => w.is_active(p).then_some(p),
+                    Victim::Entity(n) => w.entities.get(&n).map(|e| e.owner).filter(|o| *o != SERVER_ID),
+                };
+                if let Some(owner) = owner.filter(|o| *o != id) {
+                    w.send(Target::One(owner), ServerMsg::Damage { attacker: id, victim, amount, weapon });
+                }
+            }
         }
     }
 

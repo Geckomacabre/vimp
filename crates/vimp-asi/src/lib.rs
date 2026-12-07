@@ -28,7 +28,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use vimp_client::ui::UiAction;
-use vimp_client::{Client, ClientConfig, ClientResources, MotionConfig, NoClientScripts, RemoteMotion, SharedGame};
+use vimp_client::{Client, ClientConfig, ClientResources, CombatConfig, MotionConfig, NoClientScripts, RemoteMotion, SharedGame};
 use vimp_script::NativeTable;
 
 use crate::game::LarpGame;
@@ -294,9 +294,13 @@ fn run() {
         cache_dir: Some(dir.join("vimp-cache")),
         rendezvous,
         motion: motion_config(&ini),
+        combat: combat_config(&ini),
         ..Default::default()
     };
-    let game = Rc::new(RefCell::new(LarpGame::new()));
+    let mut larp = LarpGame::new();
+    larp.combat = cfg.combat.combat;
+    larp.friendly_fire = cfg.combat.friendly_fire;
+    let game = Rc::new(RefCell::new(larp));
     let shared: SharedGame = game.clone();
     let mut client = Client::new(cfg, shared.clone(), Box::new(NoClientScripts));
     client.set_scripts(Box::new(ClientResources::new(client.world.clone(), shared, natives)));
@@ -341,9 +345,32 @@ fn motion_config(ini: &Ini) -> MotionConfig {
     }
 }
 
+/// Combat settings from vimp.ini (missing keys: on).
+fn combat_config(ini: &Ini) -> CombatConfig {
+    let d = CombatConfig::default();
+    let on = |k: &str, def: bool| if ini.get(k).is_empty() { def } else { ini.flag(k) };
+    CombatConfig {
+        combat: on("combat", d.combat),
+        friendly_fire: on("friendly_fire", d.friendly_fire),
+        max_shots_per_s: ini.num("max_shots_per_s", d.max_shots_per_s).clamp(1, 60),
+        ..d
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn combat_settings() {
+        let d = CombatConfig::default();
+        assert_eq!(combat_config(&Ini::parse(ini::TEMPLATE)), d);
+        assert_eq!(combat_config(&Ini::parse("")), d, "an old vimp.ini gets combat on");
+        let c = combat_config(&Ini::parse("combat = 0
+friendly_fire = 0
+"));
+        assert!(!c.combat && !c.friendly_fire);
+    }
 
     #[test]
     fn motion_settings() {

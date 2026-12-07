@@ -12,8 +12,8 @@ pub mod value;
 
 pub use codec::DecodeError;
 pub use msg::{
-    BagId, ClientMsg, EntityKind, EntityState, FileInfo, PROTOCOL_VERSION, PlayerState, ResourceInfo, SERVER_ID, ServerMsg,
-    file_hash, flags, manifest_hash,
+    BagId, ClientMsg, EntityKind, EntityState, FileInfo, PROTOCOL_VERSION, PlayerState, ResourceInfo, SERVER_ID, ServerMsg, Victim,
+    entity_flags, file_hash, flags, manifest_hash,
 };
 pub use value::Value;
 
@@ -66,11 +66,13 @@ mod fuzz {
                 vehicle: self.next() as u32,
                 seat: self.next() as i8,
                 health: self.next() as u16,
-                flags: self.next() as u8,
+                flags: self.next() as u16,
+                weapon: self.next() as u32,
+                aim: self.v3(),
             }
         }
         fn es(&mut self) -> EntityState {
-            EntityState { time_ms: self.next() as u32, pos: self.v3(), rot: self.v3(), vel: self.v3() }
+            EntityState { time_ms: self.next() as u32, pos: self.v3(), rot: self.v3(), vel: self.v3(), health: self.next() as u16, flags: self.next() as u8 }
         }
         fn bag(&mut self) -> BagId {
             match self.below(3) {
@@ -88,8 +90,11 @@ mod fuzz {
                 files: (0..self.below(5)).map(|_| FileInfo { path: self.s(), size: self.next() as u32, hash: [self.next() as u8; 16] }).collect(),
             }
         }
+        fn victim(&mut self) -> Victim {
+            if self.below(2) == 0 { Victim::Player(self.next() as u16) } else { Victim::Entity(self.next() as u32) }
+        }
         fn client(&mut self) -> ClientMsg {
-            match self.below(12) {
+            match self.below(14) {
                 0 => ClientMsg::Hello { proto: self.next() as u16, name: self.s(), build: self.s(), password: self.s() },
                 1 => ClientMsg::ResourcesReady { manifest: [self.next() as u8; 16] },
                 2 => ClientMsg::RequestFile { resource: self.s(), path: self.s() },
@@ -101,11 +106,13 @@ mod fuzz {
                 8 => ClientMsg::EntityStates((0..self.below(10)).map(|_| (self.next() as u32, self.es())).collect()),
                 9 => ClientMsg::Command { line: self.s() },
                 10 => ClientMsg::Chat { text: self.s() },
+                11 => ClientMsg::Shot { from: self.v3(), to: self.v3(), weapon: self.next() as u32 },
+                12 => ClientMsg::Damage { victim: self.victim(), amount: self.next() as u16, weapon: self.next() as u32 },
                 _ => ClientMsg::Bye,
             }
         }
         fn server(&mut self) -> ServerMsg {
-            match self.below(17) {
+            match self.below(19) {
                 0 => ServerMsg::Welcome {
                     proto: self.next() as u16,
                     player_id: self.next() as u16,
@@ -143,6 +150,8 @@ mod fuzz {
                 13 => ServerMsg::ChatLine { author: self.s(), text: self.s(), rgb: self.next() as u32 },
                 14 => ServerMsg::ResourceStart(self.res()),
                 15 => ServerMsg::ResourceStop { name: self.s() },
+                16 => ServerMsg::Shot { player: self.next() as u16, from: self.v3(), to: self.v3(), weapon: self.next() as u32 },
+                17 => ServerMsg::Damage { attacker: self.next() as u16, victim: self.victim(), amount: self.next() as u16, weapon: self.next() as u32 },
                 _ => ServerMsg::Kick { reason: self.s() },
             }
         }

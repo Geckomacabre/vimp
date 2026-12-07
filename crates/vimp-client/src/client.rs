@@ -13,8 +13,10 @@ use vimp_net::{Channel, ConnId, Event, Host};
 use vimp_proto::joincode::{JoinTarget, parse_join};
 use vimp_proto::{
     BagId, ClientMsg, EntityKind, EntityState, FileInfo, PROTOCOL_VERSION, PlayerState, ResourceInfo, SERVER_ID, ServerMsg,
-    Value, file_hash, flags, manifest_hash,
+    Value, Victim, entity_flags, file_hash, flags, manifest_hash,
 };
+
+use crate::combat::{self, CombatConfig, HealthTrack};
 
 use crate::game::{Game, GameRef, SpawnStatus, Ticket, valid};
 use crate::interp::Buffer;
@@ -81,6 +83,8 @@ pub struct ClientConfig {
     /// How remote players and replica vehicles move (vimp.ini: remote_motion, jumps,
     /// vehicle_smoothing...).
     pub motion: MotionConfig,
+    /// Weapons, shots and damage (vimp.ini: combat, friendly_fire).
+    pub combat: CombatConfig,
 }
 
 impl Default for ClientConfig {
@@ -95,6 +99,7 @@ impl Default for ClientConfig {
             rendezvous: None,
             snap_distance: 6.0,
             motion: MotionConfig::default(),
+            combat: CombatConfig::default(),
         }
     }
 }
@@ -129,11 +134,27 @@ struct Remote {
     moving: bool,
     was_jumping: bool,
     jump_until_ms: u64,
+    /// Combat: the weapon put in its hand, whether it is shown aiming, its health here.
+    weapon: u32,
+    aiming: bool,
+    health: HealthTrack,
 }
 
 impl Remote {
     fn new(delay_ms: i64) -> Self {
-        Self { buf: Buffer::new(delay_ms), ped: Slot::None, seated: None, placed: false, next_task_ms: 0, moving: false, was_jumping: false, jump_until_ms: 0 }
+        Self {
+            buf: Buffer::new(delay_ms),
+            ped: Slot::None,
+            seated: None,
+            placed: false,
+            next_task_ms: 0,
+            moving: false,
+            was_jumping: false,
+            jump_until_ms: 0,
+            weapon: 0,
+            aiming: false,
+            health: HealthTrack::default(),
+        }
     }
 }
 
@@ -151,6 +172,8 @@ struct NetEnt {
     placed: bool,
     /// Vehicle smoothing: since when it has been off its track (for the stuck snap).
     off_since: Option<u64>,
+    /// Combat: its health here against its owner's.
+    health: HealthTrack,
 }
 
 struct Partial {
@@ -195,6 +218,8 @@ pub struct Client {
     external: Vec<(GameRef, EntityKind)>,
     /// Those announced: deleted for everyone when they stop existing here.
     shared: HashSet<GameRef>,
+    /// The last shot sent (ms), for the shot rate cap.
+    last_shot_ms: Option<u64>,
 }
 
 impl Client {
@@ -227,6 +252,7 @@ impl Client {
             jump: JumpDetector::default(),
             external: Vec::new(),
             shared: HashSet::new(),
+            last_shot_ms: None,
         }
     }
 
@@ -608,7 +634,18 @@ impl Client {
                 }
                 self.ents.insert(
                     net_id,
-                    NetEnt { kind, model, owner, slot: slot.clone(), buf: Buffer::new(self.cfg.interp_delay_ms), spawn_pos: pos, heading, placed: false, off_since: None },
+                    NetEnt {
+                        kind,
+                        model,
+                        owner,
+                        slot: slot.clone(),
+                        buf: Buffer::new(self.cfg.interp_delay_ms),
+                        spawn_pos: pos,
+                        heading,
+                        placed: false,
+                        off_since: None,
+                        health: HealthTrack::default(),
+                    },
                 );
                 let game = if let Slot::Live { entity, .. } = slot { Some(entity) } else { None };
                 self.world.borrow_mut().entities.insert(net_id, EntityInfo { kind, model, owner, game });
@@ -645,6 +682,8 @@ impl Client {
                 }
             }
             ServerMsg::ChatLine { author, text, rgb } => self.ui.add_chat(&author, &text, rgb, now_ms),
+            ServerMsg::Shot { player, from, to, weapon } => self.on_shot(player, from, to, weapon),
+            ServerMsg::Damage { attacker, victim, amount, weapon } => self.on_damage(attacker, victim, amount, weapon),
             ServerMsg::ResourceStart(info) => {
                 if self.phase == Phase::Ready {
                     // Fetched like at join; started when complete.
@@ -789,6 +828,13 @@ impl Client {
         }
         let mut state = local.state;
         state.vehicle = 0;
+        if self.cfg.combat.combat {
+            self.shots_out(&state, now_ms);
+        } else {
+            state.weapon = 0;
+            state.aim = [0.0; 3];
+            state.flags &= !(flags::AIMING | flags::SHOOTING);
+        }
         // Jumps from the motion (IS_PED_JUMPING does not read true on this build).
         if self.jump.update(&self.cfg.motion, state.vel, local.vehicle.is_some(), now_ms) {
             state.flags |= flags::JUMPING;
@@ -951,6 +997,9 @@ impl Client {
     fn remote_players(&mut self, now_ms: u64) {
         let snap = self.cfg.snap_distance;
         let mc = self.cfg.motion;
+        let cc = self.cfg.combat;
+        let (my_ped, my_vehicle, my_weapon) = self.world.borrow().local.map_or(([0, 0], None, 0), |l| (l.ped, l.vehicle.map(|v| v.entity), l.state.weapon));
+        let mut damage = Vec::new();
         let ids: Vec<u16> = self.remotes.keys().copied().collect();
         for id in ids {
             let Some(r) = self.remotes.get_mut(&id) else { continue };
@@ -984,7 +1033,24 @@ impl Client {
                         g.delete(entity);
                         r.ped = Slot::None;
                         r.seated = None;
+                        r.weapon = 0;
                         continue;
+                    }
+                    let dead = target.has(flags::DEAD);
+                    if cc.combat || cc.friendly_fire {
+                        let out = r.health.update(&mut *g, &cc, entity, my_ped, my_vehicle, i32::from(target.health), dead, now_ms);
+                        if let Some(a) = out.damage {
+                            damage.push(ClientMsg::Damage { victim: Victim::Player(id), amount: a, weapon: my_weapon });
+                        }
+                        if out.respawn {
+                            // Died here (our bullets, the game's), alive at its player's: remade.
+                            g.delete(entity);
+                            r.ped = Slot::None;
+                            r.seated = None;
+                            r.weapon = 0;
+                            r.aiming = false;
+                            continue;
+                        }
                     }
                     // In a vehicle: seated in its replica (when it exists here).
                     let want = (target.vehicle != 0).then_some((target.vehicle, target.seat));
@@ -1006,7 +1072,7 @@ impl Client {
                             _ => {}
                         }
                     }
-                    if r.seated.is_none() {
+                    if r.seated.is_none() && !dead {
                         let err = g.entity_pos(entity).map_or(f32::MAX, |p| dist(p, target.pos));
                         match mc.remote_motion {
                             RemoteMotion::Place => {
@@ -1016,6 +1082,19 @@ impl Client {
                             }
                             RemoteMotion::Tasks => drive_on_foot(&mut *g, &mc, r, entity, &target, err, now_ms),
                         }
+                    }
+                    if cc.combat && !dead {
+                        if target.weapon != r.weapon {
+                            g.ped_weapon(entity, target.weapon);
+                            r.weapon = target.weapon;
+                        }
+                        let aiming = r.seated.is_none() && target.has(flags::AIMING | flags::SHOOTING) && target.aim != [0.0; 3];
+                        if aiming {
+                            g.ped_aim(entity, Some(target.aim), combat::heading_to(target.pos, target.aim));
+                        } else if r.aiming {
+                            g.ped_aim(entity, None, target.heading);
+                        }
+                        r.aiming = aiming;
                     }
                 }
             }
@@ -1028,6 +1107,89 @@ impl Client {
                 p.ped = ped;
             }
         }
+        for m in damage {
+            self.send(Channel::Reliable, &m);
+        }
+    }
+
+    // ---- combat
+
+    /// The local player's shots: one `Shot` a frame while it fires, capped.
+    fn shots_out(&mut self, s: &PlayerState, now_ms: u64) {
+        if !s.has(flags::SHOOTING) {
+            return;
+        }
+        let gap = 1000 / u64::from(self.cfg.combat.max_shots_per_s.max(1));
+        if self.last_shot_ms.is_some_and(|t| now_ms.saturating_sub(t) < gap) {
+            return;
+        }
+        self.last_shot_ms = Some(now_ms);
+        let to = if s.aim == [0.0; 3] {
+            // No aim point: straight ahead along the heading.
+            let d = combat::direction(0.0, s.heading);
+            [s.pos[0] + d[0] * 30.0, s.pos[1] + d[1] * 30.0, s.pos[2] + 0.5]
+        } else {
+            s.aim
+        };
+        let from = combat::muzzle(s.pos, to);
+        self.send(Channel::Unreliable, &ClientMsg::Shot { from, to, weapon: s.weapon });
+    }
+
+    /// Another player's shot: replayed from its replica (a bullet that hurts nobody: hits are the
+    /// shooter's to report).
+    fn on_shot(&mut self, player: u16, from: [f32; 3], to: [f32; 3], weapon: u32) {
+        if !self.cfg.combat.combat {
+            return;
+        }
+        let ped = match self.remotes.get(&player).map(|r| &r.ped) {
+            Some(Slot::Live { entity, .. }) => Some(*entity),
+            _ => None,
+        };
+        let mut g = self.game.borrow_mut();
+        match ped {
+            Some(p) => {
+                let at = g.entity_pos(p).map_or(from, |q| combat::muzzle(q, to));
+                g.fire_shot(p, at, to, weapon);
+            }
+            None => g.fire_shot([0, 0], from, to, weapon),
+        }
+    }
+
+    /// Damage another player did to our ped or an entity we own: applied here (we own it).
+    fn on_damage(&mut self, attacker: u16, victim: Victim, amount: u16, weapon: u32) {
+        if !self.cfg.combat.friendly_fire {
+            return;
+        }
+        let by = match self.remotes.get(&attacker).map(|r| &r.ped) {
+            Some(Slot::Live { entity, .. }) => *entity,
+            _ => [0, 0],
+        };
+        let me = self.world.borrow().me;
+        let target = match victim {
+            Victim::Player(p) if p == me => self.world.borrow().local.map(|l| (l.ped, EntityKind::Ped)),
+            Victim::Entity(n) => self.ents.get(&n).filter(|e| e.owner == me).and_then(|e| match e.slot {
+                Slot::Live { entity, .. } => Some((entity, e.kind)),
+                _ => None,
+            }),
+            Victim::Player(_) => None,
+        };
+        let Some((e, kind)) = target else { return };
+        let fatal = {
+            let mut g = self.game.borrow_mut();
+            g.apply_damage(e, kind, i32::from(amount), by, weapon);
+            g.is_dead(e)
+        };
+        // FiveM's client game event for it: gameEventTriggered('CEventNetworkEntityDamage',
+        // {victim, attacker, ..., fatal, weapon}).
+        let (vh, ah) = {
+            let mut w = self.world.borrow_mut();
+            (w.handles.handle(e), w.handles.handle(by))
+        };
+        let args = vec![
+            Value::str("CEventNetworkEntityDamage"),
+            Value::Array(vec![Value::Int(vh), Value::Int(ah), Value::Int(0), Value::Int(0), Value::Int(0), Value::Bool(fatal), Value::Int(i64::from(weapon)), Value::Int(i64::from(amount))]),
+        ];
+        self.scripts.local_event(&self.world, "gameEventTriggered", args);
     }
 
     // ---- networked entities
@@ -1035,6 +1197,9 @@ impl Client {
     fn net_entities(&mut self, now_ms: u64) {
         let me = self.world.borrow().me;
         let mc = self.cfg.motion;
+        let cc = self.cfg.combat;
+        let (my_ped, my_vehicle, my_weapon) = self.world.borrow().local.map_or(([0, 0], None, 0), |l| (l.ped, l.vehicle.map(|v| v.entity), l.state.weapon));
+        let mut damage = Vec::new();
         let ids: Vec<u32> = self.ents.keys().copied().collect();
         for id in ids {
             let Some(e) = self.ents.get_mut(&id) else { continue };
@@ -1065,6 +1230,31 @@ impl Client {
                     }
                     // A replica: follow the owner's stream.
                     if let Some(target) = e.buf.sample(now_ms) {
+                        if (cc.combat || cc.friendly_fire) && e.kind != EntityKind::Object {
+                            let out = e.health.update(&mut *g, &cc, entity, my_ped, my_vehicle, i32::from(target.health), target.has(entity_flags::DEAD), now_ms);
+                            if let Some(a) = out.damage {
+                                damage.push(ClientMsg::Damage { victim: Victim::Entity(id), amount: a, weapon: my_weapon });
+                            }
+                            if out.respawn {
+                                let mine = my_vehicle == Some(entity);
+                                if !mine {
+                                    g.delete(entity);
+                                    e.slot = Slot::None;
+                                    e.placed = false;
+                                    drop(g);
+                                    let mut w = self.world.borrow_mut();
+                                    if let Some(info) = w.entities.get_mut(&id) {
+                                        info.game = None;
+                                    }
+                                    w.handles.forget(entity);
+                                    continue;
+                                }
+                            }
+                            if target.has(entity_flags::DEAD) {
+                                // A wreck or a body: left where it fell.
+                                continue;
+                            }
+                        }
                         let cur = g.entity_pos(entity);
                         let err = cur.map_or(f32::MAX, |p| dist(p, target.pos));
                         if mc.vehicle_smoothing && e.kind == EntityKind::Vehicle {
@@ -1077,6 +1267,9 @@ impl Client {
                     }
                 }
             }
+        }
+        for m in damage {
+            self.send(Channel::Reliable, &m);
         }
     }
 

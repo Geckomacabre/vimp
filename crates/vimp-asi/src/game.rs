@@ -21,7 +21,8 @@ use std::ffi::CString;
 use std::time::Instant;
 
 use vimp_client::{Game, GameRef, LocalPlayer, LocalVehicle, SpawnStatus, Ticket};
-use vimp_proto::{EntityKind, EntityState, PlayerState, flags};
+use vimp_client::combat;
+use vimp_proto::{EntityKind, EntityState, PlayerState, entity_flags, flags};
 use vimp_script::natives::{c2f, f2c, pack_xy, sdk_hash, vec_of};
 
 use crate::ffi;
@@ -88,6 +89,16 @@ pub struct LarpGame {
     hud_shown: bool,
     holding: bool,
     started: Instant,
+    /// `combat = 1`: weapons, aiming and shots are read from the local player.
+    pub combat: bool,
+    /// `friendly_fire = 1`: replica peds can be hurt (not invincible, no proofs).
+    pub friendly_fire: bool,
+    /// What each entity vimp made is (vehicles explode rather than lose health).
+    kinds: HashMap<GameRef, EntityKind>,
+    /// The local ped's ammo for its weapon: a drop is a shot (IS_PED_SHOOTING fallback).
+    last_ammo: Option<(u32, i32)>,
+    /// GET_GAMEPLAY_CAM_ROT's unit, once known (true: degrees).
+    cam_degrees: Option<bool>,
 }
 
 impl Default for LarpGame {
@@ -110,7 +121,116 @@ impl LarpGame {
             hud_shown: false,
             holding: false,
             started: Instant::now(),
+            combat: true,
+            friendly_fire: true,
+            kinds: HashMap::new(),
+            last_ammo: None,
+            cam_degrees: None,
         }
+    }
+
+    // ---- combat (natives and layouts from the title's scripts, file:line at each)
+
+    /// GET_PLAYER_INDEX() -> Player: the game's scripts.
+    fn player_index(&mut self) -> Option<u64> {
+        self.n.call("GET_PLAYER_INDEX", &[]).map(|r| r[0])
+    }
+
+    /// GET_CURRENT_PED_WEAPON(ped, &hash, 0, 0) -> bool; the hash is 32 bits (compared as i32
+    /// right after): the game's scripts.
+    fn current_weapon(&mut self, ped: GameRef) -> u32 {
+        let mut out = [0u64; 4];
+        let p = out.as_mut_ptr() as u64;
+        match self.n.call("GET_CURRENT_PED_WEAPON", &[ped[0], ped[1], p, 0, 0]) {
+            Some(_) => out[0] as u32,
+            None => 0,
+        }
+    }
+
+    /// Ammo for `weapon`: GET_PED_AMMO_TYPE_FROM_WEAPON(ped, weapon) then
+    /// GET_PED_AMMO_BY_TYPE(ped, type): the game's scripts and :23342.
+    fn ammo(&mut self, ped: GameRef, weapon: u32) -> Option<i32> {
+        let t = self.n.call("GET_PED_AMMO_TYPE_FROM_WEAPON", &[ped[0], ped[1], u64::from(weapon)])?[0];
+        if t as u32 == 0 {
+            return None;
+        }
+        Some(self.n.call("GET_PED_AMMO_BY_TYPE", &[ped[0], ped[1], t])?[0] as u32 as i32)
+    }
+
+    /// Where the local player aims: the entity under the reticle
+    /// (GET_ENTITY_PLAYER_IS_FREE_AIMING_AT(player, &entity): the game's scripts,
+    /// else 60 m along the gameplay camera (GET_GAMEPLAY_CAM_COORD():
+    /// the game's scripts; GET_GAMEPLAY_CAM_ROT(2): :140268).
+    fn aim_point(&mut self, heading: f32, player: Option<u64>) -> Option<[f32; 3]> {
+        if let Some(pl) = player {
+            let mut out = [0u64; 4];
+            let p = out.as_mut_ptr() as u64;
+            let hit = self.n.call("GET_ENTITY_PLAYER_IS_FREE_AIMING_AT", &[pl, p]).is_some_and(|r| r[0] & 0xFF != 0);
+            let e = [out[0], out[1]];
+            if hit && e != [0, 0]
+                && let Some(c) = self.coords(e)
+            {
+                return Some([c[0], c[1], c[2] + 0.3]);
+            }
+        }
+        let cam = vec_of(&self.n.call("GET_GAMEPLAY_CAM_COORD", &[])?);
+        let rot = vec_of(&self.n.call("GET_GAMEPLAY_CAM_ROT", &[2])?);
+        if cam == [0.0; 3] {
+            return None;
+        }
+        let degrees = match self.cam_degrees {
+            Some(d) => d,
+            None => {
+                use std::f32::consts::{FRAC_PI_2, TAU};
+                let near = |a: f32, b: f32| {
+                    let d = (b - a).rem_euclid(TAU);
+                    d.min(TAU - d) < 0.6
+                };
+                if rot[0].abs() > FRAC_PI_2 + 0.1 || rot[2].abs() > TAU + 0.1 {
+                    self.cam_degrees = Some(true);
+                    true
+                } else if near(rot[2].to_radians(), heading) && !near(rot[2], heading) {
+                    true
+                } else {
+                    !near(rot[2], heading)
+                }
+            }
+        };
+        let (pitch, yaw) = if degrees { (rot[0].to_radians(), rot[2].to_radians()) } else { (rot[0], rot[2]) };
+        let d = combat::direction(pitch, yaw);
+        Some([cam[0] + d[0] * 60.0, cam[1] + d[1] * 60.0, cam[2] + d[2] * 60.0])
+    }
+
+    /// The local player's weapon, aim and shooting flags.
+    fn combat_state(&mut self, ped: GameRef, heading: f32, fl: &mut u16) -> (u32, [f32; 3]) {
+        let weapon = self.current_weapon(ped);
+        let player = self.player_index();
+        // IS_PLAYER_FREE_AIMING(player): the game's scripts; with
+        // IS_PED_AIMING_FROM_COVER(ped) (:29931) and IS_PED_SHOOTING(ped) (:29935) beside it.
+        let aiming = player.is_some_and(|p| self.n.call("IS_PLAYER_FREE_AIMING", &[p]).is_some_and(|r| r[0] & 0xFF != 0))
+            || self.flag("IS_PED_AIMING_FROM_COVER", ped);
+        let mut shooting = self.flag("IS_PED_SHOOTING", ped);
+        // Fallback: the clip's ammo going down with the same weapon in hand is a shot.
+        if weapon != 0 {
+            let ammo = self.ammo(ped, weapon);
+            if let (Some(a), Some((w, before))) = (ammo, self.last_ammo)
+                && w == weapon
+                && a < before
+            {
+                shooting = true;
+            }
+            self.last_ammo = ammo.map(|a| (weapon, a));
+        } else {
+            self.last_ammo = None;
+        }
+        if aiming {
+            *fl |= flags::AIMING;
+        }
+        if shooting {
+            *fl |= flags::SHOOTING;
+        }
+        let aim = if aiming || shooting { self.aim_point(heading, player).unwrap_or([0.0; 3]) } else { [0.0; 3] };
+        (weapon, aim)
     }
 
     fn ped(&mut self) -> Option<GameRef> {
@@ -197,7 +317,16 @@ impl LarpGame {
     fn tame(&mut self, ped: GameRef) {
         self.n.call("SET_ENTITY_AS_MISSION_ENTITY", &[ped[0], ped[1], 1, 1]);
         self.n.call("SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", &[ped[0], ped[1], 1]);
-        self.n.call("SET_ENTITY_INVINCIBLE", &[ped[0], ped[1], 1]);
+        if self.friendly_fire {
+            // Hurtable, so our hits register (and are sent to its owner):
+            // SET_ENTITY_CAN_BE_DAMAGED(e, 1): the game's scripts;
+            // SET_ENTITY_PROOFS(e, 0, 0): the game's scripts.
+            self.n.call("SET_ENTITY_INVINCIBLE", &[ped[0], ped[1], 0]);
+            self.n.call("SET_ENTITY_CAN_BE_DAMAGED", &[ped[0], ped[1], 1]);
+            self.n.call("SET_ENTITY_PROOFS", &[ped[0], ped[1], 0, 0]);
+        } else {
+            self.n.call("SET_ENTITY_INVINCIBLE", &[ped[0], ped[1], 1]);
+        }
         self.n.call("SET_PED_CAN_RAGDOLL", &[ped[0], ped[1], 0]);
         // SET_PED_KEEP_TASK(ped, 1): the game's scripts.
         self.n.call("SET_PED_KEEP_TASK", &[ped[0], ped[1], 1]);
@@ -293,6 +422,7 @@ impl LarpGame {
             Job::Running { task, pin, since } => match Self::task_result(task) {
                 Ok(Some(r)) => {
                     Self::unpin(pin);
+                    self.kinds.insert(r, s.kind);
                     if s.kind == EntityKind::Ped {
                         self.tame(r);
                     } else {
@@ -391,7 +521,7 @@ impl Game for LarpGame {
         let heading = self.heading(ped);
         let model = self.model(ped);
         let health = self.n.call("GET_ENTITY_HEALTH", &[ped[0], ped[1]]).map_or(200, |r| r[0] as u32 as i32).clamp(0, 65535) as u16;
-        let mut fl = 0u8;
+        let mut fl = 0u16;
         if self.flag("IS_PED_SPRINTING", ped) {
             fl |= flags::SPRINTING;
         }
@@ -413,6 +543,7 @@ impl Game for LarpGame {
             }
         }
         let speed = vel.iter().map(|c| c * c).sum::<f32>().sqrt();
+        let (weapon, aim) = if self.combat { self.combat_state(ped, heading, &mut fl) } else { (0, [0.0; 3]) };
         let state = PlayerState {
             time_ms: self.uptime_ms() as u32,
             pos,
@@ -424,6 +555,8 @@ impl Game for LarpGame {
             seat: vehicle.map_or(0, |v| v.seat),
             health,
             flags: fl,
+            weapon,
+            aim,
         };
         Some(LocalPlayer { ped, state, vehicle })
     }
@@ -452,6 +585,7 @@ impl Game for LarpGame {
         let p = std::ptr::addr_of_mut!(r) as u64;
         self.n.call("DELETE_ENTITY", &[p]);
         self.last_pos.remove(&entity);
+        self.kinds.remove(&entity);
     }
 
     fn exists(&mut self, entity: GameRef) -> bool {
@@ -533,7 +667,9 @@ impl Game for LarpGame {
             None => [0.0, 0.0, self.heading(entity)],
         };
         let vel = self.velocity_of(entity, pos);
-        Some(EntityState { time_ms: self.uptime_ms() as u32, pos, rot, vel })
+        let health = self.n.call("GET_ENTITY_HEALTH", &[entity[0], entity[1]]).map_or(0, |r| (r[0] as u32 as i32).clamp(0, 65535) as u16);
+        let dead = self.flag("IS_ENTITY_DEAD", entity);
+        Some(EntityState { time_ms: self.uptime_ms() as u32, pos, rot, vel, health, flags: if dead { entity_flags::DEAD } else { 0 } })
     }
 
     fn drive_entity(&mut self, entity: GameRef, target: &EntityState, snap: bool) {
@@ -541,6 +677,77 @@ impl Game for LarpGame {
         self.set_coords(entity, target.pos);
         self.set_heading(entity, target.rot[2]);
         self.set_velocity(entity, target.vel);
+    }
+
+    fn health(&mut self, entity: GameRef) -> Option<i32> {
+        self.n.call("GET_ENTITY_HEALTH", &[entity[0], entity[1]]).map(|r| r[0] as u32 as i32)
+    }
+
+    /// SET_ENTITY_HEALTH(e, health, killer (2 cells), 1, 1): the game's scripts
+    /// (0 with a killer) and :101771 (500). A vehicle's death is EXPLODE_VEHICLE(v, 1, 0,
+    /// killer): the game's scripts.
+    fn set_health(&mut self, entity: GameRef, health: i32, killer: GameRef) {
+        let vehicle = self.kinds.get(&entity) == Some(&EntityKind::Vehicle) || self.flag("IS_ENTITY_A_VEHICLE", entity);
+        if health <= 0 && vehicle {
+            self.n.call("EXPLODE_VEHICLE", &[entity[0], entity[1], 1, 0, killer[0], killer[1]]);
+            return;
+        }
+        self.n.call("SET_ENTITY_HEALTH", &[entity[0], entity[1], health.max(0) as u32 as u64, killer[0], killer[1], 1, 1]);
+    }
+
+    /// IS_ENTITY_DEAD(e): the game's scripts.
+    fn is_dead(&mut self, entity: GameRef) -> bool {
+        self.flag("IS_ENTITY_DEAD", entity)
+    }
+
+    /// HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY(victim, attacker, 1, 1): the game's scripts.
+    fn damaged_by(&mut self, victim: GameRef, attacker: GameRef) -> bool {
+        self.n.call("HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY", &[victim[0], victim[1], attacker[0], attacker[1], 1, 1]).is_some_and(|r| r[0] & 0xFF != 0)
+    }
+
+    /// CLEAR_ENTITY_LAST_DAMAGE_ENTITY(e): the game's scripts.
+    fn clear_damage(&mut self, victim: GameRef) {
+        self.n.call("CLEAR_ENTITY_LAST_DAMAGE_ENTITY", &[victim[0], victim[1]]);
+    }
+
+    /// Peds: APPLY_DAMAGE_TO_PED(ped, damage, bone -1, source ped, 1, weapon):
+    /// the game's scripts (1000, -1, source, 1, 0x4C9EF866). Others: their health
+    /// less the damage (SET_ENTITY_HEALTH, above).
+    fn apply_damage(&mut self, entity: GameRef, kind: EntityKind, amount: i32, attacker: GameRef, weapon: u32) {
+        if kind == EntityKind::Ped && self.n.get("APPLY_DAMAGE_TO_PED").is_some() {
+            let w = if weapon == 0 { 0x4C9E_F866 } else { weapon };
+            self.n.call("APPLY_DAMAGE_TO_PED", &[entity[0], entity[1], amount.max(0) as u64, (-1i64) as u64, attacker[0], attacker[1], 1, u64::from(w)]);
+            return;
+        }
+        if let Some(h) = self.health(entity) {
+            self.set_health(entity, h - amount, attacker);
+        }
+    }
+
+    /// SET_CURRENT_PED_WEAPON(ped, hash, 1, 0, 0, 0, 4): the game's scripts (417
+    /// calls in the scripts pass 1 as the third argument). A replica ped that does not own the
+    /// weapon may refuse it (GIVE_WEAPON_TO_PED is not in this build's name table).
+    fn ped_weapon(&mut self, ped: GameRef, weapon: u32) {
+        if weapon != 0 {
+            self.n.call("SET_CURRENT_PED_WEAPON", &[ped[0], ped[1], u64::from(weapon), 1, 0, 0, 0, 4]);
+        }
+    }
+
+    /// SHOOT_SINGLE_BULLET_BETWEEN_COORDS(from, to, damage, 1, weapon, owner ped, 1, -1.0, 0):
+    /// the game's scripts (damage 1, weapon 0x3DB03763) and the 24 calls with
+    /// (100, 1, 0x2F824957, owner, 1, -1.0, 0). Damage 0 here: the hit is the shooter's.
+    fn fire_shot(&mut self, shooter: GameRef, from: [f32; 3], to: [f32; 3], weapon: u32) {
+        let w = if weapon == 0 { 0x2F82_4957 } else { weapon };
+        self.n.call(
+            "SHOOT_SINGLE_BULLET_BETWEEN_COORDS",
+            &[pack_xy(from[0], from[1]), f2c(from[2]), pack_xy(to[0], to[1]), f2c(to[2]), 0, 1, u64::from(w), shooter[0], shooter[1], 1, f2c(-1.0), 0],
+        );
+    }
+
+    fn ped_aim(&mut self, ped: GameRef, at: Option<[f32; 3]>, heading: f32) {
+        if at.is_some() {
+            self.set_heading(ped, heading);
+        }
     }
 
     fn teleport_local(&mut self, pos: [f32; 3], heading: f32) {

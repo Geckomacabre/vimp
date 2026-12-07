@@ -47,6 +47,13 @@ vehicle_smoothing = 1
 ; Teleport a car when this far off (m); follow its pitch and roll (1) or yaw only (0).
 vehicle_snap = 4.0
 vehicle_tilt = 1
+; Combat: other players' weapons, aiming and shots are shown (1) or not (0).
+combat = 1
+; Hurting other players and their cars/peds: your hits are sent to their owner (1) or not (0).
+; The host's server.cfg can turn it off for everyone (sv_friendlyFire 0).
+friendly_fire = 1
+; Most of your shots sent a second.
+max_shots_per_s = 20
 ";
 
 #[derive(Debug, Clone, Default)]

@@ -178,7 +178,7 @@ impl World {
     pub fn create_entity(&mut self, kind: EntityKind, model: u64, pos: [f32; 3], heading: f32, creator: Option<u16>, owner: u16) -> u32 {
         let net_id = self.next_net_id;
         self.next_net_id = self.next_net_id.wrapping_add(1).max(1);
-        let state = EntityState { time_ms: 0, pos, rot: [0.0, 0.0, heading], vel: [0.0; 3] };
+        let state = EntityState { time_ms: 0, pos, rot: [0.0, 0.0, heading], vel: [0.0; 3], ..Default::default() };
         self.entities.insert(net_id, Entity { net_id, kind, model, owner, creator, state, heading });
         net_id
     }

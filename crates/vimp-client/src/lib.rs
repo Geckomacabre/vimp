@@ -2,6 +2,7 @@
 //! tests drive it with [`stub::StubGame`].
 
 pub mod client;
+pub mod combat;
 pub mod game;
 pub mod interp;
 pub mod motion;
@@ -12,6 +13,7 @@ pub mod world;
 
 pub use client::{CShared, Client, ClientConfig, ClientScripts, LoadedResource, NoClientScripts, Phase, SharedGame};
 pub use scripted::{ClientHost, ClientResources};
+pub use combat::CombatConfig;
 pub use motion::{MotionConfig, RemoteMotion};
 pub use game::{Game, GameRef, LocalPlayer, LocalVehicle, SpawnStatus, Ticket};
 pub use world::{ClientWorld, ScriptRequest};
