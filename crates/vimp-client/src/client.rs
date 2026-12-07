@@ -24,6 +24,7 @@ use crate::interp::Buffer;
 use crate::motion::{self, JumpDetector, MotionConfig, RemoteMotion};
 use crate::ui::{Status, Ui, UiAction};
 use crate::world::{ClientWorld, EntityInfo, PlayerInfo, ScriptRequest};
+use crate::worldsync::{WorldClient, WorldConfig};
 
 pub type CShared = Rc<RefCell<ClientWorld>>;
 pub type SharedGame = Rc<RefCell<dyn Game>>;
@@ -88,6 +89,8 @@ pub struct ClientConfig {
     pub combat: CombatConfig,
     /// Shared ambient peds and traffic (vimp.ini: population...).
     pub population: PopulationConfig,
+    /// The server's time and weather (vimp.ini: world_sync).
+    pub world: WorldConfig,
 }
 
 impl Default for ClientConfig {
@@ -104,6 +107,7 @@ impl Default for ClientConfig {
             motion: MotionConfig::default(),
             combat: CombatConfig::default(),
             population: PopulationConfig::default(),
+            world: WorldConfig::default(),
         }
     }
 }
@@ -254,6 +258,8 @@ pub struct Client {
     pop_listed: bool,
     /// A follower's own ambient entities listed near it, deleted a few a frame.
     pop_doomed: Vec<(GameRef, EntityKind)>,
+    /// Time and weather: the server's, applied here (or ours, reported).
+    pub sync: WorldClient,
 }
 
 impl Client {
@@ -295,6 +301,7 @@ impl Client {
             next_pop_pass_ms: 0,
             pop_listed: true,
             pop_doomed: Vec::new(),
+            sync: WorldClient::new(),
         }
     }
 
@@ -440,6 +447,10 @@ impl Client {
         self.shared.clear();
         self.downloads.clear();
         self.role = Role::Solo;
+        {
+            let mut g = self.game.borrow_mut();
+            self.sync.reset(&mut *g);
+        }
         self.pop_known.clear();
         self.pop_pending.clear();
         self.pop_live.clear();
@@ -497,6 +508,7 @@ impl Client {
         self.pump(now_ms);
         if self.phase == Phase::Ready {
             self.local(now_ms);
+            self.world_sync(now_ms);
             self.externals();
             self.scripts.tick(&self.world, now_ms);
             self.requests();
@@ -631,7 +643,7 @@ impl Client {
                 let loaded = self.loaded_resources();
                 self.downloads.clear();
                 let priority = if self.cfg.population.enabled { self.cfg.population.priority } else { 0 };
-                self.send(Channel::Reliable, &ClientMsg::Prefs { population_priority: priority });
+                self.send(Channel::Reliable, &ClientMsg::Prefs { population_priority: priority, world_sync: self.cfg.world.enabled });
                 self.scripts.start(&self.world, loaded);
             }
             ServerMsg::PlayerJoined { id, name } => {
@@ -771,6 +783,14 @@ impl Client {
                 }
                 self.role = role;
             }
+            ServerMsg::World { source, state, transition, forced } => {
+                if source != self.sync.source {
+                    let me = self.world.borrow().me;
+                    let who = if source == me { "this game".to_string() } else if source == SERVER_ID { "the server".to_string() } else { format!("player {source}") };
+                    self.log(&format!("vimp: time and weather from {who}"));
+                }
+                self.sync.on_message(source, state, transition, forced);
+            }
             ServerMsg::ResourceStart(info) => {
                 if self.phase == Phase::Ready {
                     // Fetched like at join; started when complete.
@@ -901,6 +921,20 @@ impl Client {
 
     fn loaded_resources(&self) -> Vec<LoadedResource> {
         self.resources.iter().map(|r| self.loaded(&r.name)).collect()
+    }
+
+    // ---- time and weather
+
+    /// Applies the server's clock and weather, or (the source) reports ours.
+    fn world_sync(&mut self, now_ms: u64) {
+        let me = self.world.borrow().me;
+        let report = {
+            let mut g = self.game.borrow_mut();
+            self.sync.tick(&mut *g, &self.cfg.world, me, now_ms)
+        };
+        if let Some(st) = report {
+            self.send(Channel::Reliable, &ClientMsg::World(st));
+        }
     }
 
     // ---- the local player

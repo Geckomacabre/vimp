@@ -75,6 +75,9 @@ population_vehicles = 12
 population_cleanup = 1
 ; Others' cars, peds and objects further than this are not made in your game (m; 0: all).
 cull_range = 400
+; Time and weather sync: your game shows the server's clock and weather (1), and may be the one
+; others follow (the host's server.cfg picks: sv_worldSync host|server|off), or keeps its own (0).
+world_sync = 1
 ";
 
 #[derive(Debug, Clone, Default)]

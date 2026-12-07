@@ -30,6 +30,8 @@ pub struct Player {
     /// The population role last sent: whose population it sees, and (a host) who follows it.
     pub pop_host: u16,
     pub pop_followers: Vec<u16>,
+    /// It takes part in time and weather sync (ClientMsg::Prefs; on by default).
+    pub world_sync: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -113,6 +115,8 @@ pub struct World {
     pub drops: Vec<(u16, String)>,
     /// Console output (the binary prints it; the listen server logs it).
     pub log: Vec<String>,
+    /// Time and weather sync.
+    pub sync: crate::worldsync::WorldSync,
 }
 
 impl World {
@@ -362,6 +366,7 @@ mod tests {
                 pop_priority: 1,
                 pop_host: SERVER_ID,
                 pop_followers: Vec::new(),
+                world_sync: true,
             },
         );
     }

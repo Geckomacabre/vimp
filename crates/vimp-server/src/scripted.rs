@@ -74,6 +74,13 @@ const FUNCS: &[&str] = &[
     "GetHostId",
     "GetGameBuildNumber",
     "PerformHttpRequest",
+    "SetWorldWeather",
+    "GetWorldWeather",
+    "SetWorldClock",
+    "GetWorldClock",
+    "FreezeWorldClock",
+    "IsWorldClockFrozen",
+    "GetWorldSyncSource",
 ];
 
 /// Arguments with vectors spread into numbers (`CreateVehicle(m, coords, h)` works like
@@ -222,6 +229,63 @@ impl Host for ServerHost {
         let a = flat(args);
         let one = |v: Value| Ok(vec![v]);
         match name {
+            // Time and weather sync (vimp's; FiveM leaves it to resources such as vSync). The
+            // weather is a name (`RAIN`) or a hash; a change takes `transition` seconds elsewhere.
+            "SetWorldWeather" => {
+                let h = match a.first() {
+                    Some(Value::Str(t)) => vimp_proto::weather::parse(t),
+                    v => int(v) as u32,
+                };
+                let mut w = self.world.borrow_mut();
+                if h == 0 || w.sync.mode == crate::worldsync::WorldMode::Off {
+                    return one(Value::Bool(false));
+                }
+                let now = w.now_ms;
+                let t = a.get(1).map(|v| num(Some(v)) as f32);
+                w.sync.set_weather(h, t, now);
+                one(Value::Bool(true))
+            }
+            "GetWorldWeather" => {
+                let w = self.world.borrow();
+                one(w.sync.state.map_or(Value::Nil, |s| Value::str(vimp_proto::weather::name(s.weather))))
+            }
+            "SetWorldClock" => {
+                let (h, m, s) = (int(a.first()), int(a.get(1)), int(a.get(2)));
+                let mut w = self.world.borrow_mut();
+                if !(0..24).contains(&h) || !(0..60).contains(&m) || !(0..60).contains(&s) || w.sync.mode == crate::worldsync::WorldMode::Off {
+                    return one(Value::Bool(false));
+                }
+                let now = w.now_ms;
+                w.sync.set_clock(h as u32, m as u32, s as u32, now);
+                one(Value::Bool(true))
+            }
+            "GetWorldClock" => {
+                let w = self.world.borrow();
+                Ok(match w.sync.state {
+                    Some(s) => vec![Value::Int(i64::from(s.hours)), Value::Int(i64::from(s.minutes)), Value::Int(i64::from(s.seconds))],
+                    None => vec![Value::Nil],
+                })
+            }
+            "FreezeWorldClock" => {
+                let on = match a.first() {
+                    None | Some(Value::Nil) => true,
+                    Some(Value::Bool(b)) => *b,
+                    v => int(v) != 0,
+                };
+                let mut w = self.world.borrow_mut();
+                if w.sync.mode == crate::worldsync::WorldMode::Off {
+                    return one(Value::Bool(false));
+                }
+                let now = w.now_ms;
+                w.sync.set_paused(on, now);
+                one(Value::Bool(true))
+            }
+            "IsWorldClockFrozen" => one(Value::Bool(self.world.borrow().sync.state.is_some_and(|s| s.paused))),
+            // The player whose game time and weather come from (-1: the server's own, or none).
+            "GetWorldSyncSource" => {
+                let src = self.world.borrow().sync.source;
+                one(if src == SERVER_ID { Value::Int(-1) } else { Value::str(src.to_string()) })
+            }
             "GetPlayers" => {
                 let w = self.world.borrow();
                 one(Value::Array(w.active().map(|p| Value::str(p.id.to_string())).collect()))
@@ -686,5 +750,29 @@ impl Scripts for ResourceScripts {
                 }
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn world_sync_functions() {
+        let world: Shared = Rc::new(RefCell::new(World::new("t", 8)));
+        world.borrow_mut().sync = crate::worldsync::WorldSync::new(crate::worldsync::WorldMode::Server);
+        let h = ServerHost { world: world.clone(), acl: Rc::new(RefCell::new(Acl::default())) };
+        let call = |name: &str, args: Vec<Value>| h.call(name, args, "demo").unwrap();
+        assert_eq!(call("SetWorldWeather", vec![Value::str("rain"), Value::Float(5.0)]), vec![Value::Bool(true)]);
+        assert_eq!(call("GetWorldWeather", vec![]), vec![Value::str("RAIN")]);
+        assert_eq!(call("SetWorldClock", vec![Value::Int(21), Value::Int(30), Value::Int(0)]), vec![Value::Bool(true)]);
+        assert_eq!(call("GetWorldClock", vec![]), vec![Value::Int(21), Value::Int(30), Value::Int(0)]);
+        assert_eq!(call("SetWorldClock", vec![Value::Int(24)]), vec![Value::Bool(false)], "out of range");
+        assert_eq!(call("FreezeWorldClock", vec![]), vec![Value::Bool(true)]);
+        assert_eq!(call("IsWorldClockFrozen", vec![]), vec![Value::Bool(true)]);
+        assert_eq!(call("GetWorldSyncSource", vec![]), vec![Value::Int(-1)]);
+        let w = world.borrow();
+        assert!(w.sync.forced && w.sync.dirty, "sent forced: the source's game applies it too");
+        assert_eq!(w.sync.transition, 5.0);
     }
 }

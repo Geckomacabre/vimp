@@ -6,6 +6,7 @@ pub mod config;
 pub mod scripted;
 pub mod server;
 pub mod world;
+pub mod worldsync;
 
 pub use config::Boot;
 pub use scripted::ResourceScripts;

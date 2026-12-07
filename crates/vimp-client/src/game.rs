@@ -142,6 +142,26 @@ pub trait Game {
     fn vehicle_driver(&mut self, _vehicle: GameRef) -> Option<GameRef> {
         None
     }
+    // ---- time and weather (`world_sync = 1`). The defaults know nothing and do nothing.
+
+    /// The game clock: hours, minutes, seconds.
+    fn clock(&mut self) -> Option<(u8, u8, u8)> {
+        None
+    }
+    fn set_clock(&mut self, _hours: u8, _minutes: u8, _seconds: u8) {}
+    /// Stops the game clock (or lets it run).
+    fn pause_clock(&mut self, _paused: bool) {}
+    /// The weather: previous type, next type, and how far it has gone toward the next (0..1).
+    fn weather(&mut self) -> Option<(u32, u32, f32)> {
+        None
+    }
+    /// Sets the weather (a type hash): at once (`transition_s` 0) or over that many seconds.
+    fn set_weather(&mut self, _weather: u32, _transition_s: f32) {}
+    /// Keeps the game's own weather cycle from moving on (or lets it again).
+    fn freeze_weather(&mut self, _frozen: bool) {}
+    /// Gives the clock and the weather back to the game (left the server, sync off).
+    fn release_world(&mut self) {}
+
     /// Moves the local player (radians; a NaN heading keeps the current one).
     fn teleport_local(&mut self, pos: [f32; 3], heading: f32);
     /// The side panel (overlay text format) or none.

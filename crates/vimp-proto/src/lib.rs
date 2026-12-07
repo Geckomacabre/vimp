@@ -9,11 +9,12 @@ pub mod joincode;
 pub mod model;
 pub mod msg;
 pub mod value;
+pub mod weather;
 
 pub use codec::DecodeError;
 pub use msg::{
     BagId, ClientMsg, EntityKind, EntityState, FileInfo, PROTOCOL_VERSION, PlayerState, ResourceInfo, SERVER_ID, ServerMsg, Victim,
-    entity_flags, file_hash, flags, manifest_hash,
+    WorldState, entity_flags, file_hash, flags, manifest_hash,
 };
 pub use value::Value;
 
@@ -93,8 +94,17 @@ mod fuzz {
         fn victim(&mut self) -> Victim {
             if self.below(2) == 0 { Victim::Player(self.next() as u16) } else { Victim::Entity(self.next() as u32) }
         }
+        fn world(&mut self) -> WorldState {
+            WorldState {
+                hours: self.below(24) as u8,
+                minutes: self.below(60) as u8,
+                seconds: self.below(60) as u8,
+                paused: self.below(2) == 0,
+                weather: self.next() as u32,
+            }
+        }
         fn client(&mut self) -> ClientMsg {
-            match self.below(15) {
+            match self.below(16) {
                 0 => ClientMsg::Hello { proto: self.next() as u16, name: self.s(), build: self.s(), password: self.s() },
                 1 => ClientMsg::ResourcesReady { manifest: [self.next() as u8; 16] },
                 2 => ClientMsg::RequestFile { resource: self.s(), path: self.s() },
@@ -108,12 +118,13 @@ mod fuzz {
                 10 => ClientMsg::Chat { text: self.s() },
                 11 => ClientMsg::Shot { from: self.v3(), to: self.v3(), weapon: self.next() as u32 },
                 12 => ClientMsg::Damage { victim: self.victim(), amount: self.next() as u16, weapon: self.next() as u32 },
-                13 => ClientMsg::Prefs { population_priority: self.next() as u8 },
+                13 => ClientMsg::Prefs { population_priority: self.next() as u8, world_sync: self.below(2) == 0 },
+                14 => ClientMsg::World(self.world()),
                 _ => ClientMsg::Bye,
             }
         }
         fn server(&mut self) -> ServerMsg {
-            match self.below(20) {
+            match self.below(21) {
                 0 => ServerMsg::Welcome {
                     proto: self.next() as u16,
                     player_id: self.next() as u16,
@@ -154,6 +165,12 @@ mod fuzz {
                 16 => ServerMsg::Shot { player: self.next() as u16, from: self.v3(), to: self.v3(), weapon: self.next() as u32 },
                 17 => ServerMsg::Damage { attacker: self.next() as u16, victim: self.victim(), amount: self.next() as u16, weapon: self.next() as u32 },
                 18 => ServerMsg::Population { host: self.next() as u16, followers: (0..self.below(6)).map(|_| self.next() as u16).collect() },
+                19 => ServerMsg::World {
+                    source: self.next() as u16,
+                    state: (self.below(2) == 0).then(|| self.world()),
+                    transition: self.below(600) as f32,
+                    forced: self.below(2) == 0,
+                },
                 _ => ServerMsg::Kick { reason: self.s() },
             }
         }
@@ -201,6 +218,22 @@ mod fuzz {
         let s = PlayerState { pos: [f32::NAN, 1.0, f32::INFINITY], ..Default::default() };
         let ClientMsg::State(back) = ClientMsg::decode(&ClientMsg::State(s).encode()).unwrap() else { panic!() };
         assert_eq!(back.pos, [0.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn world_clock_is_wrapped() {
+        let mut w = WorldState { hours: 23, minutes: 59, seconds: 50, ..Default::default() };
+        assert_eq!(w.day_seconds(), 86_390);
+        w.set_day_seconds(86_390 + 20);
+        assert_eq!((w.hours, w.minutes, w.seconds), (0, 0, 10));
+        // A hostile clock (25:61:99) arrives wrapped.
+        let bytes = ServerMsg::World { source: 1, state: Some(w), transition: 15.0, forced: false }.encode();
+        let mut bad = bytes.clone();
+        bad[4] = 25;
+        bad[5] = 61;
+        bad[6] = 99;
+        let ServerMsg::World { state: Some(s), .. } = ServerMsg::decode(&bad).unwrap() else { panic!() };
+        assert_eq!((s.hours, s.minutes, s.seconds), (1, 1, 39));
     }
 
     #[test]

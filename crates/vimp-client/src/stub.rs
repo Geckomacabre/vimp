@@ -66,11 +66,20 @@ pub struct StubGame {
     pub lists: bool,
     /// `closest_ambient` searches made.
     pub probes: u32,
+    /// Time and weather: the clock (None: unknown), whether it is stopped, the weather (previous,
+    /// next, blend), whether the cycle is frozen, what was set, and how often it was given back.
+    pub clock: Option<(u8, u8, u8)>,
+    pub clock_paused: bool,
+    pub clock_sets: Vec<(u8, u8, u8)>,
+    pub weather_state: (u32, u32, f32),
+    pub weather_frozen: bool,
+    pub weather_sets: Vec<(u32, f32)>,
+    pub world_released: u32,
 }
 
 impl StubGame {
     pub fn new(model: u64, pos: [f32; 3]) -> Self {
-        let mut g = Self { spawn_ticks: 2, ..Default::default() };
+        let mut g = Self { spawn_ticks: 2, clock: Some((12, 0, 0)), weather_state: (0x614A_1F91, 0x614A_1F91, 0.0), ..Default::default() };
         let r = g.make(EntityKind::Ped, model, pos, 0.0);
         g.player = Some(r);
         g.local = PlayerState { pos, model, health: 200, ..Default::default() };
@@ -360,6 +369,32 @@ impl Game for StubGame {
     }
     fn vehicle_driver(&mut self, vehicle: GameRef) -> Option<GameRef> {
         self.entities.iter().find(|(_, e)| e.vehicle == Some((vehicle, -1))).map(|(r, _)| *r)
+    }
+    fn clock(&mut self) -> Option<(u8, u8, u8)> {
+        self.clock
+    }
+    fn set_clock(&mut self, hours: u8, minutes: u8, seconds: u8) {
+        self.clock = Some((hours, minutes, seconds));
+        self.clock_sets.push((hours, minutes, seconds));
+    }
+    fn pause_clock(&mut self, paused: bool) {
+        self.clock_paused = paused;
+    }
+    fn weather(&mut self) -> Option<(u32, u32, f32)> {
+        Some(self.weather_state)
+    }
+    fn set_weather(&mut self, weather: u32, transition_s: f32) {
+        // A change over time shows the old weather blending toward the new one.
+        self.weather_state = if transition_s > 0.0 { (self.weather_state.1, weather, 0.0) } else { (weather, weather, 0.0) };
+        self.weather_sets.push((weather, transition_s));
+    }
+    fn freeze_weather(&mut self, frozen: bool) {
+        self.weather_frozen = frozen;
+    }
+    fn release_world(&mut self) {
+        self.clock_paused = false;
+        self.weather_frozen = false;
+        self.world_released += 1;
     }
     fn teleport_local(&mut self, pos: [f32; 3], heading: f32) {
         self.teleports.push((pos, heading));

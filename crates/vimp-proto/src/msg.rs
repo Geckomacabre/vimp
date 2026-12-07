@@ -11,7 +11,7 @@
 use crate::codec::{DecodeError, Reader, Result, Writer};
 
 /// Bumped on every incompatible change; Hello carries it and the server refuses others.
-pub const PROTOCOL_VERSION: u16 = 4;
+pub const PROTOCOL_VERSION: u16 = 5;
 /// Player id meaning "the server" (event source) or "nobody" (entity owner).
 pub const SERVER_ID: u16 = 0xFFFF;
 /// Largest file chunk sent in one message.
@@ -57,6 +57,41 @@ impl Victim {
             1 => Ok(Victim::Entity(r.var()? as u32)),
             t => Err(DecodeError::BadTag("victim", u64::from(t))),
         }
+    }
+}
+
+/// The world's clock and weather (time and weather sync, FiveM's vSync done by vimp): what the
+/// authority's game shows, or what the server keeps itself (`sv_worldSync server`).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct WorldState {
+    pub hours: u8,
+    pub minutes: u8,
+    pub seconds: u8,
+    /// The clock stands still.
+    pub paused: bool,
+    /// The weather type (joaat of its name: SUNNY 0x614A1F91, RAIN 0x54A69840...; 0 unknown).
+    pub weather: u32,
+}
+
+impl WorldState {
+    /// Seconds since midnight.
+    pub fn day_seconds(&self) -> u32 {
+        u32::from(self.hours) * 3600 + u32::from(self.minutes) * 60 + u32::from(self.seconds)
+    }
+    /// From seconds since midnight (wrapped to a day).
+    pub fn set_day_seconds(&mut self, s: u32) {
+        let s = s % 86_400;
+        self.hours = (s / 3600) as u8;
+        self.minutes = (s / 60 % 60) as u8;
+        self.seconds = (s % 60) as u8;
+    }
+    fn write(&self, w: &mut Writer) {
+        w.u8(self.hours).u8(self.minutes).u8(self.seconds).bool(self.paused).u32(self.weather);
+    }
+    fn read(r: &mut Reader) -> Result<Self> {
+        // Out-of-range clocks are wrapped, never trusted as given.
+        let (h, m, s) = (r.u8()?, r.u8()?, r.u8()?);
+        Ok(Self { hours: h % 24, minutes: m % 60, seconds: s % 60, paused: r.bool()?, weather: r.u32()? })
     }
 }
 
@@ -320,8 +355,11 @@ pub enum ClientMsg {
     /// This player hurt someone else's ped or entity here (FiveM's weapon damage event): its
     /// owner applies it.
     Damage { victim: Victim, amount: u16, weapon: u32 },
-    /// This client's wish to run the shared population (higher first; 0 never if another can).
-    Prefs { population_priority: u8 },
+    /// This client's wish to run the shared population (higher first; 0 never if another can),
+    /// and whether it takes part in time and weather sync (`world_sync`).
+    Prefs { population_priority: u8, world_sync: bool },
+    /// The world sync authority's game clock and weather (only taken from the authority).
+    World(WorldState),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -360,6 +398,11 @@ pub enum ServerMsg {
     /// own with `followers`; another player: this client shows that player's and suppresses its
     /// own; SERVER_ID: its own, unshared.
     Population { host: u16, followers: Vec<u16> },
+    /// The world's clock and weather to show. `source`: the player whose game they come from
+    /// (it does not apply them, unless `forced`: a script or the console set them), SERVER_ID
+    /// when the server keeps them itself. `state` None: nothing known yet. `transition`: seconds
+    /// a weather change takes (0: at once).
+    World { source: u16, state: Option<WorldState>, transition: f32, forced: bool },
 }
 
 fn write_states(w: &mut Writer, s: &[(u32, EntityState)]) {
@@ -438,8 +481,12 @@ impl ClientMsg {
                 victim.write(&mut w);
                 w.u16(*amount).u32(*weapon);
             }
-            ClientMsg::Prefs { population_priority } => {
-                w.u8(14).u8(*population_priority);
+            ClientMsg::Prefs { population_priority, world_sync } => {
+                w.u8(14).u8(*population_priority).bool(*world_sync);
+            }
+            ClientMsg::World(st) => {
+                w.u8(15);
+                st.write(&mut w);
             }
         }
         w.into_inner()
@@ -469,7 +516,8 @@ impl ClientMsg {
             11 => ClientMsg::Bye,
             12 => ClientMsg::Shot { from: finite3(r.vec3()?), to: finite3(r.vec3()?), weapon: r.u32()? },
             13 => ClientMsg::Damage { victim: Victim::read(&mut r)?, amount: r.u16()?, weapon: r.u32()? },
-            14 => ClientMsg::Prefs { population_priority: r.u8()? },
+            14 => ClientMsg::Prefs { population_priority: r.u8()?, world_sync: r.bool()? },
+            15 => ClientMsg::World(WorldState::read(&mut r)?),
             t => return Err(DecodeError::BadTag("client message", u64::from(t))),
         };
         r.finish()?;
@@ -559,6 +607,13 @@ impl ServerMsg {
                     w.u16(*f);
                 }
             }
+            ServerMsg::World { source, state, transition, forced } => {
+                w.u8(20).u16(*source).bool(state.is_some());
+                if let Some(st) = state {
+                    st.write(&mut w);
+                }
+                w.f32(*transition).bool(*forced);
+            }
         }
         w.into_inner()
     }
@@ -617,6 +672,12 @@ impl ServerMsg {
                     followers.push(r.u16()?);
                 }
                 ServerMsg::Population { host, followers }
+            }
+            20 => {
+                let source = r.u16()?;
+                let state = if r.bool()? { Some(WorldState::read(&mut r)?) } else { None };
+                let transition = finite(r.f32()?).clamp(0.0, 600.0);
+                ServerMsg::World { source, state, transition, forced: r.bool()? }
             }
             t => return Err(DecodeError::BadTag("server message", u64::from(t))),
         };

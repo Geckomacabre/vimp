@@ -28,7 +28,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use vimp_client::ui::UiAction;
-use vimp_client::{Client, ClientConfig, ClientResources, CombatConfig, MotionConfig, NoClientScripts, PopulationConfig, RemoteMotion, SharedGame};
+use vimp_client::{Client, ClientConfig, ClientResources, CombatConfig, MotionConfig, NoClientScripts, PopulationConfig, RemoteMotion, SharedGame, WorldConfig};
 use vimp_script::NativeTable;
 
 use crate::game::LarpGame;
@@ -296,6 +296,7 @@ fn run() {
         motion: motion_config(&ini),
         combat: combat_config(&ini),
         population: population_config(&ini),
+        world: world_config(&ini),
         ..Default::default()
     };
     let mut larp = LarpGame::new();
@@ -377,6 +378,12 @@ fn population_config(ini: &Ini) -> PopulationConfig {
     }
 }
 
+/// Time and weather sync from vimp.ini (a missing key: on).
+fn world_config(ini: &Ini) -> WorldConfig {
+    let d = WorldConfig::default();
+    WorldConfig { enabled: if ini.get("world_sync").is_empty() { d.enabled } else { ini.flag("world_sync") } }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -403,6 +410,15 @@ population_peds = 5
 friendly_fire = 0
 "));
         assert!(!c.combat && !c.friendly_fire);
+    }
+
+    #[test]
+    fn world_settings() {
+        let d = WorldConfig::default();
+        assert_eq!(world_config(&Ini::parse(ini::TEMPLATE)), d);
+        assert_eq!(world_config(&Ini::parse("")), d, "an old vimp.ini gets the sync on");
+        assert!(!world_config(&Ini::parse("world_sync = 0
+")).enabled);
     }
 
     #[test]

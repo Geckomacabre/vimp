@@ -903,6 +903,64 @@ impl Game for LarpGame {
         self.n.call("SET_VEHICLE_ENGINE_ON", &[vehicle[0], vehicle[1], 1, 1, 0]);
     }
 
+    // ---- time and weather (`world_sync = 1`)
+
+    /// GET_CLOCK_HOURS() / GET_CLOCK_MINUTES(): the game's scripts;
+    /// GET_CLOCK_SECONDS(): the game's scripts.
+    fn clock(&mut self) -> Option<(u8, u8, u8)> {
+        let h = self.n.call("GET_CLOCK_HOURS", &[])?[0] as u32;
+        let m = self.n.call("GET_CLOCK_MINUTES", &[])?[0] as u32;
+        let s = self.n.call("GET_CLOCK_SECONDS", &[]).map_or(0, |r| r[0] as u32);
+        if h > 23 || m > 59 {
+            return None;
+        }
+        Some((h as u8, m as u8, (s % 60) as u8))
+    }
+
+    /// SET_CLOCK_TIME(h, m, s, 0): the game's scripts (20, 0, 0, 0) and
+    /// the game's scripts (variables, 0).
+    fn set_clock(&mut self, hours: u8, minutes: u8, seconds: u8) {
+        self.n.call("SET_CLOCK_TIME", &[u64::from(hours % 24), u64::from(minutes % 60), u64::from(seconds % 60), 0]);
+    }
+
+    /// PAUSE_CLOCK(paused, 0): the game's scripts (1, 0) and
+    /// the game's scripts (0, 0).
+    fn pause_clock(&mut self, paused: bool) {
+        self.n.call("PAUSE_CLOCK", &[u64::from(paused), 0]);
+    }
+
+    /// GET_CURR_WEATHER_STATE(&prev, &next, &blend): three pointers to cells, the hashes stored
+    /// as i32 and the blend as f32 the game's scripts.
+    fn weather(&mut self) -> Option<(u32, u32, f32)> {
+        let mut out = [0u64; 3];
+        let p = out.as_mut_ptr() as u64;
+        self.n.call("GET_CURR_WEATHER_STATE", &[p, p + 8, p + 16])?;
+        Some((out[0] as u32, out[1] as u32, c2f(out[2]).clamp(0.0, 1.0)))
+    }
+
+    /// At once: SET_WEATHER_TYPE(hash, 1, 1, 0, 0.0, 0, 1) the game's scripts.
+    /// Over time: SET_WEATHER_TYPE(hash, 1, 1, 1, seconds, 0, 1) the game's scripts,
+    /// 30 s; the parameters read in the game's scripts.
+    fn set_weather(&mut self, weather: u32, transition_s: f32) {
+        let over = transition_s > 0.0;
+        self.n.call("SET_WEATHER_TYPE", &[u64::from(weather), 1, 1, u64::from(over), f2c(if over { transition_s } else { 0.0 }), 0, 1]);
+    }
+
+    /// _SET_WEATHER_TYPE_FROZEN(1) after an instant set the game's scripts,
+    /// (0) before a change over time (:58563-58564, SET_WEATHER_TYPE(hash, 0, 1, 1, 20.0, 0, 1)).
+    fn freeze_weather(&mut self, frozen: bool) {
+        self.n.call("_SET_WEATHER_TYPE_FROZEN", &[u64::from(frozen)]);
+    }
+
+    /// The scripts' own restore: PAUSE_CLOCK(0, 0) (as above); CLEAR_WEATHER_TYPE_PERSIST(),
+    /// CLEAR_OVERRIDE_WEATHER(), _SET_WEATHER_TYPE_FROZEN(0) the game's scripts.
+    fn release_world(&mut self) {
+        self.n.call("PAUSE_CLOCK", &[0, 0]);
+        self.n.call("CLEAR_WEATHER_TYPE_PERSIST", &[]);
+        self.n.call("CLEAR_OVERRIDE_WEATHER", &[]);
+        self.n.call("_SET_WEATHER_TYPE_FROZEN", &[0]);
+    }
+
     fn teleport_local(&mut self, pos: [f32; 3], heading: f32) {
         let Some(ped) = self.ped() else { return };
         self.n.call("SET_ENTITY_COORDS", &[ped[0], ped[1], pack_xy(pos[0], pos[1]), f2c(pos[2]), 0, 0, 0, 0, f2c(0.0)]);

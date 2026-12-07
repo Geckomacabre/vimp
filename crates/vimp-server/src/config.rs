@@ -128,6 +128,35 @@ impl Boot {
                     Ok(r) if (20.0..=2000.0).contains(&r) => self.cfg.population_range = r,
                     _ => self.warnings.push(format!("sv_populationRange: bad number {:?}", arg(1))),
                 },
+                // vimp's time and weather sync: who decides (a player's game, the server, nobody),
+                // what to start with, how fast the server's own clock runs, how long changes take.
+                "sv_worldsync" => match crate::worldsync::WorldMode::parse(&arg(1)) {
+                    Some(m) => self.cfg.world_mode = m,
+                    None => self.warnings.push(format!("sv_worldSync: host, server or off, not {:?}", arg(1))),
+                },
+                "sv_weather" => match vimp_proto::weather::parse(&arg(1)) {
+                    0 => self.warnings.push(format!("sv_weather: bad weather {:?}", arg(1))),
+                    h => self.cfg.world_weather = h,
+                },
+                "sv_time" => {
+                    let (h, m) = match arg(1).split_once(':') {
+                        Some((h, m)) => (h.parse::<u8>().ok(), m.parse::<u8>().ok()),
+                        None => (arg(1).parse::<u8>().ok(), if arg(2).is_empty() { Some(0) } else { arg(2).parse::<u8>().ok() }),
+                    };
+                    match (h, m) {
+                        (Some(h), Some(m)) if h < 24 && m < 60 => self.cfg.world_time = Some((h, m)),
+                        _ => self.warnings.push(format!("sv_time: <hours> [minutes], not {:?}", w[1..].join(" "))),
+                    }
+                }
+                "sv_freezetime" => self.cfg.world_freeze = !matches!(arg(1).to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"),
+                "sv_clockmsperminute" => match arg(1).parse::<u32>() {
+                    Ok(n) if (100..=600_000).contains(&n) => self.cfg.clock_ms_per_minute = n,
+                    _ => self.warnings.push(format!("sv_clockMsPerMinute: bad number {:?}", arg(1))),
+                },
+                "sv_weathertransition" => match arg(1).parse::<f32>() {
+                    Ok(t) if (0.0..=600.0).contains(&t) => self.cfg.weather_transition = t,
+                    _ => self.warnings.push(format!("sv_weatherTransition: bad number {:?}", arg(1))),
+                },
                 "rcon_password" => self.rcon_password = arg(1),
                 "sv_rendezvous" => self.rendezvous = Some(arg(1)).filter(|s| !s.is_empty()),
                 "exec" => {
@@ -172,5 +201,29 @@ mod tests {
         assert_eq!(b.rcon_password, "pw");
         assert_eq!(b.lines, ["sv_hostname \"My Server\"", "ensure chat", "set foo bar"]);
         assert_eq!(b.warnings.len(), 1);
+    }
+
+    #[test]
+    fn world_sync_keys() {
+        use crate::worldsync::WorldMode;
+        let b = Boot::from_text("sv_worldSync server
+sv_weather RAIN
+sv_time 21:30
+sv_freezeTime 1
+sv_clockMsPerMinute 4000
+sv_weatherTransition 30
+", Path::new("."));
+        assert_eq!(b.cfg.world_mode, WorldMode::Server);
+        assert_eq!(b.cfg.world_weather, 0x54A6_9840);
+        assert_eq!(b.cfg.world_time, Some((21, 30)));
+        assert!(b.cfg.world_freeze);
+        assert_eq!((b.cfg.clock_ms_per_minute, b.cfg.weather_transition), (4000, 30.0));
+        assert!(b.warnings.is_empty() && b.lines.is_empty());
+        let d = Boot::from_text("sv_time 6
+sv_worldSync sometimes
+", Path::new("."));
+        assert_eq!(d.cfg.world_time, Some((6, 0)));
+        assert_eq!(d.cfg.world_mode, WorldMode::Host, "the default stays");
+        assert_eq!(d.warnings.len(), 1);
     }
 }

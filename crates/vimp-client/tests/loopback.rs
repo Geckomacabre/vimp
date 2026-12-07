@@ -603,4 +603,130 @@ fn sparse_vehicle_updates_turn_and_steer_the_copy() {
     rig.until("the copy ends where Ann stopped", |r| dist(r.g(b).entities[&c].pos, end) < 1.5);
 }
 
+const SUNNY: u32 = 0x614A_1F91;
+const RAIN: u32 = 0x54A6_9840;
+const THUNDER: u32 = 0xB677_829F;
+
+/// Time and weather (`sv_worldSync host`): the first player's game is the source; the others
+/// show its clock and weather (frozen there), a console change reaches every game including the
+/// source's, a late joiner gets the world at once, and leaving gives the game its own back.
+#[test]
+fn time_and_weather_follow_the_host() {
+    let mut rig = Rig::new(Box::new(OneResource { data: b"print('hi')".to_vec(), lie: false }), ServerConfig::default());
+    let a = rig.add("Ann", [100.0, 200.0, 30.0], "");
+    {
+        let mut g = rig.g(a);
+        g.clock = Some((21, 30, 0));
+        g.weather_state = (RAIN, RAIN, 0.0);
+    }
+    rig.until("Ann joined", |r| r.c(a).phase == Phase::Ready);
+    let ida = rig.c(a).me();
+    let b = rig.add("Bob", [110.0, 200.0, 30.0], "");
+    rig.until("Bob joined", |r| r.c(b).phase == Phase::Ready);
+    rig.until("Ann is the source", |r| r.server.world.borrow().sync.source == ida && r.c(b).sync.source == ida);
+
+    // Bob's game shows Ann's: her clock, her rain, the cycle frozen; and her clock has not moved
+    // (the stub's does not run), so his is stopped too.
+    rig.until("Bob has Ann's time and weather", |r| {
+        let g = r.g(b);
+        g.clock.is_some_and(|(h, m, _)| (h, m) == (21, 30)) && g.weather_state.1 == RAIN && g.weather_frozen
+    });
+    rig.until("Bob's clock stopped as Ann's", |r| r.g(b).clock_paused);
+    assert_eq!(rig.g(b).weather_sets.first(), Some(&(RAIN, 0.0)), "the first weather at once");
+    assert!(rig.g(a).weather_sets.is_empty() && rig.g(a).clock_sets.is_empty(), "the source's game is left alone");
+
+    // Ann's weather changes in her game: Bob's changes over the transition (15 s by default).
+    rig.g(a).weather_state = (SUNNY, SUNNY, 0.0);
+    rig.until("Bob's weather goes to sunny over time", |r| r.g(b).weather_sets.last() == Some(&(SUNNY, 15.0)));
+    assert!(!rig.g(b).weather_frozen, "the cycle runs during a change over time");
+
+    // The console: thunder at once and 06:15, in every game, Ann's too.
+    rig.server.console("world_weather THUNDER 0");
+    rig.server.console("world_time 6 15");
+    for i in [a, b] {
+        rig.until("thunder and 06:15 everywhere", |r| {
+            let g = r.g(i);
+            g.weather_state == (THUNDER, THUNDER, 0.0) && g.weather_frozen && g.clock.is_some_and(|(h, m, _)| (h, m) == (6, 15))
+        });
+    }
+
+    // A late joiner gets it at once.
+    let c = rig.add("Cat", [120.0, 200.0, 30.0], "");
+    rig.until("Cat has the world", |r| {
+        let g = r.g(c);
+        g.weather_state.1 == THUNDER && g.clock.is_some_and(|(h, m, _)| (h, m) == (6, 15))
+    });
+
+    // Bob leaves: his game's own clock and weather again.
+    rig.clients[b].0.disconnect("bye");
+    {
+        let g = rig.g(b);
+        assert!(g.world_released >= 1 && !g.weather_frozen && !g.clock_paused, "given back");
+    }
+
+    // Ann leaves: the next player's game (Cat's) becomes the source, without a jump.
+    let idc = rig.c(c).me();
+    let sets = rig.g(c).weather_sets.len();
+    rig.clients[a].0.disconnect("bye");
+    rig.until("Cat is the source", |r| r.server.world.borrow().sync.source == idc && r.c(c).sync.source == idc);
+    rig.run_for(300);
+    assert_eq!(rig.g(c).weather_sets.len(), sets, "nothing re-set in the new source's game");
+}
+
+/// server.cfg's `sv_weather RAIN` in `host` mode: laid over the source's first report, so the
+/// source's game takes the rain and keeps its own clock; the others get both.
+#[test]
+fn server_cfg_weather_over_the_host() {
+    let cfg = ServerConfig { world_weather: RAIN, ..Default::default() };
+    let mut rig = Rig::new(Box::new(OneResource { data: b"print('hi')".to_vec(), lie: false }), cfg);
+    let a = rig.add("Ann", [100.0, 200.0, 30.0], "");
+    rig.g(a).clock = Some((21, 30, 0));
+    rig.until("Ann joined", |r| r.c(a).phase == Phase::Ready);
+    let b = rig.add("Bob", [110.0, 200.0, 30.0], "");
+    // Ann's game goes to rain over the transition (15 s by default), from her own weather.
+    rig.until("Ann's game turns to rain", |r| r.g(a).weather_sets.last() == Some(&(RAIN, 15.0)));
+    assert!(rig.g(a).clock_sets.is_empty(), "Ann's clock is her own");
+    rig.until("Bob has rain at 21:30", |r| {
+        let g = r.g(b);
+        g.weather_state.1 == RAIN && g.clock.is_some_and(|(h, m, _)| (h, m) == (21, 30))
+    });
+    // Ann's reports (rain coming) keep it rain after the settle time.
+    rig.run_for(5000);
+    assert_eq!(rig.server.world.borrow().sync.state.map(|s| s.weather), Some(RAIN));
+}
+
+/// `sv_worldSync server`: the server's own clock runs (fast here) and its weather is shown; `off`
+/// leaves every game alone.
+#[test]
+fn time_and_weather_from_the_server() {
+    let cfg = ServerConfig {
+        world_mode: vimp_server::worldsync::WorldMode::Server,
+        world_weather: RAIN,
+        world_time: Some((8, 0)),
+        clock_ms_per_minute: 100,
+        ..Default::default()
+    };
+    let mut rig = Rig::new(Box::new(OneResource { data: b"print('hi')".to_vec(), lie: false }), cfg);
+    let a = rig.add("Ann", [100.0, 200.0, 30.0], "");
+    rig.until("Ann joined", |r| r.c(a).phase == Phase::Ready);
+    rig.until("the server's weather and time", |r| {
+        let g = r.g(a);
+        g.weather_state.1 == RAIN && g.weather_frozen && g.clock.is_some_and(|(h, _, _)| matches!(h, 8 | 9))
+    });
+    assert_eq!(rig.c(a).sync.source, vimp_proto::SERVER_ID);
+    // A game minute each 100 ms: the clock is moved on (when more than a minute off).
+    rig.until("the clock runs", |r| r.g(a).clock.is_some_and(|(h, m, _)| h == 8 && m >= 10 || h > 8));
+    assert!(!rig.g(a).clock_paused);
+
+    let mut off = Rig::new(
+        Box::new(OneResource { data: b"print('hi')".to_vec(), lie: false }),
+        ServerConfig { world_mode: vimp_server::worldsync::WorldMode::Off, ..Default::default() },
+    );
+    let b = off.add("Bob", [100.0, 200.0, 30.0], "");
+    off.until("Bob joined", |r| r.c(b).phase == Phase::Ready);
+    off.run_for(500);
+    let g = off.g(b);
+    assert!(g.weather_sets.is_empty() && g.clock_sets.is_empty() && !g.weather_frozen, "off: nothing touched");
+}
+
 fn _shared_is_rc(_: &Shared) {}

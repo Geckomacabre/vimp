@@ -48,6 +48,15 @@ Larp only (title build b99f876b74d4a77f).
   events carry MessagePack argument arrays; only `RegisterNetEvent`ed names are taken from the
   network. State bags: global (server-set), player (its own client may set), entity (its owner
   may set); `replicated` keys go to everyone.
+- **Time and weather** (FiveM's vSync idea, built in). One authority, chosen in server.cfg
+  (`sv_worldSync`): `host` (default), one player's game is the source (the listen server's own
+  player, else the lowest id; kept until it leaves) and reports its clock and weather every 2 s;
+  `server`, the server runs its own clock (a game minute per `sv_clockMsPerMinute` ms) and
+  weather; `off`. The others set their clock when it is more than a game minute off and stop
+  it when the world's is stopped; a new weather comes over `sv_weatherTransition` seconds (at
+  once the first time) and the game's own weather cycle is frozen in between. The console and
+  scripts (`world_weather`, `SetWorldWeather`...) override in both modes, the source's game
+  included. Leaving gives each game its own clock and weather back.
 
 ## Building
 
@@ -110,6 +119,7 @@ default resources end to end with two and three clients (`tests/resources.rs`), 
 | `population_radius`, `population_peds`, `population_vehicles` | 110, 20, 12 | shared within this distance of the other players, at most this many |
 | `population_cleanup` | 1 | showing another player's population removes your game's own ambient peds/cars near you |
 | `cull_range` | 400 | others' entities further than this are not made in your game (0: all) |
+| `world_sync` | 1 | your game shows the server's time and weather (and may be the source others follow); 0: your own |
 
 Every key can be set by an environment variable `VIMP_<KEY>` (`VIMP_NAME`, `VIMP_PORT`,
 `VIMP_JOIN`, `VIMP_HOST`...), over the file; `VIMP_INI` points at another ini file.
@@ -118,11 +128,15 @@ Every key can be set by an environment variable `VIMP_<KEY>` (`VIMP_NAME`, `VIMP
 
 FiveM's console syntax: `endpoint_add_udp`, `sv_hostname`, `sv_maxclients`, `sv_password`
 (vimp's), `sv_friendlyFire 0|1`, `sv_population 0|1`, `sv_populationRange <m>` (vimp's; defaults 1, 1,
-200), `rcon_password`, `sv_rendezvous` (vimp's), `set`/`sets`/`setr` (convars; `setr` ones
+200), `sv_worldSync host|server|off`, `sv_weather <type>`, `sv_time <h>[:<m>]`, `sv_freezeTime 0|1`,
+`sv_clockMsPerMinute <ms>`, `sv_weatherTransition <s>` (vimp's time and weather sync; defaults host, -,
+-, 0, 2000, 15), `rcon_password`, `sv_rendezvous` (vimp's), `set`/`sets`/`setr` (convars; `setr` ones
 reach clients' `GetConvar`), `ensure`/`start`/`stop`/`restart`, `exec`, `add_ace`/`remove_ace`/
 `add_principal`/`remove_principal`. Resources are found under `resources\` next to the cfg,
 `[category]` folders included. The server console (and rcon) also has `status`, `say`,
-`kick <id> [reason]`, `refresh`, `resources`, and every command scripts register.
+`kick <id> [reason]`, `refresh`, `resources`, `world` (time and weather status),
+`world_weather <type> [transition s]` (the scripts use SUNNY, OVERCAST, FOG, RAIN, DRIZZLE, SHOWER,
+THUNDER, HURRICANE; or a hash), `world_time <h> [m] [s]`, `world_freeze [0|1]`, and every command scripts register.
 
 Dedicated: `vimp-server +exec server.cfg` (or `vimp-server server.cfg`); console commands on
 standard input, `quit` to stop.
@@ -167,7 +181,10 @@ and client core against a stub game. To try it:
   `GetPlayerIdentifiers` (`license:` (a name hash), `ip:`, `name:`), `DropPlayer`, convars,
   `CreateVehicle/CreatePed/CreateObject` (networked, server-made), `DeleteEntity`,
   `GetEntityCoords/Heading/Model/Velocity/Type`, `SetEntityCoords`, `NetworkGetEntityOwner`,
-  `GetAllVehicles/Peds/Objects`, `IsPlayerAceAllowed`.
+  `GetAllVehicles/Peds/Objects`, `IsPlayerAceAllowed`; time and weather (vimp's, as vSync's
+  exports): `SetWorldWeather(type or hash, [transition s])`, `GetWorldWeather()` (a name),
+  `SetWorldClock(h, m, s)`, `GetWorldClock()` (h, m, s), `FreezeWorldClock([bool])`,
+  `IsWorldClockFrozen()`, `GetWorldSyncSource()` (a player id, or -1: the server or nobody).
 - Client functions: `PlayerPedId`, `PlayerId` (vimp's player ids are server ids everywhere),
   `GetActivePlayers`, `GetPlayerServerId`, `GetPlayerPed`, net id conversions, `CreateVehicle/
   CreatePed/CreateObject` (networked when `isNetwork`; the handle is valid at once and the

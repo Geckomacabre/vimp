@@ -85,6 +85,16 @@ pub struct ServerConfig {
     pub population_range: f32,
     /// Most population entities one client may share at once.
     pub max_population_per_player: u32,
+    /// Time and weather sync (`sv_worldSync host|server|off`).
+    pub world_mode: crate::worldsync::WorldMode,
+    /// The weather and clock to start with (`sv_weather`, `sv_time`; 0 / None: the source's or
+    /// noon sunny), whether the clock stands still (`sv_freezeTime`).
+    pub world_weather: u32,
+    pub world_time: Option<(u8, u8)>,
+    pub world_freeze: bool,
+    /// `sv_clockMsPerMinute` (`server` mode) and `sv_weatherTransition` (s).
+    pub clock_ms_per_minute: u32,
+    pub weather_transition: f32,
 }
 
 impl Default for ServerConfig {
@@ -102,6 +112,12 @@ impl Default for ServerConfig {
             population: true,
             population_range: 200.0,
             max_population_per_player: 96,
+            world_mode: crate::worldsync::WorldMode::Host,
+            world_weather: 0,
+            world_time: None,
+            world_freeze: false,
+            clock_ms_per_minute: 2000,
+            weather_transition: 15.0,
         }
     }
 }
@@ -144,6 +160,7 @@ impl Server {
     pub fn new(cfg: ServerConfig, scripts: Box<dyn Scripts>) -> std::io::Result<Self> {
         let net = Host::server(cfg.endpoint, usize::from(cfg.max_clients) + 8)?;
         let world = Rc::new(RefCell::new(World::new(&cfg.hostname, cfg.max_clients)));
+        world.borrow_mut().sync = Self::world_sync_of(&cfg);
         let now = Instant::now();
         let mut s = Self {
             net,
@@ -175,6 +192,54 @@ impl Server {
     pub fn set_scripts(&mut self, scripts: Box<dyn Scripts>) {
         self.scripts = scripts;
         self.refresh_resources();
+    }
+
+    /// The world sync from the config: its mode, and what server.cfg set (forced: in `host` mode
+    /// the source's game takes it too).
+    fn world_sync_of(cfg: &ServerConfig) -> crate::worldsync::WorldSync {
+        let mut s = crate::worldsync::WorldSync::new(cfg.world_mode);
+        s.ms_per_minute = cfg.clock_ms_per_minute.clamp(100, 600_000);
+        s.transition = cfg.weather_transition.clamp(0.0, 600.0);
+        if cfg.world_weather != 0 {
+            s.set_weather(cfg.world_weather, None, 0);
+        }
+        if let Some((h, m)) = cfg.world_time {
+            s.set_clock(u32::from(h), u32::from(m), 0, 0);
+        }
+        if cfg.world_freeze {
+            s.set_paused(true, 0);
+        }
+        s
+    }
+
+    /// Time and weather: the server's own clock moves on, the source is chosen, and what changed
+    /// (or every couple of seconds, all of it) goes to everyone.
+    fn world_pass(&mut self, now_ms: u64, elect: bool) {
+        let mut w = self.world.borrow_mut();
+        let now_ms = now_ms.max(1);
+        w.sync.advance(now_ms);
+        if elect && w.sync.mode == crate::worldsync::WorldMode::Host {
+            let players: Vec<crate::worldsync::Candidate> = w
+                .active()
+                .map(|p| crate::worldsync::Candidate { id: p.id, local: is_local(&p.endpoint), willing: p.world_sync })
+                .collect();
+            let before = w.sync.source;
+            if w.sync.elect(&players) {
+                let name = w.players.get(&w.sync.source).map(|p| p.name.clone());
+                match name {
+                    Some(n) => {
+                        let src = w.sync.source;
+                        w.print(format!("time and weather now come from {n}'s game [{src}]"));
+                    }
+                    None if before != SERVER_ID => w.print("time and weather: nobody to take them from"),
+                    None => {}
+                }
+            }
+        }
+        let anyone = w.active().next().is_some();
+        if let Some(m) = w.sync.due(now_ms, anyone) {
+            w.send(Target::All, m);
+        }
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -258,14 +323,17 @@ impl Server {
             self.last_snapshot = now;
             self.send_snapshots();
         }
+        let mut elect = false;
         if now.saturating_duration_since(self.last_owner_pass) >= Duration::from_millis(500) {
             self.last_owner_pass = now;
+            elect = true;
             let mut w = self.world.borrow_mut();
             w.migrate_ownership(self.cfg.owner_range);
             if self.cfg.population {
                 w.population_roles(self.cfg.population_range);
             }
         }
+        self.world_pass(now_ms, elect);
         self.flush_out();
         self.net.flush(now);
     }
@@ -524,10 +592,16 @@ impl Server {
                     w.out.push(crate::world::Outgoing { to: Target::One(to_id), lane: Lane::Unreliable, msg: ServerMsg::Shot { player: id, from, to, weapon } });
                 }
             }
-            ClientMsg::Prefs { population_priority } => {
+            ClientMsg::Prefs { population_priority, world_sync } => {
                 if let Some(p) = self.world.borrow_mut().players.get_mut(&id) {
                     p.pop_priority = population_priority;
+                    p.world_sync = world_sync;
                 }
+            }
+            ClientMsg::World(st) => {
+                let mut w = self.world.borrow_mut();
+                let now_ms = w.now_ms;
+                w.sync.report(id, st, now_ms);
             }
             ClientMsg::Damage { victim, amount, weapon } => {
                 // FiveM's weapon damage event: the attacker's game saw the hit; the victim's owner
@@ -592,6 +666,7 @@ impl Server {
                 pop_priority: 1,
                 pop_host: SERVER_ID,
                 pop_followers: Vec::new(),
+                world_sync: true,
             },
         );
         self.conn_player.insert(conn, id);
@@ -678,6 +753,14 @@ impl Server {
             for e in w.entities.values() {
                 msgs.push(World::entity_created_msg(e, 0));
             }
+            if w.sync.mode != crate::worldsync::WorldMode::Off {
+                // Not forced: a joining player is never the one a script's change was for.
+                let mut m = w.sync.message();
+                if let ServerMsg::World { forced, .. } = &mut m {
+                    *forced = false;
+                }
+                msgs.push(m);
+            }
             (name, msgs)
         };
         for m in &world_msgs {
@@ -702,6 +785,11 @@ impl Server {
             let mut w = self.world.borrow_mut();
             w.bags.remove(&BagId::Player(id));
             w.send(Target::All, ServerMsg::PlayerLeft { id, reason: reason.to_string() });
+            if w.sync.source == id {
+                // Chosen again on the next pass (its last report stays the world till then).
+                w.sync.source = SERVER_ID;
+                w.sync.dirty = true;
+            }
             // Its entities find new owners (or go) at once.
             w.migrate_ownership(self.cfg.owner_range);
         }
@@ -743,6 +831,43 @@ impl Server {
                 let text = rest.join(" ");
                 self.world.borrow_mut().send(Target::All, ServerMsg::ChatLine { author: "console".into(), text, rgb: 0xFFD27F });
             }
+            "world_weather" | "world_time" | "world_freeze" | "world" => {
+                let now_ms = self.now_ms();
+                let mut w = self.world.borrow_mut();
+                if w.sync.mode == crate::worldsync::WorldMode::Off && cmd != "world" {
+                    w.print("time and weather sync is off (sv_worldSync off)");
+                    return;
+                }
+                match cmd.as_str() {
+                    "world_weather" => match rest.first().map(|t| vimp_proto::weather::parse(t)).filter(|h| *h != 0) {
+                        Some(h) => {
+                            let t = rest.get(1).and_then(|s| s.parse::<f32>().ok());
+                            w.sync.set_weather(h, t, now_ms);
+                            w.print(format!("weather: {}", vimp_proto::weather::name(h)));
+                        }
+                        None => w.print("usage: world_weather <type (SUNNY, RAIN, 0x54A69840...)> [transition seconds]"),
+                    },
+                    "world_time" => {
+                        let n = |i: usize| rest.get(i).and_then(|s| s.parse::<u32>().ok());
+                        match (n(0), n(1).unwrap_or(0), n(2).unwrap_or(0)) {
+                            (Some(h), m, s) if h < 24 && m < 60 && s < 60 => {
+                                w.sync.set_clock(h, m, s, now_ms);
+                                w.print(format!("time: {h:02}:{m:02}:{s:02}"));
+                            }
+                            _ => w.print("usage: world_time <hours 0-23> [minutes] [seconds]"),
+                        }
+                    }
+                    "world_freeze" => {
+                        let on = rest.first().is_none_or(|s| !matches!(s.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+                        w.sync.set_paused(on, now_ms);
+                        w.print(format!("clock {}", if on { "frozen" } else { "running" }));
+                    }
+                    _ => {
+                        let line = world_status(&w);
+                        w.print(line);
+                    }
+                }
+            }
             "kick" | "clientkick" => {
                 let Some(id) = rest.first().and_then(|s| s.parse::<u16>().ok()) else {
                     self.print("usage: kick <id> [reason]");
@@ -769,9 +894,45 @@ impl Server {
     }
 }
 
+/// Was this endpoint this machine (the listen server's own player joins on 127.0.0.1)?
+fn is_local(endpoint: &str) -> bool {
+    endpoint.parse::<SocketAddr>().is_ok_and(|a| a.ip().is_loopback())
+}
+
+/// `world`: the sync's mode, source, clock and weather.
+fn world_status(w: &World) -> String {
+    let s = &w.sync;
+    let source = match s.source {
+        SERVER_ID if s.mode == crate::worldsync::WorldMode::Server => "the server".to_string(),
+        SERVER_ID => "nobody yet".to_string(),
+        id => format!("{} [{id}]", w.players.get(&id).map_or("?", |p| p.name.as_str())),
+    };
+    match s.state {
+        Some(st) => format!(
+            "time and weather ({}): from {source}: {:02}:{:02}:{:02}{}, {} (changes over {} s)",
+            s.mode.name(),
+            st.hours,
+            st.minutes,
+            st.seconds,
+            if st.paused { " (frozen)" } else { "" },
+            vimp_proto::weather::name(st.weather),
+            s.transition
+        ),
+        None => format!("time and weather ({}): from {source}: nothing known yet", s.mode.name()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_endpoints() {
+        assert!(is_local("127.0.0.1:50000"));
+        assert!(is_local("[::1]:5"));
+        assert!(!is_local("192.168.1.4:30120"));
+        assert!(!is_local(""));
+    }
 
     #[test]
     fn names_are_cleaned() {
