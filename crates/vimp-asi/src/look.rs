@@ -48,6 +48,15 @@ const APPLY_WAIT: Duration = Duration::from_secs(8);
 const JOB_TIMEOUT: Duration = Duration::from_secs(20);
 /// Tries for a free request (each a tick apart).
 const CREATE_TRIES: u32 = 100;
+/// A look that could not be put on (a body not ready, no free request, too slow) is tried this
+/// many times in all, this long apart.
+const ATTEMPTS: u32 = 3;
+const RETRY_AFTER: Duration = Duration::from_secs(2);
+/// Larp's script_call answers that mean it will never work this session: no look wrappers
+/// (UNSUPPORTED), arguments it refuses (INVALID), no Larp at all.
+const LARP_UNSUPPORTED: i32 = -2;
+const LARP_INVALID: i32 = -3;
+const NO_LARP: i32 = -100;
 
 /// One worn element: its key (item | variant << 32) and slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,6 +180,15 @@ struct Job {
     req: Option<u64>,
     step: Step,
     started: Instant,
+    attempts: u32,
+}
+
+/// A look waiting: for whom, the keys, tries so far, not before.
+struct Waiting {
+    ped: GameRef,
+    items: Vec<u64>,
+    attempts: u32,
+    at: Instant,
 }
 
 /// What dressing needs from the game (natives by name, a ped's existence): `LarpGame`.
@@ -182,7 +200,7 @@ pub trait LookNatives {
 /// Replicas to dress, one at a time.
 #[derive(Default)]
 pub struct Dresser {
-    queue: VecDeque<(GameRef, Vec<u64>)>,
+    queue: VecDeque<Waiting>,
     job: Option<Job>,
     /// Off after Larp said it has no look wrappers (or the natives are missing).
     pub off: bool,
@@ -193,10 +211,11 @@ impl Dresser {
         if self.off {
             return;
         }
-        // A newer look for a ped still waiting replaces the older one.
-        match self.queue.iter_mut().find(|(p, _)| *p == ped) {
-            Some(q) => q.1 = items.to_vec(),
-            None => self.queue.push_back((ped, items.to_vec())),
+        // A newer look for a ped still waiting replaces the older one (and its tries).
+        let w = Waiting { ped, items: items.to_vec(), attempts: 0, at: Instant::now() };
+        match self.queue.iter_mut().find(|q| q.ped == ped) {
+            Some(q) => *q = w,
+            None => self.queue.push_back(w),
         }
     }
 
@@ -210,13 +229,14 @@ impl Dresser {
             if !may_start || self.off {
                 return;
             }
-            let Some((ped, items)) = self.queue.pop_front() else { return };
-            self.job = Some(Job { ped, items, req: None, step: Step::Create { tries: 0 }, started: Instant::now() });
+            let now = Instant::now();
+            let Some(i) = self.queue.iter().position(|q| q.at <= now) else { return };
+            let Some(w) = self.queue.remove(i) else { return };
+            self.job = Some(Job { ped: w.ped, items: w.items, req: None, step: Step::Create { tries: 0 }, started: now, attempts: w.attempts });
         }
         let Some(mut job) = self.job.take() else { return };
         if job.started.elapsed() > JOB_TIMEOUT {
-            ffi::log("vimp: dressing a player's ped timed out");
-            return self.finish(g, job);
+            return self.fail(g, job, "the game took too long");
         }
         let ped = job.ped;
         job.step = match std::mem::replace(&mut job.step, Step::Finalize) {
@@ -232,7 +252,7 @@ impl Dresser {
                 if req & 0xFFFF == 0xFFFF {
                     // None free (the game's own scripts hold them): later.
                     if tries + 1 >= CREATE_TRIES {
-                        return self.finish(g, job);
+                        return self.fail(g, job, "no free appearance request");
                     }
                     job.step = Step::Create { tries: tries + 1 };
                     self.job = Some(job);
@@ -241,7 +261,8 @@ impl Dresser {
                 job.req = Some(req);
                 let body = g.native("_0xC4A66B60B1AB2291", &[ped[0], ped[1], req]).is_some_and(|r| r[0] & 0xFF != 0);
                 if !body {
-                    return self.finish(g, job);
+                    // A replica just made may not have its body yet.
+                    return self.fail(g, job, "the game could not read the ped's body");
                 }
                 for &key in &job.items {
                     let item = key & 0xFFFF_FFFF;
@@ -260,10 +281,7 @@ impl Dresser {
                 match task_call(LOOK_FINALIZE, &a) {
                     Ok((task, pin)) => Step::FinalizeWait { task, pin, since: Instant::now() },
                     Err(ffi::SCRIPT_NOT_READY) => Step::Finalize,
-                    Err(rc) => {
-                        self.turn_off(&format!("Larp refused its look wrapper (status {rc}); update Larp for dressed replicas"));
-                        return self.finish(g, job);
-                    }
+                    Err(rc) => return self.refused(g, job, rc),
                 }
             }
             Step::FinalizeWait { task, pin, since } => {
@@ -286,10 +304,7 @@ impl Dresser {
                 match task_call(LOOK_APPLY, &a) {
                     Ok((task, pin)) => Step::ApplyWait { task, pin, since: Instant::now() },
                     Err(ffi::SCRIPT_NOT_READY) => Step::Apply,
-                    Err(rc) => {
-                        self.turn_off(&format!("Larp refused its look wrapper (status {rc}); update Larp for dressed replicas"));
-                        return self.finish(g, job);
-                    }
+                    Err(rc) => return self.refused(g, job, rc),
                 }
             }
             Step::ApplyWait { task, pin, since } => {
@@ -302,6 +317,31 @@ impl Dresser {
             }
         };
         self.job = Some(job);
+    }
+
+    /// Larp's wrapper said no: off for good if it never will, else tried again.
+    fn refused(&mut self, g: &mut dyn LookNatives, job: Job, rc: i32) {
+        if matches!(rc, LARP_UNSUPPORTED | LARP_INVALID | NO_LARP) {
+            self.turn_off(&format!("Larp refused its look wrapper (status {rc}); a Larp from 2026-12-06 or later has it"));
+            return self.finish(g, job);
+        }
+        self.fail(g, job, &format!("the look wrapper failed (status {rc})"));
+    }
+
+    /// The job let go; its look tried again a little later, unless tried enough (or a newer look
+    /// for that ped is already waiting).
+    fn fail(&mut self, g: &mut dyn LookNatives, job: Job, why: &str) {
+        let (ped, attempts) = (job.ped, job.attempts + 1);
+        let items = job.items.clone();
+        self.finish(g, job);
+        if self.off || self.queue.iter().any(|q| q.ped == ped) {
+            return;
+        }
+        if attempts >= ATTEMPTS {
+            ffi::log(&format!("vimp: a player's clothes could not be put on their ped ({why}); tried {attempts} times"));
+            return;
+        }
+        self.queue.push_back(Waiting { ped, items, attempts, at: Instant::now() + RETRY_AFTER });
     }
 
     fn turn_off(&mut self, why: &str) {
@@ -417,6 +457,8 @@ mod tests {
         req: u64,
         fits: bool,
         exists: bool,
+        /// Body captures that fail before one works.
+        capture_fails: u32,
     }
 
     impl LookNatives for Fake {
@@ -426,6 +468,10 @@ mod tests {
                 "_0xF3C87E2F9F2FF6B1" => [self.req, 0, 0, 0],
                 "_0xDD880D8F2B9452E2" => [if args[0] == 0xDEAD { 0 } else { 0x55 }, 0, 0, 0],
                 "_0x8822848B713C385E" => [u64::from(self.fits), 0, 0, 0],
+                "_0xC4A66B60B1AB2291" if self.capture_fails > 0 => {
+                    self.capture_fails -= 1;
+                    [0, 0, 0, 0]
+                }
                 _ => [1, 0, 0, 0],
             })
         }
@@ -436,7 +482,7 @@ mod tests {
 
     #[test]
     fn dressing_without_larp_releases_the_request() {
-        let mut f = Fake { calls: Vec::new(), req: 0x6_0043, fits: true, exists: true };
+        let mut f = Fake { calls: Vec::new(), req: 0x6_0043, fits: true, exists: true, capture_fails: 0 };
         let mut d = Dresser::default();
         d.push([1, 2], &[0x10, 0xDEAD]);
         d.push([1, 2], &[0x10, 0x20]);
@@ -457,7 +503,7 @@ mod tests {
 
     #[test]
     fn items_that_do_not_fit_are_left_out_and_no_free_request_waits() {
-        let mut f = Fake { calls: Vec::new(), req: 0x1_FFFF, fits: false, exists: true };
+        let mut f = Fake { calls: Vec::new(), req: 0x1_FFFF, fits: false, exists: true, capture_fails: 0 };
         let mut d = Dresser::default();
         d.push([1, 2], &[0x10]);
         d.pump(&mut f, true);
@@ -470,5 +516,31 @@ mod tests {
         f.exists = false;
         d.cancel(&mut f);
         assert_eq!(f.calls.last().unwrap(), &("_0x8D7FC24751107432", vec![0x7]));
+    }
+
+    #[test]
+    fn a_body_not_ready_is_tried_again() {
+        let mut f = Fake { calls: Vec::new(), req: 0x9, fits: true, exists: true, capture_fails: 1 };
+        let mut d = Dresser::default();
+        d.push([1, 2], &[0x10]);
+        d.pump(&mut f, true);
+        assert_eq!(f.calls.last().unwrap(), &("_0x8D7FC24751107432", vec![0x9]), "released");
+        assert!(d.busy() && !d.off, "waiting to try again");
+        d.pump(&mut f, true);
+        assert_eq!(f.calls.iter().filter(|c| c.0 == "_0xF3C87E2F9F2FF6B1").count(), 1, "not before RETRY_AFTER");
+        d.queue[0].at = Instant::now();
+        d.pump(&mut f, true);
+        assert!(f.calls.iter().any(|c| c.0 == "_0x702229C7017811F7"), "the second try puts the item in");
+        // Out of tries: given up, not off.
+        d.cancel(&mut f);
+        f.capture_fails = 10;
+        d.push([1, 2], &[0x10]);
+        for _ in 0..ATTEMPTS {
+            if let Some(q) = d.queue.front_mut() {
+                q.at = Instant::now();
+            }
+            d.pump(&mut f, true);
+        }
+        assert!(!d.busy() && !d.off);
     }
 }
