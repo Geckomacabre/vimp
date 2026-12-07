@@ -1,0 +1,145 @@
+//! `vimp.ini` (next to vimp.asi, or `VIMP_INI`), every key overridable by an environment
+//! variable `VIMP_<KEY>` (`VIMP_NAME=Bob`, `VIMP_JOIN=127.0.0.1:30121`): two Larp instances on
+//! one PC can then differ without two ini files.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+pub const TEMPLATE: &str = "; vimp settings. Every key can be overridden with an environment variable VIMP_<KEY>.
+[vimp]
+; Your name in the session.
+name = player
+; The password of the server you join (if it has one).
+password =
+; The UDP port your game hosts on (F7 > Host).
+port = 30120
+; Join on load: ip:port, an address code (XXXXX-XXXXX) or a room code. Empty: use the menu.
+join =
+; Host on load (1) instead of waiting for the menu.
+host = 0
+; A rendezvous service (host:port) for room codes and hole punching. Empty: none.
+rendezvous =
+; Keys (VK names: F1..F12, or a letter).
+menu_key = F7
+chat_key = T
+; The listen server's server.cfg (its resources are in the folder beside it, resources/).
+; Empty: vimp-server\\server.cfg beside vimp.asi.
+server_cfg =
+; Native names for scripts (native-names.txt); empty: the Script Hook VI folder's.
+natives =
+; Optional NativeDB natives.json for argument layouts.
+natives_json =
+; Remote players are shown this far in the past (ms), for smooth movement.
+interp_delay_ms = 100
+; Updates sent per second.
+send_rate = 20
+";
+
+#[derive(Debug, Clone, Default)]
+pub struct Ini {
+    pub values: BTreeMap<String, String>,
+}
+
+impl Ini {
+    pub fn parse(text: &str) -> Self {
+        let mut values = BTreeMap::new();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with(';') || line.starts_with('#') || line.starts_with('[') {
+                continue;
+            }
+            if let Some((k, v)) = line.split_once('=') {
+                let v = v.split(" ;").next().unwrap_or("").trim();
+                values.insert(k.trim().to_ascii_lowercase(), v.trim_matches('"').to_string());
+            }
+        }
+        Self { values }
+    }
+
+    /// The file (made from the template if missing), then the environment over it.
+    pub fn load(path: &Path, env: &dyn Fn(&str) -> Option<String>) -> Self {
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(_) => {
+                let _ = std::fs::write(path, TEMPLATE);
+                TEMPLATE.to_string()
+            }
+        };
+        let mut ini = Self::parse(&text);
+        let keys: Vec<String> = Self::parse(TEMPLATE).values.keys().cloned().collect();
+        for k in keys {
+            if let Some(v) = env(&format!("VIMP_{}", k.to_ascii_uppercase())) {
+                ini.values.insert(k, v);
+            }
+        }
+        ini
+    }
+
+    pub fn get(&self, key: &str) -> &str {
+        self.values.get(key).map_or("", String::as_str)
+    }
+
+    pub fn num<T: std::str::FromStr>(&self, key: &str, default: T) -> T {
+        self.get(key).parse().unwrap_or(default)
+    }
+
+    pub fn flag(&self, key: &str) -> bool {
+        matches!(self.get(key).to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+    }
+
+    pub fn path(&self, key: &str, base: &Path, default: PathBuf) -> PathBuf {
+        match self.get(key) {
+            "" => default,
+            p if Path::new(p).is_absolute() => PathBuf::from(p),
+            p => base.join(p),
+        }
+    }
+}
+
+/// A key name (`F7`, `T`, `0x76`) as a VK code.
+pub fn vk_of(name: &str) -> Option<u32> {
+    let n = name.trim().to_ascii_uppercase();
+    if let Some(h) = n.strip_prefix("0X") {
+        return u32::from_str_radix(h, 16).ok();
+    }
+    if let Some(f) = n.strip_prefix('F')
+        && let Ok(i) = f.parse::<u32>()
+        && (1..=24).contains(&i)
+    {
+        return Some(0x70 + i - 1);
+    }
+    let mut c = n.chars();
+    match (c.next(), c.next()) {
+        (Some(ch), None) if ch.is_ascii_alphanumeric() => Some(ch as u32),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn template_and_env() {
+        let ini = Ini::parse(TEMPLATE);
+        assert_eq!(ini.get("name"), "player");
+        assert_eq!(ini.num("port", 0u16), 30120);
+        assert_eq!(ini.get("join"), "");
+        let dir = std::env::temp_dir().join(format!("vimp-ini-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("vimp.ini");
+        std::fs::write(&p, "[vimp]\nname = Ann ; me\nport=30121\n").unwrap();
+        let ini = Ini::load(&p, &|k| (k == "VIMP_PORT").then(|| "30199".to_string()));
+        assert_eq!(ini.get("name"), "Ann");
+        assert_eq!(ini.num("port", 0u16), 30199, "the environment wins");
+        std::fs::remove_file(&p).unwrap();
+        let made = Ini::load(&p, &|_| None);
+        assert_eq!(made.get("menu_key"), "F7");
+        assert!(p.is_file(), "a missing ini is written from the template");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(vk_of("F7"), Some(0x76));
+        assert_eq!(vk_of("t"), Some(0x54));
+        assert_eq!(vk_of("0x77"), Some(0x77));
+        assert_eq!(vk_of("F99"), None);
+    }
+}

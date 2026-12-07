@@ -1,0 +1,564 @@
+//! The game through Script Hook VI natives (by SDK name) and Larp's script calls.
+//!
+//! - Entities are made only with Larp's `script_call` into the title's own wrappers (program
+//!   0x48391B87): the async natives crash when a plugin calls them. One request is in flight at
+//!   a time, from vimp's script fiber; its task is pinned by Larp and read at +0x28 (the new
+//!   entity's reference) until it is there, then unpinned.
+//! - Remote peds and replica entities are moved with SET_ENTITY_COORDS_NO_OFFSET, heading and
+//!   velocity each tick (no walking animation: ped tasks are not mapped on this build yet).
+//! - The local player's velocity is taken from its positions (GET_ENTITY_VELOCITY's cell layout
+//!   is not confirmed).
+
+use std::collections::{HashMap, VecDeque};
+use std::ffi::CString;
+use std::time::Instant;
+
+use vimp_client::{Game, GameRef, LocalPlayer, LocalVehicle, SpawnStatus, Ticket};
+use vimp_proto::{EntityKind, EntityState, PlayerState, flags};
+use vimp_script::natives::{c2f, f2c, pack_xy, sdk_hash, vec_of};
+
+use crate::ffi;
+
+/// The title's "native" script program and its creation wrappers (build b99f876b74d4a77f).
+const PROGRAM: u32 = 0x4839_1B87;
+const PED_WRAPPER: u32 = 0x1_8247;
+const OBJECT_WRAPPER: u32 = 0x1_BE38;
+const VEHICLE_WRAPPER: u32 = 0xFFFF_FF01;
+/// Larp holds at most this many pins; vimp keeps well under.
+const RETRIES: u32 = 30;
+const SPAWN_TIMEOUT_MS: u128 = 20_000;
+
+/// Native hashes by name, and whether this build's table has them.
+struct Natives {
+    known: HashMap<&'static str, (u64, bool)>,
+}
+
+impl Natives {
+    fn new() -> Self {
+        Self { known: HashMap::new() }
+    }
+    fn get(&mut self, name: &'static str) -> Option<u64> {
+        let e = *self.known.entry(name).or_insert_with(|| {
+            let h = sdk_hash(name);
+            (h, ffi::exists(h))
+        });
+        e.1.then_some(e.0)
+    }
+    fn call(&mut self, name: &'static str, args: &[u64]) -> Option<[u64; 4]> {
+        let h = self.get(name)?;
+        Some(ffi::call(h, args))
+    }
+}
+
+enum Job {
+    Queued,
+    /// Asked; the task is pinned (`pin`) and its result read each tick.
+    Running { task: u64, pin: u64, since: Instant },
+    Retry { at: Instant, tries: u32 },
+    Done(GameRef),
+    Failed(String),
+}
+
+struct Spawn {
+    ticket: Ticket,
+    kind: EntityKind,
+    model: u64,
+    pos: [f32; 3],
+    heading: f32,
+    job: Job,
+    tries: u32,
+}
+
+pub struct LarpGame {
+    n: Natives,
+    next_ticket: Ticket,
+    spawns: VecDeque<Spawn>,
+    finished: HashMap<Ticket, SpawnStatus>,
+    last_local: Option<([f32; 3], Instant)>,
+    last_vel: [f32; 3],
+    last_pos: HashMap<GameRef, ([f32; 3], Instant)>,
+    menu_shown: bool,
+    hud_shown: bool,
+    holding: bool,
+    started: Instant,
+}
+
+impl Default for LarpGame {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LarpGame {
+    pub fn new() -> Self {
+        Self {
+            n: Natives::new(),
+            next_ticket: 0,
+            spawns: VecDeque::new(),
+            finished: HashMap::new(),
+            last_local: None,
+            last_vel: [0.0; 3],
+            last_pos: HashMap::new(),
+            menu_shown: false,
+            hud_shown: false,
+            holding: false,
+            started: Instant::now(),
+        }
+    }
+
+    fn ped(&mut self) -> Option<GameRef> {
+        let r = self.n.call("PLAYER_PED_ID", &[])?;
+        let r = [r[0], r[1]];
+        (r != [0, 0]).then_some(r)
+    }
+
+    fn coords(&mut self, e: GameRef) -> Option<[f32; 3]> {
+        let r = self.n.call("GET_ENTITY_COORDS", &[e[0], e[1], 0])?;
+        Some(vec_of(&r))
+    }
+
+    fn heading(&mut self, e: GameRef) -> f32 {
+        self.n.call("GET_ENTITY_HEADING", &[e[0], e[1]]).map_or(0.0, |r| c2f(r[0]))
+    }
+
+    fn model(&mut self, e: GameRef) -> u64 {
+        self.n.call("GET_ENTITY_MODEL", &[e[0], e[1]]).map_or(0, |r| r[0])
+    }
+
+    fn flag(&mut self, name: &'static str, e: GameRef) -> bool {
+        self.n.call(name, &[e[0], e[1]]).is_some_and(|r| r[0] & 0xFF != 0)
+    }
+
+    fn set_coords(&mut self, e: GameRef, p: [f32; 3]) {
+        self.n.call("SET_ENTITY_COORDS_NO_OFFSET", &[e[0], e[1], pack_xy(p[0], p[1]), f2c(p[2]), 0, 0, 0, f2c(0.0)]);
+    }
+
+    fn set_heading(&mut self, e: GameRef, h: f32) {
+        self.n.call("SET_ENTITY_HEADING", &[e[0], e[1], f2c(h)]);
+    }
+
+    fn set_velocity(&mut self, e: GameRef, v: [f32; 3]) {
+        self.n.call("SET_ENTITY_VELOCITY", &[e[0], e[1], pack_xy(v[0], v[1]), f2c(v[2])]);
+    }
+
+    /// Velocity from the last position seen (m/s), smoothed a little.
+    fn velocity_of(&mut self, e: GameRef, p: [f32; 3]) -> [f32; 3] {
+        let now = Instant::now();
+        let v = match self.last_pos.get(&e) {
+            Some((q, t)) => {
+                let dt = now.duration_since(*t).as_secs_f32();
+                if dt > 0.001 && dt < 1.0 { [(p[0] - q[0]) / dt, (p[1] - q[1]) / dt, (p[2] - q[2]) / dt] } else { [0.0; 3] }
+            }
+            None => [0.0; 3],
+        };
+        self.last_pos.insert(e, (p, now));
+        if self.last_pos.len() > 2048 {
+            self.last_pos.retain(|_, (_, t)| now.duration_since(*t).as_secs() < 10);
+        }
+        v
+    }
+
+    /// Ped settings for a remote player's ped: kept, unbothered, unhurt.
+    fn tame(&mut self, ped: GameRef) {
+        self.n.call("SET_ENTITY_AS_MISSION_ENTITY", &[ped[0], ped[1], 1, 1]);
+        self.n.call("SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", &[ped[0], ped[1], 1]);
+        self.n.call("SET_ENTITY_INVINCIBLE", &[ped[0], ped[1], 1]);
+        self.n.call("SET_PED_CAN_RAGDOLL", &[ped[0], ped[1], 0]);
+    }
+
+    fn request(&mut self, s: &Spawn) -> Result<(u64, u64), i32> {
+        let Some(l) = ffi::larp() else { return Err(-100) };
+        let xy = pack_xy(s.pos[0], s.pos[1]);
+        let z = f2c(s.pos[2]);
+        let mut a = [0u64; 13];
+        let (offset, argc) = match s.kind {
+            EntityKind::Ped => {
+                a[0] = s.model;
+                a[1] = xy;
+                a[2] = z;
+                a[3] = f2c(s.heading);
+                a[6] = 1;
+                a[10] = 1;
+                (PED_WRAPPER, 13)
+            }
+            EntityKind::Object => {
+                a[0] = s.model;
+                a[1] = xy;
+                a[2] = z;
+                (OBJECT_WRAPPER, 10)
+            }
+            EntityKind::Vehicle => {
+                // The 96-byte vehicle request (VI Menu's layout) and a cancellation token.
+                a[0] = s.model;
+                a[3] = 0xFFFF_FFFF << 32;
+                a[4] = xy;
+                a[5] = z;
+                a[6] = f2c(s.heading);
+                a[7] = 1 << 16;
+                a[8] = 1 << 40;
+                a[10] = f2c(-1.0) << 32;
+                a[12] = 0;
+                (VEHICLE_WRAPPER, 13)
+            }
+        };
+        let mut ret = [0u64; 1];
+        let mut pin = 0u64;
+        // SAFETY: Larp's script_call with our buffers (13 or 10 cells in, 1 out, a pin out),
+        // from vimp's script fiber.
+        let rc = unsafe { (l.script_call)(PROGRAM, offset, a.as_ptr(), argc, ret.as_mut_ptr(), 1, &mut pin) };
+        if rc != ffi::SCRIPT_OK || ret[0] == 0 {
+            if pin != 0 {
+                // SAFETY: the pin Larp just gave.
+                unsafe { (l.script_unpin)(pin) };
+            }
+            return Err(rc);
+        }
+        Ok((ret[0], pin))
+    }
+
+    /// The task's result: Some(ref) once made; Err(()) if it finished without one.
+    fn task_result(task: u64) -> Result<Option<GameRef>, ()> {
+        if task < 0x10000 {
+            return Err(());
+        }
+        // SAFETY: the task is a live script object while Larp's pin holds it (read only).
+        let (status, r) = unsafe {
+            let q = task as *const u64;
+            (std::ptr::read_volatile(q.add(2)), [std::ptr::read_volatile(q.add(5)), std::ptr::read_volatile(q.add(6))])
+        };
+        if r != [0, 0] {
+            return Ok(Some(r));
+        }
+        if (status >> 16) & 0xFF == 5 { Err(()) } else { Ok(None) }
+    }
+
+    fn unpin(pin: u64) {
+        if pin != 0
+            && let Some(l) = ffi::larp()
+        {
+            // SAFETY: a pin from script_call, given back once.
+            unsafe { (l.script_unpin)(pin) };
+        }
+    }
+
+    /// Moves the spawn queue on: called each tick from vimp's script fiber.
+    pub fn pump_spawns(&mut self) {
+        let Some(mut s) = self.spawns.pop_front() else { return };
+        let now = Instant::now();
+        let job = std::mem::replace(&mut s.job, Job::Queued);
+        s.job = match job {
+            Job::Queued => self.start(&s),
+            Job::Retry { at, tries } if now >= at => {
+                s.tries = tries;
+                self.start(&s)
+            }
+            j @ Job::Retry { .. } => j,
+            Job::Running { task, pin, since } => match Self::task_result(task) {
+                Ok(Some(r)) => {
+                    Self::unpin(pin);
+                    if s.kind == EntityKind::Ped {
+                        self.tame(r);
+                    } else {
+                        self.n.call("SET_ENTITY_AS_MISSION_ENTITY", &[r[0], r[1], 1, 1]);
+                    }
+                    Job::Done(r)
+                }
+                Ok(None) if now.duration_since(since).as_millis() < SPAWN_TIMEOUT_MS => Job::Running { task, pin, since },
+                Ok(None) => {
+                    Self::unpin(pin);
+                    Job::Failed("the game did not make it in 20 s".into())
+                }
+                Err(()) => {
+                    Self::unpin(pin);
+                    self.retry(&s)
+                }
+            },
+            j => j,
+        };
+        match &s.job {
+            Job::Done(r) => {
+                self.finished.insert(s.ticket, SpawnStatus::Done(*r));
+            }
+            Job::Failed(w) => {
+                self.finished.insert(s.ticket, SpawnStatus::Failed(w.clone()));
+            }
+            // In flight: stays at the front (one request at a time).
+            Job::Running { .. } => self.spawns.push_front(s),
+            // Waiting to retry: others may go first.
+            _ => self.spawns.push_back(s),
+        }
+    }
+
+    fn start(&mut self, s: &Spawn) -> Job {
+        match self.request(s) {
+            Ok((task, pin)) => match Self::task_result(task) {
+                Ok(Some(r)) => {
+                    Self::unpin(pin);
+                    Job::Done(r)
+                }
+                Ok(None) => Job::Running { task, pin, since: Instant::now() },
+                Err(()) => {
+                    // Refused at once (no owning script on that thread, model, pool): later.
+                    Self::unpin(pin);
+                    self.retry(s)
+                }
+            },
+            Err(ffi::SCRIPT_NOT_READY) => Job::Retry { at: Instant::now() + std::time::Duration::from_millis(50), tries: s.tries },
+            Err(rc) => Job::Failed(format!("script_call refused (status {rc})")),
+        }
+    }
+
+    fn retry(&mut self, s: &Spawn) -> Job {
+        if s.tries + 1 >= RETRIES {
+            Job::Failed(format!("the game refused {:?} {:#x} {RETRIES} times", s.kind, s.model))
+        } else {
+            Job::Retry { at: Instant::now() + std::time::Duration::from_millis(100), tries: s.tries + 1 }
+        }
+    }
+
+    /// Lets go of every request (vimp unloading).
+    pub fn cancel_spawns(&mut self) {
+        for s in self.spawns.drain(..) {
+            if let Job::Running { pin, .. } = s.job {
+                Self::unpin(pin);
+            }
+        }
+    }
+
+    pub fn uptime_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+}
+
+impl Game for LarpGame {
+    fn local_player(&mut self) -> Option<LocalPlayer> {
+        let ped = self.ped()?;
+        let pos = self.coords(ped)?;
+        let now = Instant::now();
+        let vel = match self.last_local {
+            Some((p, t)) => {
+                let dt = now.duration_since(t).as_secs_f32();
+                if dt > 0.001 && dt < 1.0 {
+                    let raw = [(pos[0] - p[0]) / dt, (pos[1] - p[1]) / dt, (pos[2] - p[2]) / dt];
+                    // A teleport is not a speed.
+                    if raw.iter().map(|c| c * c).sum::<f32>().sqrt() > 150.0 { [0.0; 3] } else { raw }
+                } else {
+                    self.last_vel
+                }
+            }
+            None => [0.0; 3],
+        };
+        let vel = [self.last_vel[0] * 0.5 + vel[0] * 0.5, self.last_vel[1] * 0.5 + vel[1] * 0.5, self.last_vel[2] * 0.5 + vel[2] * 0.5];
+        self.last_vel = vel;
+        self.last_local = Some((pos, now));
+        let heading = self.heading(ped);
+        let model = self.model(ped);
+        let health = self.n.call("GET_ENTITY_HEALTH", &[ped[0], ped[1]]).map_or(200, |r| r[0] as u32 as i32).clamp(0, 65535) as u16;
+        let mut fl = 0u8;
+        if self.flag("IS_PED_SPRINTING", ped) {
+            fl |= flags::SPRINTING;
+        }
+        if self.flag("IS_PED_JUMPING", ped) {
+            fl |= flags::JUMPING;
+        }
+        if self.flag("IS_ENTITY_DEAD", ped) {
+            fl |= flags::DEAD;
+        }
+        let mut vehicle = None;
+        let in_vehicle = self.n.call("IS_PED_IN_ANY_VEHICLE", &[ped[0], ped[1], 0, 0, 0]).is_some_and(|r| r[0] & 0xFF != 0);
+        if in_vehicle && let Some(r) = self.n.call("GET_VEHICLE_PED_IS_USING", &[ped[0], ped[1], 0]) {
+            let v = [r[0], r[1]];
+            if v != [0, 0] {
+                let driver = self.n.call("GET_PED_IN_VEHICLE_SEAT", &[v[0], v[1], (-1i64) as u64]).map(|r| [r[0], r[1]]);
+                let seat = if driver == Some(ped) { -1 } else { 0 };
+                let vm = self.model(v);
+                vehicle = Some(LocalVehicle { entity: v, model: vm, seat });
+            }
+        }
+        let speed = vel.iter().map(|c| c * c).sum::<f32>().sqrt();
+        let state = PlayerState {
+            time_ms: self.uptime_ms() as u32,
+            pos,
+            heading,
+            vel,
+            speed,
+            model,
+            vehicle: 0,
+            seat: vehicle.map_or(0, |v| v.seat),
+            health,
+            flags: fl,
+        };
+        Some(LocalPlayer { ped, state, vehicle })
+    }
+
+    fn spawn(&mut self, kind: EntityKind, model: u64, pos: [f32; 3], heading: f32) -> Ticket {
+        self.next_ticket = self.next_ticket.wrapping_add(1).max(1);
+        let ticket = self.next_ticket;
+        if model == 0 {
+            self.finished.insert(ticket, SpawnStatus::Failed("no model".into()));
+            return ticket;
+        }
+        self.spawns.push_back(Spawn { ticket, kind, model, pos, heading, job: Job::Queued, tries: 0 });
+        ticket
+    }
+
+    fn spawn_status(&mut self, ticket: Ticket) -> SpawnStatus {
+        if let Some(s) = self.finished.remove(&ticket) {
+            return s;
+        }
+        if self.spawns.iter().any(|s| s.ticket == ticket) { SpawnStatus::Pending } else { SpawnStatus::Failed("unknown request".into()) }
+    }
+
+    fn delete(&mut self, entity: GameRef) {
+        let mut r = entity;
+        self.n.call("SET_ENTITY_AS_MISSION_ENTITY", &[r[0], r[1], 1, 1]);
+        let p = std::ptr::addr_of_mut!(r) as u64;
+        self.n.call("DELETE_ENTITY", &[p]);
+        self.last_pos.remove(&entity);
+    }
+
+    fn exists(&mut self, entity: GameRef) -> bool {
+        entity != [0, 0] && self.flag("DOES_ENTITY_EXIST", entity)
+    }
+
+    fn entity_pos(&mut self, entity: GameRef) -> Option<[f32; 3]> {
+        self.coords(entity)
+    }
+
+    fn drive_ped(&mut self, ped: GameRef, target: &PlayerState, snap: bool) {
+        let _ = snap;
+        self.set_coords(ped, target.pos);
+        self.set_heading(ped, target.heading);
+        self.set_velocity(ped, target.vel);
+    }
+
+    fn seat_ped(&mut self, ped: GameRef, vehicle: Option<GameRef>, seat: i8) {
+        match vehicle {
+            Some(v) => {
+                self.n.call("SET_PED_INTO_VEHICLE", &[ped[0], ped[1], v[0], v[1], i64::from(seat) as u64]);
+            }
+            None => {
+                self.n.call("CLEAR_PED_TASKS_IMMEDIATELY", &[ped[0], ped[1], 0, 0]);
+            }
+        }
+    }
+
+    fn entity_state(&mut self, entity: GameRef) -> Option<EntityState> {
+        let pos = self.coords(entity)?;
+        let heading = self.heading(entity);
+        let vel = self.velocity_of(entity, pos);
+        Some(EntityState { time_ms: self.uptime_ms() as u32, pos, rot: [0.0, 0.0, heading], vel })
+    }
+
+    fn drive_entity(&mut self, entity: GameRef, target: &EntityState, snap: bool) {
+        let _ = snap;
+        self.set_coords(entity, target.pos);
+        self.set_heading(entity, target.rot[2]);
+        self.set_velocity(entity, target.vel);
+    }
+
+    fn teleport_local(&mut self, pos: [f32; 3], heading: f32) {
+        let Some(ped) = self.ped() else { return };
+        self.n.call("SET_ENTITY_COORDS", &[ped[0], ped[1], pack_xy(pos[0], pos[1]), f2c(pos[2]), 0, 0, 0, 0, f2c(0.0)]);
+        if !heading.is_nan() {
+            self.set_heading(ped, heading);
+        }
+        self.last_local = None;
+    }
+
+    fn show_menu(&mut self, text: Option<&str>) {
+        let Some(l) = ffi::larp() else { return };
+        match text {
+            Some(t) => {
+                let c = CString::new(t.replace('\0', " ")).unwrap_or_default();
+                // SAFETY: a NUL-terminated panel text; Larp copies it.
+                unsafe { (l.menu_show)(c.as_ptr().cast(), 46, 0) };
+                self.menu_shown = true;
+            }
+            None if self.menu_shown => {
+                // SAFETY: Larp's own call.
+                unsafe { (l.menu_hide)() };
+                self.menu_shown = false;
+            }
+            None => {}
+        }
+    }
+
+    fn show_hud(&mut self, text: Option<&str>) {
+        let Some(l) = ffi::larp() else { return };
+        match text {
+            Some(t) => {
+                let c = CString::new(t.replace('\0', " ")).unwrap_or_default();
+                // SAFETY: as show_menu.
+                unsafe { (l.hud_show)(c.as_ptr().cast(), 52) };
+                self.hud_shown = true;
+            }
+            None if self.hud_shown => {
+                // SAFETY: Larp's own call.
+                unsafe { (l.hud_hide)() };
+                self.hud_shown = false;
+            }
+            None => {}
+        }
+    }
+
+    /// vimp's menu, chat and pages are keyboard-only: with Larp's `hold_keys` (version 5) only
+    /// the keyboard is kept from the game, so typing does not move the player and a controller
+    /// keeps playing; older Larps hold all input.
+    fn hold_input(&mut self, on: bool) {
+        // Off is said once, on the change: other plugins' menus hold input too.
+        if !on && !self.holding {
+            return;
+        }
+        self.holding = on;
+        if let Some(l) = ffi::larp() {
+            // SAFETY: Larp's own calls; said every tick while on.
+            match l.hold_keys_fn() {
+                Some(hold_keys) => unsafe { hold_keys(i32::from(on)) },
+                None => unsafe { (l.hold_input)(i32::from(on)) },
+            }
+        }
+    }
+
+    fn invoke(&mut self, hash: u64, args: &[u64]) -> [u64; 4] {
+        ffi::call(hash, args)
+    }
+
+    fn native_exists(&mut self, hash: u64) -> bool {
+        ffi::exists(hash)
+    }
+
+    fn log(&mut self, line: &str) {
+        ffi::log(line);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_results() {
+        let mut t = [0u64; 8];
+        let p = t.as_ptr() as u64;
+        assert_eq!(LarpGame::task_result(p), Ok(None));
+        t[2] = 5 << 16;
+        assert_eq!(LarpGame::task_result(t.as_ptr() as u64), Err(()), "finished, nothing made");
+        t[5] = 0x1234;
+        t[6] = 0x99;
+        assert_eq!(LarpGame::task_result(t.as_ptr() as u64), Ok(Some([0x1234, 0x99])));
+        assert_eq!(LarpGame::task_result(0), Err(()));
+    }
+
+    #[test]
+    fn spawns_fail_cleanly_without_larp() {
+        let mut g = LarpGame::new();
+        let t = g.spawn(EntityKind::Vehicle, 0x4A10_7770_FE63_D53A, [0.0; 3], 0.0);
+        assert_eq!(g.spawn_status(t), SpawnStatus::Pending);
+        g.pump_spawns();
+        assert!(matches!(g.spawn_status(t), SpawnStatus::Failed(_)));
+        let t0 = g.spawn(EntityKind::Ped, 0, [0.0; 3], 0.0);
+        assert!(matches!(g.spawn_status(t0), SpawnStatus::Failed(_)));
+        assert!(g.local_player().is_none(), "no host: no player");
+    }
+}

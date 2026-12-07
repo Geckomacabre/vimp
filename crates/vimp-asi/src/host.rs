@@ -1,0 +1,124 @@
+//! The listen server: the full server (resources, Lua) on its own thread inside the game, so it
+//! keeps serving while the game's script ticks pause (menus, loading).
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+pub struct ListenServer {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+    pub log: mpsc::Receiver<String>,
+    commands: mpsc::Sender<String>,
+    pub addr: SocketAddr,
+    /// The room code, once a rendezvous service gave one.
+    pub room: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl ListenServer {
+    /// Boots `cfg` (or defaults with no resources if it is missing) on UDP `port`.
+    pub fn start(cfg: &Path, port: u16, rendezvous: Option<String>) -> Result<Self, String> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (log_tx, log_rx) = mpsc::channel::<String>();
+        let (cmd_tx, cmd_rx) = mpsc::channel::<String>();
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<SocketAddr, String>>();
+        let room = Arc::new(std::sync::Mutex::new(None));
+        let (stop2, room2, cfg) = (stop.clone(), room.clone(), cfg.to_path_buf());
+        let thread = std::thread::Builder::new()
+            .name("vimp-server".into())
+            .spawn(move || {
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| serve(&cfg, port, rendezvous, &stop2, &log_tx, &cmd_rx, &ready_tx, &room2)));
+                if r.is_err() {
+                    let _ = log_tx.send("vimp: the listen server stopped on an internal error (panic)".into());
+                    let _ = ready_tx.send(Err("internal error".into()));
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        match ready_rx.recv_timeout(Duration::from_secs(20)) {
+            Ok(Ok(addr)) => Ok(Self { stop, thread: Some(thread), log: log_rx, commands: cmd_tx, addr, room }),
+            Ok(Err(e)) => {
+                let _ = thread.join();
+                Err(e)
+            }
+            Err(_) => {
+                stop.store(true, Ordering::Relaxed);
+                Err("the server did not start in 20 s".into())
+            }
+        }
+    }
+
+    pub fn console(&self, line: &str) {
+        let _ = self.commands.send(line.to_string());
+    }
+
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for ListenServer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serve(
+    cfg: &Path,
+    port: u16,
+    rendezvous: Option<String>,
+    stop: &AtomicBool,
+    log: &mpsc::Sender<String>,
+    commands: &mpsc::Receiver<String>,
+    ready: &mpsc::Sender<Result<SocketAddr, String>>,
+    room: &std::sync::Mutex<Option<String>>,
+) {
+    let mut boot = if cfg.is_file() {
+        match vimp_server::Boot::load(cfg) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = ready.send(Err(e));
+                return;
+            }
+        }
+    } else {
+        let _ = log.send(format!("vimp: {} not found: hosting with no resources", cfg.display()));
+        vimp_server::Boot { base: cfg.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from(".")), ..Default::default() }
+    };
+    boot.cfg.endpoint = SocketAddr::from(([0, 0, 0, 0], port));
+    if rendezvous.is_some() {
+        boot.rendezvous = rendezvous;
+    }
+    let mut server = match vimp_server::boot(&boot, &[]) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = ready.send(Err(format!("cannot host on udp {port}: {e}")));
+            return;
+        }
+    };
+    let _ = ready.send(Ok(server.local_addr()));
+    server.run(|s| {
+        while let Ok(l) = commands.try_recv() {
+            s.console(&l);
+        }
+        for l in s.take_log() {
+            let _ = log.send(format!("vimp server: {l}"));
+        }
+        if let Ok(mut r) = room.lock()
+            && *r != s.room_code
+        {
+            r.clone_from(&s.room_code);
+        }
+        stop.load(Ordering::Relaxed)
+    });
+    for l in server.take_log() {
+        let _ = log.send(format!("vimp server: {l}"));
+    }
+}

@@ -1,0 +1,289 @@
+//! vimp.asi: the vimp client (and, when you host, the listen server) as a plugin for Larp's
+//! Script Hook VI host.
+//!
+//! It exports both of Larp's plugin entries:
+//! - `shvi_plugin_load(const shvi_api*)` (ScriptHook VI SDK ABI 1.x): natives by name, a script
+//!   fiber, key events;
+//! - `larp_set_host(const LarpApi*)` (version 2 or later): overlay panels for the menu, chat and
+//!   NUI-lite pages, input hold while they are open, and `script_call` to create peds, vehicles
+//!   and objects (the only safe way on this build).
+//!
+//! Everything runs on vimp's script fiber, once a frame; keys are queued by the key handler and
+//! read there. Every entry from the host catches panics: a vimp bug stops vimp, not the game.
+
+pub mod ffi;
+pub mod game;
+pub mod host;
+pub mod ini;
+
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::net::{SocketAddr, SocketAddrV4, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use vimp_client::ui::UiAction;
+use vimp_client::{Client, ClientConfig, ClientResources, NoClientScripts, SharedGame};
+use vimp_script::NativeTable;
+
+use crate::game::LarpGame;
+use crate::host::ListenServer;
+use crate::ini::{Ini, vk_of};
+
+static ANCHOR: u8 = 0;
+/// Key changes from the host's handler: (vk, down).
+static KEYS: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
+static STARTED: AtomicBool = AtomicBool::new(false);
+
+const VK_SHIFT: u32 = 0x10;
+const VK_LSHIFT: u32 = 0xA0;
+const VK_RSHIFT: u32 = 0xA1;
+
+/// The folder vimp.asi was loaded from.
+fn module_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetModuleHandleExW(flags: u32, name: *const u16, module: *mut *mut c_void) -> i32;
+            fn GetModuleFileNameW(module: *mut c_void, name: *mut u16, size: u32) -> u32;
+        }
+        const FROM_ADDRESS: u32 = 4;
+        const UNCHANGED_REFCOUNT: u32 = 2;
+        let mut m = std::ptr::null_mut();
+        // SAFETY: looks up the module holding our own static; no reference taken.
+        let ok = unsafe { GetModuleHandleExW(FROM_ADDRESS | UNCHANGED_REFCOUNT, std::ptr::addr_of!(ANCHOR).cast(), &mut m) };
+        if ok != 0 {
+            let mut buf = vec![0u16; 1024];
+            // SAFETY: our module, a buffer of its stated size.
+            let n = unsafe { GetModuleFileNameW(m, buf.as_mut_ptr(), buf.len() as u32) } as usize;
+            if n > 0 && n < buf.len() {
+                let p = PathBuf::from(std::ffi::OsString::from_wide(&buf[..n]));
+                if let Some(d) = p.parent() {
+                    return d.to_path_buf();
+                }
+            }
+        }
+    }
+    PathBuf::from(".")
+}
+
+/// Script Hook VI SDK entry: takes the table, registers vimp's script and key handler.
+///
+/// # Safety
+/// `api` is the host's table (or null).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn shvi_plugin_load(api: *const ffi::Api) -> i32 {
+    std::panic::catch_unwind(|| {
+        // SAFETY: the host's pointer, null-checked.
+        let Some(a) = (unsafe { api.as_ref() }) else { return -1 };
+        if a.abi_major != 1 || a.size < ffi::API_MIN_SIZE {
+            return -5;
+        }
+        ffi::set_api(api);
+        let anchor = std::ptr::addr_of!(ANCHOR) as *mut c_void;
+        // SAFETY: the host's registration calls with our own callbacks.
+        unsafe {
+            (a.keyboard_register)(Some(on_key), std::ptr::null_mut());
+            (a.script_register)(anchor, Some(script), std::ptr::null_mut())
+        }
+    })
+    .unwrap_or(-6)
+}
+
+/// Larp's entry: its table of additions (panels, input hold, script calls).
+///
+/// # Safety
+/// `api` is Larp's table (or null).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn larp_set_host(api: *const ffi::LarpApi) -> i32 {
+    std::panic::catch_unwind(|| {
+        // SAFETY: Larp's pointer, null-checked.
+        let Some(l) = (unsafe { api.as_ref() }) else { return -1 };
+        if l.version < 2 || l.size < ffi::LARP_MIN_SIZE {
+            return -5;
+        }
+        ffi::set_larp(api);
+        0
+    })
+    .unwrap_or(-6)
+}
+
+unsafe extern "C" fn on_key(vk: u32, down: i32, _: *mut c_void) {
+    let _ = std::panic::catch_unwind(|| {
+        if let Ok(mut k) = KEYS.lock()
+            && k.len() < 256
+        {
+            k.push((vk, down != 0));
+        }
+    });
+}
+
+unsafe extern "C" fn script(_: *mut c_void) {
+    if STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let r = std::panic::catch_unwind(run);
+    if let Err(e) = r {
+        let what = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
+        ffi::log(&format!("vimp: stopped on an internal error: {what}"));
+    }
+    // A script function that returns is let go by the host; idle instead, harmlessly.
+    loop {
+        ffi::wait(60_000);
+    }
+}
+
+fn load_natives(ini: &Ini, dir: &Path) -> Option<Rc<NativeTable>> {
+    let shvi = dir.parent().unwrap_or(dir);
+    let names = ini.path("natives", dir, shvi.join("native-names.txt"));
+    let text = std::fs::read_to_string(&names).ok()?;
+    let mut t = NativeTable::default();
+    let n = t.add_names(&text);
+    let json = ini.path("natives_json", dir, PathBuf::new());
+    let sigs = if json.as_os_str().is_empty() { 0 } else { std::fs::read_to_string(&json).map(|j| t.add_json(&j)).unwrap_or(0) };
+    t.add_builtin();
+    ffi::log(&format!("vimp: {n} native names for scripts ({sigs} signatures from natives.json)"));
+    Some(Rc::new(t))
+}
+
+/// This PC's LAN address (the one a default route uses; no packet is sent).
+fn lan_ip() -> Option<std::net::Ipv4Addr> {
+    let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.connect("192.0.2.1:9").ok()?;
+    match s.local_addr().ok()? {
+        SocketAddr::V4(a) if !a.ip().is_unspecified() => Some(*a.ip()),
+        _ => None,
+    }
+}
+
+struct App {
+    client: Client,
+    game: Rc<RefCell<LarpGame>>,
+    server: Option<ListenServer>,
+    ini: Ini,
+    dir: PathBuf,
+    shift: bool,
+    panics: u32,
+}
+
+impl App {
+    fn host(&mut self) {
+        if self.server.is_some() {
+            return;
+        }
+        let port = self.ini.num("port", 30120u16);
+        let cfg = self.ini.path("server_cfg", &self.dir, self.dir.join("vimp-server").join("server.cfg"));
+        let rv = Some(self.ini.get("rendezvous").to_string()).filter(|s| !s.is_empty());
+        self.client.disconnect("hosting");
+        match ListenServer::start(&cfg, port, rv) {
+            Ok(s) => {
+                ffi::log(&format!("vimp: hosting on udp {}", s.addr));
+                self.client.hosting = true;
+                self.client.join_code = lan_ip().map(|ip| vimp_proto::joincode::encode_addr(SocketAddrV4::new(ip, s.addr.port())));
+                self.client.connect(SocketAddr::from(([127, 0, 0, 1], s.addr.port())));
+                self.server = Some(s);
+            }
+            Err(e) => {
+                let now = self.client.now_ms();
+                self.client.ui.add_chat("vimp", &format!("cannot host: {e}"), 0xFF8080, now);
+                ffi::log(&format!("vimp: cannot host: {e}"));
+            }
+        }
+    }
+
+    fn stop_hosting(&mut self) {
+        if let Some(mut s) = self.server.take() {
+            self.client.disconnect("stopped hosting");
+            s.stop();
+            for l in s.log.try_iter() {
+                ffi::log(&l);
+            }
+        }
+        self.client.hosting = false;
+        self.client.join_code = None;
+    }
+
+    fn frame(&mut self) {
+        let keys = KEYS.lock().map(|mut k| std::mem::take(&mut *k)).unwrap_or_default();
+        for (vk, down) in keys {
+            if matches!(vk, VK_SHIFT | VK_LSHIFT | VK_RSHIFT) {
+                self.shift = down;
+                continue;
+            }
+            match self.client.key(vk, down, self.shift) {
+                Some(UiAction::Host) => self.host(),
+                Some(UiAction::StopHosting) => self.stop_hosting(),
+                _ => {}
+            }
+        }
+        self.game.borrow_mut().pump_spawns();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.client.tick()));
+        if r.is_err() {
+            self.panics += 1;
+            ffi::log("vimp: internal error in a tick (panic); carrying on");
+            if self.panics >= 5 {
+                self.panics = 0;
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.client.disconnect("vimp internal error")));
+            }
+        }
+        if let Some(s) = &self.server {
+            for l in s.log.try_iter() {
+                ffi::log(&l);
+            }
+            if let Ok(room) = s.room.lock()
+                && let Some(code) = room.as_ref()
+                && self.client.join_code.as_deref() != Some(code.as_str())
+            {
+                self.client.join_code = Some(code.clone());
+            }
+        }
+    }
+}
+
+fn run() {
+    let dir = module_dir();
+    let ini_path = std::env::var_os("VIMP_INI").map(PathBuf::from).unwrap_or_else(|| dir.join("vimp.ini"));
+    let ini = Ini::load(&ini_path, &|k| std::env::var(k).ok());
+    ffi::log(&format!("vimp {}: settings {}", env!("CARGO_PKG_VERSION"), ini_path.display()));
+    let natives = load_natives(&ini, &dir);
+    let rendezvous = Some(ini.get("rendezvous")).filter(|s| !s.is_empty()).and_then(|s| s.to_socket_addrs().ok()).and_then(|mut a| a.find(SocketAddr::is_ipv4));
+    let cfg = ClientConfig {
+        name: Some(ini.get("name").to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| "player".into()),
+        password: ini.get("password").to_string(),
+        default_port: ini.num("port", 30120u16),
+        send_rate: ini.num("send_rate", 20u32).clamp(5, 60),
+        interp_delay_ms: ini.num("interp_delay_ms", 100i64).clamp(0, 1000),
+        cache_dir: Some(dir.join("vimp-cache")),
+        rendezvous,
+        ..Default::default()
+    };
+    let game = Rc::new(RefCell::new(LarpGame::new()));
+    let shared: SharedGame = game.clone();
+    let mut client = Client::new(cfg, shared.clone(), Box::new(NoClientScripts));
+    client.set_scripts(Box::new(ClientResources::new(client.world.clone(), shared, natives)));
+    if let Some(k) = vk_of(ini.get("menu_key")) {
+        client.ui.open_key = k;
+    }
+    if let Some(k) = vk_of(ini.get("chat_key")) {
+        client.ui.chat_key = k;
+    }
+    if ffi::larp().is_none() {
+        ffi::log("vimp: Larp's plugin table (larp_set_host) is missing: no menu, and remote players cannot be spawned");
+    }
+    let mut app = App { client, game, server: None, ini, dir, shift: false, panics: 0 };
+    if app.ini.flag("host") {
+        app.host();
+    } else if !app.ini.get("join").is_empty() {
+        let j = app.ini.get("join").to_string();
+        app.client.join(&j);
+    }
+    ffi::log(&format!("vimp: ready ({} opens the menu, {} chat)", app.ini.get("menu_key"), app.ini.get("chat_key")));
+    loop {
+        app.frame();
+        ffi::wait(0);
+    }
+}
