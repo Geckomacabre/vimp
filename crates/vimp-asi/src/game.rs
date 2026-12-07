@@ -99,6 +99,8 @@ pub struct LarpGame {
     last_ammo: Option<(u32, i32)>,
     /// GET_GAMEPLAY_CAM_ROT's unit, once known (true: degrees).
     cam_degrees: Option<bool>,
+    /// Larp lists entities (`world_get_all`): false once it said it cannot.
+    lists: bool,
 }
 
 impl Default for LarpGame {
@@ -126,6 +128,7 @@ impl LarpGame {
             kinds: HashMap::new(),
             last_ammo: None,
             cam_degrees: None,
+            lists: true,
         }
     }
 
@@ -806,6 +809,51 @@ impl Game for LarpGame {
             return None;
         }
         Some(e)
+    }
+
+    /// `world_get_all` (Larp's pool walk), then as [`Self::closest_ambient`]: near a centre first
+    /// (GET_ENTITY_COORDS), then not a mission entity, not dead, not a player. Peds and vehicles
+    /// only (objects are thousands, each a new script reference). `None` when Larp cannot list
+    /// (`SHVI_E_UNSUPPORTED`, remembered) or not now.
+    fn ambient_near(&mut self, kind: EntityKind, centres: &[[f32; 3]], radius: f32) -> Option<Vec<GameRef>> {
+        let k = match kind {
+            EntityKind::Ped => ffi::SHVI_ENTITY_PED,
+            EntityKind::Vehicle => ffi::SHVI_ENTITY_VEHICLE,
+            EntityKind::Object => return None,
+        };
+        if !self.lists {
+            return None;
+        }
+        let live = ffi::world_get_all(k, &mut []);
+        if live < 0 {
+            if live == ffi::SHVI_E_UNSUPPORTED {
+                self.lists = false;
+                ffi::log("vimp: this Larp cannot list entities (world_get_all): population is found by sampling");
+            }
+            return None;
+        }
+        // A few more than counted: more may live by the second call.
+        let mut refs = vec![[0u64; 2]; live as usize + 16];
+        let n = ffi::world_get_all(k, &mut refs);
+        if n < 0 {
+            return None;
+        }
+        refs.truncate((n as usize).min(refs.len()));
+        let near = |p: [f32; 3]| centres.iter().any(|c| ((p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2) + (p[2] - c[2]).powi(2)).sqrt() <= radius);
+        let mut out = Vec::new();
+        for e in refs {
+            if e == [0, 0] || !self.coords(e).is_some_and(near) {
+                continue;
+            }
+            if !self.flag("DOES_ENTITY_EXIST", e) || self.flag("IS_ENTITY_A_MISSION_ENTITY", e) || self.flag("IS_ENTITY_DEAD", e) {
+                continue;
+            }
+            if kind == EntityKind::Ped && self.flag("IS_PED_A_PLAYER", e) {
+                continue;
+            }
+            out.push(e);
+        }
+        Some(out)
     }
 
     /// The density multipliers at 0 for this frame, as the title's scripts do:

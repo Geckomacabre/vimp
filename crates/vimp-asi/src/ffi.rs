@@ -130,6 +130,23 @@ pub fn call(hash: u64, args: &[u64]) -> [u64; 4] {
     }
 }
 
+/// `SHVI_E_UNSUPPORTED`: the host cannot list that kind (Larp before its pool walk).
+pub const SHVI_E_UNSUPPORTED: i32 = -4;
+/// `SHVI_ENTITY_PED` / `SHVI_ENTITY_VEHICLE`.
+pub const SHVI_ENTITY_PED: u32 = 0;
+pub const SHVI_ENTITY_VEHICLE: u32 = 1;
+
+/// `world_get_all(kind, out, out.len())` (ABI 1.2): fills up to `out.len()` references to the live
+/// entities of `kind` and returns how many live (may be more), or a negative `SHVI_E_*` status.
+/// Script callbacks only, as natives.
+pub fn world_get_all(kind: u32, out: &mut [[u64; 2]]) -> i32 {
+    let Some(a) = api() else { return SHVI_E_UNSUPPORTED };
+    let max = i32::try_from(out.len()).unwrap_or(i32::MAX);
+    let p = if out.is_empty() { std::ptr::null_mut() } else { out.as_mut_ptr() };
+    // SAFETY: the host's call, `max` cells of ours; from vimp's script fiber and tick only.
+    unsafe { (a.world_get_all)(kind, p, max) }
+}
+
 pub fn exists(hash: u64) -> bool {
     // SAFETY: the host's lookup.
     api().is_some_and(|a| unsafe { (a.native_exists)(hash) } != 0)

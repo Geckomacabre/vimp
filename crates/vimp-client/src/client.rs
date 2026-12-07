@@ -249,6 +249,9 @@ pub struct Client {
     pop_live: HashMap<u32, GameRef>,
     probe_cursor: usize,
     next_pop_pass_ms: u64,
+    /// The game lists its entities (`Game::ambient_near`): no probing. Tried first; off when it
+    /// answers `None`.
+    pop_listed: bool,
 }
 
 impl Client {
@@ -288,6 +291,7 @@ impl Client {
             pop_live: HashMap::new(),
             probe_cursor: 0,
             next_pop_pass_ms: 0,
+            pop_listed: true,
         }
     }
 
@@ -1493,7 +1497,30 @@ impl Client {
             Role::Solo => {}
             Role::Follower(_) => {
                 self.game.borrow_mut().suppress_population();
-                if pc.cleanup {
+                if pc.cleanup && self.pop_listed {
+                    // The game lists its entities: a few of those near us go each pass.
+                    if now_ms >= self.next_pop_pass_ms {
+                        self.next_pop_pass_ms = now_ms + 250;
+                        match self.list_ambient(&[local.state.pos], pc.radius) {
+                            Some(found) => {
+                                let mine: HashSet<GameRef> = self.game_refs();
+                                let mut g = self.game.borrow_mut();
+                                let found = found.into_iter().filter(|(e, _)| !mine.contains(e) && *e != local.ped && local.vehicle.is_none_or(|v| v.entity != *e));
+                                for (e, kind) in found.take(pc.probes_per_frame) {
+                                    if kind == EntityKind::Vehicle
+                                        && let Some(d) = g.vehicle_driver(e)
+                                        && d != local.ped
+                                        && !mine.contains(&d)
+                                    {
+                                        g.delete(d);
+                                    }
+                                    g.delete(e);
+                                }
+                            }
+                            None => self.pop_listed = false,
+                        }
+                    }
+                } else if pc.cleanup {
                     // Our game's own ambient peds and cars near us go: what we see is the host's.
                     let mine: HashSet<GameRef> = self.game_refs();
                     for _ in 0..pc.probes_per_frame {
@@ -1527,9 +1554,11 @@ impl Client {
                 if centres.is_empty() {
                     return;
                 }
-                // Find: a few probes a frame around the followers.
+                // Find: a few probes a frame around the followers, unless the game lists its
+                // entities (then on the pass below).
                 let mine: HashSet<GameRef> = self.game_refs();
-                for _ in 0..pc.probes_per_frame {
+                let probes = if self.pop_listed { 0 } else { pc.probes_per_frame };
+                for _ in 0..probes {
                     let i = self.probe_cursor;
                     self.probe_cursor = self.probe_cursor.wrapping_add(1);
                     let c = centres[(i / population::probe_count()) % centres.len()];
@@ -1549,9 +1578,31 @@ impl Client {
                     return;
                 }
                 self.next_pop_pass_ms = now_ms + 250;
+                match self.list_ambient(&centres, pc.radius) {
+                    Some(found) => {
+                        self.pop_listed = true;
+                        for (e, kind) in found {
+                            if !mine.contains(&e) && e != local.ped && local.vehicle.is_none_or(|v| v.entity != e) {
+                                self.pop_known.insert(e, kind);
+                            }
+                        }
+                    }
+                    None => self.pop_listed = false,
+                }
                 self.select_population(&centres, &local);
             }
         }
+    }
+
+    /// The game's ambient peds and vehicles within `radius` m of `centres`, when it can list them
+    /// (`None`: it cannot now; population is sampled instead).
+    fn list_ambient(&mut self, centres: &[[f32; 3]], radius: f32) -> Option<Vec<(GameRef, EntityKind)>> {
+        let mut g = self.game.borrow_mut();
+        let mut found: Vec<(GameRef, EntityKind)> = Vec::new();
+        for kind in [EntityKind::Vehicle, EntityKind::Ped] {
+            found.extend(g.ambient_near(kind, centres, radius)?.into_iter().map(|e| (e, kind)));
+        }
+        Some(found)
     }
 
     /// Game entities vimp already knows (replicas, owned, remote players' peds).

@@ -126,6 +126,12 @@ pub trait Game {
     fn closest_ambient(&mut self, _kind: EntityKind, _at: [f32; 3], _radius: f32) -> Option<GameRef> {
         None
     }
+    /// Every ambient ped or vehicle (as [`Game::closest_ambient`]'s) within `radius` m of any of
+    /// `centres`, when the game can list its entities (Script Hook VI's `world_get_all`); `None`
+    /// when it cannot now, and population is found by sampling `closest_ambient` instead.
+    fn ambient_near(&mut self, _kind: EntityKind, _centres: &[[f32; 3]], _radius: f32) -> Option<Vec<GameRef>> {
+        None
+    }
     /// Keeps the game from making ambient peds and traffic this frame (said every frame).
     fn suppress_population(&mut self) {}
     /// The vehicle a ped is in, and its seat (-1 the driver).

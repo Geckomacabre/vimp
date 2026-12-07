@@ -3,8 +3,9 @@
 //!
 //! - The server picks a population host for each group of nearby players (`ServerMsg::
 //!   Population`): by `population_priority`, then the lowest id.
-//! - The host finds its game's ambient peds and vehicles near its followers (this build has no
-//!   pool walk for plugins, so by sampling `closest_ambient` around them), networks the nearest
+//! - The host finds its game's ambient peds and vehicles near its followers (listed by
+//!   `ambient_near`, Larp's `world_get_all` pool walk, every pass; where the host cannot list, by
+//!   sampling `closest_ambient` around them), networks the nearest
 //!   (`EntityCreate { population: true }`, at most `max_peds` / `max_vehicles`), streams them at a
 //!   rate scaled by distance, and lets them go (EntityDelete; the game keeps its own) when they
 //!   leave the radius or the budget. A vehicle's driver is taken with it, so clones are driven.

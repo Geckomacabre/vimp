@@ -62,6 +62,10 @@ pub struct StubGame {
     pub teleports: Vec<([f32; 3], f32)>,
     /// Frames the population was suppressed.
     pub suppressed: u32,
+    /// The game lists its entities (`ambient_near`), as Larp's `world_get_all`.
+    pub lists: bool,
+    /// `closest_ambient` searches made.
+    pub probes: u32,
 }
 
 impl StubGame {
@@ -323,12 +327,20 @@ impl Game for StubGame {
         }
     }
     fn closest_ambient(&mut self, kind: EntityKind, at: [f32; 3], radius: f32) -> Option<GameRef> {
+        self.probes += 1;
         let d = |p: [f32; 3]| ((p[0] - at[0]).powi(2) + (p[1] - at[1]).powi(2) + (p[2] - at[2]).powi(2)).sqrt();
         self.entities
             .iter()
             .filter(|(_, e)| e.ambient && e.kind == kind && e.health > 0 && d(e.pos) <= radius)
             .min_by(|a, b| d(a.1.pos).partial_cmp(&d(b.1.pos)).unwrap_or(std::cmp::Ordering::Equal))
             .map(|(r, _)| *r)
+    }
+    fn ambient_near(&mut self, kind: EntityKind, centres: &[[f32; 3]], radius: f32) -> Option<Vec<GameRef>> {
+        if !self.lists {
+            return None;
+        }
+        let near = |p: [f32; 3]| centres.iter().any(|c| ((p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2) + (p[2] - c[2]).powi(2)).sqrt() <= radius);
+        Some(self.entities.iter().filter(|(_, e)| e.ambient && e.kind == kind && e.health > 0 && near(e.pos)).map(|(r, _)| *r).collect())
     }
     fn steer_wheels(&mut self, vehicle: GameRef, bias: f32) {
         if let Some(e) = self.entities.get_mut(&vehicle) {

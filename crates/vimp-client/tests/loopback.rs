@@ -526,6 +526,41 @@ fn population_is_shared_by_the_nearest_host() {
     rig.until("Bob's car and driver clones are gone", |r| clone_of(r, CAR).is_none() && clone_of(r, DRIVER).is_none());
 }
 
+/// Population found by listing (Larp's `world_get_all`), not by sampling: both games list their
+/// entities, so neither probes; Bob still gets Ann's ped, car and driver, the far ped stays Ann's
+/// alone, and Bob's own ambient ped goes.
+#[test]
+fn population_is_found_by_listing_when_the_game_lists() {
+    const PED: u64 = 0x1111;
+    const DRIVER: u64 = 0x2222;
+    const FAR: u64 = 0x3333;
+    const BOBS: u64 = 0x4444;
+    let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
+    let a = rig.add("Ann", [100.0, 200.0, 30.0], "");
+    rig.until("Ann joined", |r| r.c(a).phase == Phase::Ready);
+    let b = rig.add("Bob", [150.0, 200.0, 30.0], "");
+    rig.until("Bob joined", |r| r.c(b).phase == Phase::Ready);
+    rig.g(a).lists = true;
+    rig.g(b).lists = true;
+    {
+        let mut g = rig.g(a);
+        g.make_ambient(EntityKind::Ped, PED, [155.0, 205.0, 30.0]);
+        let car = g.make_ambient(EntityKind::Vehicle, CAR, [160.0, 200.0, 30.0]);
+        let driver = g.make_ambient(EntityKind::Ped, DRIVER, [160.0, 200.0, 30.0]);
+        g.entities.get_mut(&driver).unwrap().vehicle = Some((car, -1));
+        g.make_ambient(EntityKind::Ped, FAR, [400.0, 200.0, 30.0]);
+    }
+    let bobs = rig.g(b).make_ambient(EntityKind::Ped, BOBS, [152.0, 202.0, 30.0]);
+    let clone_of = |r: &Rig, model: u64| r.g(b).entities.iter().find(|(_, e)| e.model == model && !e.ambient).map(|(k, _)| *k);
+    rig.until("Bob has Ann's ped, car and driver, the driver at the wheel", |r| {
+        let (Some(_), Some(c), Some(d)) = (clone_of(r, PED), clone_of(r, CAR), clone_of(r, DRIVER)) else { return false };
+        r.g(b).entities[&d].vehicle == Some((c, -1))
+    });
+    assert!(clone_of(&rig, FAR).is_none(), "beyond the radius: not shared");
+    rig.until("Bob's own ambient ped is gone", |r| !r.g(b).entities.contains_key(&bobs));
+    assert_eq!((rig.g(a).probes, rig.g(b).probes), (0, 0), "listed, never sampled");
+}
+
 /// Vehicles from a slow sender (15 updates a second, as a 15 fps PC): Ann drives a left-hand
 /// circle; Bob's copy follows it, its engine runs and its wheels are turned left (the steering
 /// its turn rate implies, from the angular velocity Ann's client sends).
