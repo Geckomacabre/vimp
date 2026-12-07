@@ -1,0 +1,507 @@
+//! The messages client and server exchange (inside vimp-net's channels).
+//!
+//! Join flow (FiveM's, adapted):
+//! 1. client `Hello` (protocol version, name, password)
+//! 2. server `Welcome` (player id, server name, the resource list with file hashes) or `Reject`
+//! 3. client downloads what it lacks (`RequestFile` -> `FileChunk`s), checks every hash, and
+//!    sends `ResourcesReady` with the manifest hash it computed
+//! 4. server checks the hash and sends `Ready` followed by the world: players, state bags,
+//!    entities; the client starts its client scripts. A wrong hash is a `Reject`.
+
+use crate::codec::{DecodeError, Reader, Result, Writer};
+
+/// Bumped on every incompatible change; Hello carries it and the server refuses others.
+pub const PROTOCOL_VERSION: u16 = 1;
+/// Player id meaning "the server" (event source) or "nobody" (entity owner).
+pub const SERVER_ID: u16 = 0xFFFF;
+/// Largest file chunk sent in one message.
+pub const CHUNK: usize = 16 * 1024;
+
+pub mod flags {
+    pub const SPRINTING: u8 = 1;
+    pub const RUNNING: u8 = 2;
+    pub const JUMPING: u8 = 4;
+    pub const IN_VEHICLE: u8 = 8;
+    pub const DEAD: u8 = 16;
+    pub const ENTERING_VEHICLE: u8 = 32;
+    pub const WALKING: u8 = 64;
+}
+
+/// A player's state, sent by its client ~20 times a second (unreliable, sequenced).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct PlayerState {
+    /// The client's clock when sampled (ms), for interpolation.
+    pub time_ms: u32,
+    pub pos: [f32; 3],
+    /// Radians, as GTA VI's natives use.
+    pub heading: f32,
+    pub vel: [f32; 3],
+    pub speed: f32,
+    /// The ped's 64-bit model key.
+    pub model: u64,
+    /// Net id of the vehicle the player is in (0: on foot).
+    pub vehicle: u32,
+    /// Seat in that vehicle (-1 the driver).
+    pub seat: i8,
+    pub health: u16,
+    pub flags: u8,
+}
+
+impl PlayerState {
+    pub fn has(&self, flag: u8) -> bool {
+        self.flags & flag != 0
+    }
+    fn write(&self, w: &mut Writer) {
+        w.u32(self.time_ms).vec3(self.pos).f32(self.heading).vec3(self.vel).f32(self.speed).u64(self.model);
+        w.var(u64::from(self.vehicle)).u8(self.seat as u8).u16(self.health).u8(self.flags);
+    }
+    fn read(r: &mut Reader) -> Result<Self> {
+        Ok(Self {
+            time_ms: r.u32()?,
+            pos: finite3(r.vec3()?),
+            heading: finite(r.f32()?),
+            vel: finite3(r.vec3()?),
+            speed: finite(r.f32()?),
+            model: r.u64()?,
+            vehicle: r.var()? as u32,
+            seat: r.u8()? as i8,
+            health: r.u16()?,
+            flags: r.u8()?,
+        })
+    }
+}
+
+fn finite(v: f32) -> f32 {
+    if v.is_finite() { v } else { 0.0 }
+}
+fn finite3(v: [f32; 3]) -> [f32; 3] {
+    [finite(v[0]), finite(v[1]), finite(v[2])]
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum EntityKind {
+    Ped = 1,
+    Vehicle = 2,
+    Object = 3,
+}
+
+impl EntityKind {
+    fn from_u8(v: u8) -> Result<Self> {
+        match v {
+            1 => Ok(Self::Ped),
+            2 => Ok(Self::Vehicle),
+            3 => Ok(Self::Object),
+            t => Err(DecodeError::BadTag("entity kind", u64::from(t))),
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Ped => "ped",
+            Self::Vehicle => "vehicle",
+            Self::Object => "object",
+        }
+    }
+}
+
+/// A networked entity's transform, streamed by its owner.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct EntityState {
+    pub time_ms: u32,
+    pub pos: [f32; 3],
+    /// Pitch, roll, yaw in radians (yaw is the heading).
+    pub rot: [f32; 3],
+    pub vel: [f32; 3],
+}
+
+impl EntityState {
+    fn write(&self, w: &mut Writer) {
+        w.u32(self.time_ms).vec3(self.pos).vec3(self.rot).vec3(self.vel);
+    }
+    fn read(r: &mut Reader) -> Result<Self> {
+        Ok(Self { time_ms: r.u32()?, pos: finite3(r.vec3()?), rot: finite3(r.vec3()?), vel: finite3(r.vec3()?) })
+    }
+}
+
+/// Which state bag: `GlobalState`, `Player(id).state` or `Entity(net).state`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum BagId {
+    Global,
+    Player(u16),
+    Entity(u32),
+}
+
+impl BagId {
+    /// FiveM's bag names: `global`, `player:<id>`, `entity:<netid>`.
+    pub fn name(&self) -> String {
+        match self {
+            BagId::Global => "global".into(),
+            BagId::Player(id) => format!("player:{id}"),
+            BagId::Entity(id) => format!("entity:{id}"),
+        }
+    }
+    pub fn parse(name: &str) -> Option<Self> {
+        if name == "global" {
+            return Some(BagId::Global);
+        }
+        let (kind, id) = name.split_once(':')?;
+        match kind {
+            "player" => id.parse().ok().map(BagId::Player),
+            "entity" => id.parse().ok().map(BagId::Entity),
+            _ => None,
+        }
+    }
+    fn write(&self, w: &mut Writer) {
+        match self {
+            BagId::Global => w.u8(0),
+            BagId::Player(id) => w.u8(1).var(u64::from(*id)),
+            BagId::Entity(id) => w.u8(2).var(u64::from(*id)),
+        };
+    }
+    fn read(r: &mut Reader) -> Result<Self> {
+        match r.u8()? {
+            0 => Ok(BagId::Global),
+            1 => Ok(BagId::Player(r.var()? as u16)),
+            2 => Ok(BagId::Entity(r.var()? as u32)),
+            t => Err(DecodeError::BadTag("bag", u64::from(t))),
+        }
+    }
+}
+
+/// A file a client needs: its path in the resource, size and content hash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileInfo {
+    pub path: String,
+    pub size: u32,
+    pub hash: [u8; 16],
+}
+
+/// A resource as clients see it: only its client-side files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourceInfo {
+    pub name: String,
+    pub files: Vec<FileInfo>,
+}
+
+impl ResourceInfo {
+    fn write(&self, w: &mut Writer) {
+        w.str(&self.name).var(self.files.len() as u64);
+        for f in &self.files {
+            w.str(&f.path).u32(f.size);
+            w.buf.extend_from_slice(&f.hash);
+        }
+    }
+    fn read(r: &mut Reader) -> Result<Self> {
+        let name = r.str()?;
+        let n = r.list_len()?;
+        let mut files = Vec::with_capacity(n);
+        for _ in 0..n {
+            let path = r.str()?;
+            let size = r.u32()?;
+            let mut hash = [0u8; 16];
+            hash.copy_from_slice(r.take(16)?);
+            files.push(FileInfo { path, size, hash });
+        }
+        Ok(Self { name, files })
+    }
+}
+
+/// The hash a client must report after downloading: over every resource's name and files.
+pub fn manifest_hash(resources: &[ResourceInfo]) -> [u8; 16] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for r in resources {
+        h.update((r.name.len() as u32).to_le_bytes());
+        h.update(r.name.as_bytes());
+        for f in &r.files {
+            h.update((f.path.len() as u32).to_le_bytes());
+            h.update(f.path.as_bytes());
+            h.update(f.size.to_le_bytes());
+            h.update(f.hash);
+        }
+    }
+    let d = h.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&d[..16]);
+    out
+}
+
+/// A file's content hash (first 16 bytes of SHA-256).
+pub fn file_hash(data: &[u8]) -> [u8; 16] {
+    use sha2::{Digest, Sha256};
+    let d = Sha256::digest(data);
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&d[..16]);
+    out
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClientMsg {
+    Hello { proto: u16, name: String, build: String, password: String },
+    ResourcesReady { manifest: [u8; 16] },
+    RequestFile { resource: String, path: String },
+    State(PlayerState),
+    /// TriggerServerEvent: the name and its arguments (a MessagePack array).
+    Event { name: String, payload: Vec<u8> },
+    StateBag { bag: BagId, key: String, value: Vec<u8>, replicated: bool },
+    /// A networked entity this client made (it owns it); `local_id` comes back in EntityCreated.
+    EntityCreate { local_id: u32, kind: EntityKind, model: u64, pos: [f32; 3], heading: f32 },
+    EntityDelete { net_id: u32 },
+    EntityStates(Vec<(u32, EntityState)>),
+    Command { line: String },
+    Chat { text: String },
+    Bye,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ServerMsg {
+    Welcome {
+        proto: u16,
+        player_id: u16,
+        server_name: String,
+        max_clients: u16,
+        resources: Vec<ResourceInfo>,
+        manifest: [u8; 16],
+    },
+    Reject { reason: String },
+    FileChunk { resource: String, path: String, offset: u32, total: u32, data: Vec<u8> },
+    Ready,
+    PlayerJoined { id: u16, name: String },
+    PlayerLeft { id: u16, reason: String },
+    Snapshot { time_ms: u32, players: Vec<(u16, PlayerState)> },
+    /// TriggerClientEvent: name and MessagePack array of arguments; `source` is SERVER_ID.
+    Event { name: String, payload: Vec<u8>, source: u16 },
+    StateBag { bag: BagId, key: String, value: Vec<u8> },
+    EntityCreated { net_id: u32, owner: u16, kind: EntityKind, model: u64, pos: [f32; 3], heading: f32, local_id: u32 },
+    EntityDeleted { net_id: u32 },
+    EntityOwner { net_id: u32, owner: u16 },
+    EntityStates(Vec<(u32, EntityState)>),
+    ChatLine { author: String, text: String, rgb: u32 },
+    /// A resource started (or restarted) with these client files.
+    ResourceStart(ResourceInfo),
+    ResourceStop { name: String },
+    Kick { reason: String },
+}
+
+fn write_states(w: &mut Writer, s: &[(u32, EntityState)]) {
+    w.var(s.len() as u64);
+    for (id, st) in s {
+        w.var(u64::from(*id));
+        st.write(w);
+    }
+}
+
+fn read_states(r: &mut Reader) -> Result<Vec<(u32, EntityState)>> {
+    let n = r.list_len()?;
+    let mut v = Vec::with_capacity(n);
+    for _ in 0..n {
+        v.push((r.var()? as u32, EntityState::read(r)?));
+    }
+    Ok(v)
+}
+
+fn hash16(r: &mut Reader) -> Result<[u8; 16]> {
+    let mut h = [0u8; 16];
+    h.copy_from_slice(r.take(16)?);
+    Ok(h)
+}
+
+impl ClientMsg {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        match self {
+            ClientMsg::Hello { proto, name, build, password } => {
+                w.u8(0).u16(*proto).str(name).str(build).str(password);
+            }
+            ClientMsg::ResourcesReady { manifest } => {
+                w.u8(1);
+                w.buf.extend_from_slice(manifest);
+            }
+            ClientMsg::RequestFile { resource, path } => {
+                w.u8(2).str(resource).str(path);
+            }
+            ClientMsg::State(s) => {
+                w.u8(3);
+                s.write(&mut w);
+            }
+            ClientMsg::Event { name, payload } => {
+                w.u8(4).str(name).bytes(payload);
+            }
+            ClientMsg::StateBag { bag, key, value, replicated } => {
+                w.u8(5);
+                bag.write(&mut w);
+                w.str(key).bytes(value).bool(*replicated);
+            }
+            ClientMsg::EntityCreate { local_id, kind, model, pos, heading } => {
+                w.u8(6).var(u64::from(*local_id)).u8(*kind as u8).u64(*model).vec3(*pos).f32(*heading);
+            }
+            ClientMsg::EntityDelete { net_id } => {
+                w.u8(7).var(u64::from(*net_id));
+            }
+            ClientMsg::EntityStates(s) => {
+                w.u8(8);
+                write_states(&mut w, s);
+            }
+            ClientMsg::Command { line } => {
+                w.u8(9).str(line);
+            }
+            ClientMsg::Chat { text } => {
+                w.u8(10).str(text);
+            }
+            ClientMsg::Bye => {
+                w.u8(11);
+            }
+        }
+        w.into_inner()
+    }
+
+    pub fn decode(data: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(data);
+        let m = match r.u8()? {
+            0 => ClientMsg::Hello { proto: r.u16()?, name: r.str()?, build: r.str()?, password: r.str()? },
+            1 => ClientMsg::ResourcesReady { manifest: hash16(&mut r)? },
+            2 => ClientMsg::RequestFile { resource: r.str()?, path: r.str()? },
+            3 => ClientMsg::State(PlayerState::read(&mut r)?),
+            4 => ClientMsg::Event { name: r.str()?, payload: r.bytes()? },
+            5 => ClientMsg::StateBag { bag: BagId::read(&mut r)?, key: r.str()?, value: r.bytes()?, replicated: r.bool()? },
+            6 => ClientMsg::EntityCreate {
+                local_id: r.var()? as u32,
+                kind: EntityKind::from_u8(r.u8()?)?,
+                model: r.u64()?,
+                pos: finite3(r.vec3()?),
+                heading: finite(r.f32()?),
+            },
+            7 => ClientMsg::EntityDelete { net_id: r.var()? as u32 },
+            8 => ClientMsg::EntityStates(read_states(&mut r)?),
+            9 => ClientMsg::Command { line: r.str()? },
+            10 => ClientMsg::Chat { text: r.str()? },
+            11 => ClientMsg::Bye,
+            t => return Err(DecodeError::BadTag("client message", u64::from(t))),
+        };
+        r.finish()?;
+        Ok(m)
+    }
+}
+
+impl ServerMsg {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        match self {
+            ServerMsg::Welcome { proto, player_id, server_name, max_clients, resources, manifest } => {
+                w.u8(0).u16(*proto).u16(*player_id).str(server_name).u16(*max_clients).var(resources.len() as u64);
+                for r in resources {
+                    r.write(&mut w);
+                }
+                w.buf.extend_from_slice(manifest);
+            }
+            ServerMsg::Reject { reason } => {
+                w.u8(1).str(reason);
+            }
+            ServerMsg::FileChunk { resource, path, offset, total, data } => {
+                w.u8(2).str(resource).str(path).u32(*offset).u32(*total).bytes(data);
+            }
+            ServerMsg::Ready => {
+                w.u8(3);
+            }
+            ServerMsg::PlayerJoined { id, name } => {
+                w.u8(4).u16(*id).str(name);
+            }
+            ServerMsg::PlayerLeft { id, reason } => {
+                w.u8(5).u16(*id).str(reason);
+            }
+            ServerMsg::Snapshot { time_ms, players } => {
+                w.u8(6).u32(*time_ms).var(players.len() as u64);
+                for (id, s) in players {
+                    w.u16(*id);
+                    s.write(&mut w);
+                }
+            }
+            ServerMsg::Event { name, payload, source } => {
+                w.u8(7).str(name).bytes(payload).u16(*source);
+            }
+            ServerMsg::StateBag { bag, key, value } => {
+                w.u8(8);
+                bag.write(&mut w);
+                w.str(key).bytes(value);
+            }
+            ServerMsg::EntityCreated { net_id, owner, kind, model, pos, heading, local_id } => {
+                w.u8(9).var(u64::from(*net_id)).u16(*owner).u8(*kind as u8).u64(*model).vec3(*pos).f32(*heading);
+                w.var(u64::from(*local_id));
+            }
+            ServerMsg::EntityDeleted { net_id } => {
+                w.u8(10).var(u64::from(*net_id));
+            }
+            ServerMsg::EntityOwner { net_id, owner } => {
+                w.u8(11).var(u64::from(*net_id)).u16(*owner);
+            }
+            ServerMsg::EntityStates(s) => {
+                w.u8(12);
+                write_states(&mut w, s);
+            }
+            ServerMsg::ChatLine { author, text, rgb } => {
+                w.u8(13).str(author).str(text).u32(*rgb);
+            }
+            ServerMsg::ResourceStart(info) => {
+                w.u8(14);
+                info.write(&mut w);
+            }
+            ServerMsg::ResourceStop { name } => {
+                w.u8(15).str(name);
+            }
+            ServerMsg::Kick { reason } => {
+                w.u8(16).str(reason);
+            }
+        }
+        w.into_inner()
+    }
+
+    pub fn decode(data: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(data);
+        let m = match r.u8()? {
+            0 => {
+                let (proto, player_id, server_name, max_clients) = (r.u16()?, r.u16()?, r.str()?, r.u16()?);
+                let n = r.list_len()?;
+                let mut resources = Vec::with_capacity(n);
+                for _ in 0..n {
+                    resources.push(ResourceInfo::read(&mut r)?);
+                }
+                ServerMsg::Welcome { proto, player_id, server_name, max_clients, resources, manifest: hash16(&mut r)? }
+            }
+            1 => ServerMsg::Reject { reason: r.str()? },
+            2 => ServerMsg::FileChunk { resource: r.str()?, path: r.str()?, offset: r.u32()?, total: r.u32()?, data: r.bytes()? },
+            3 => ServerMsg::Ready,
+            4 => ServerMsg::PlayerJoined { id: r.u16()?, name: r.str()? },
+            5 => ServerMsg::PlayerLeft { id: r.u16()?, reason: r.str()? },
+            6 => {
+                let time_ms = r.u32()?;
+                let n = r.list_len()?;
+                let mut players = Vec::with_capacity(n);
+                for _ in 0..n {
+                    players.push((r.u16()?, PlayerState::read(&mut r)?));
+                }
+                ServerMsg::Snapshot { time_ms, players }
+            }
+            7 => ServerMsg::Event { name: r.str()?, payload: r.bytes()?, source: r.u16()? },
+            8 => ServerMsg::StateBag { bag: BagId::read(&mut r)?, key: r.str()?, value: r.bytes()? },
+            9 => ServerMsg::EntityCreated {
+                net_id: r.var()? as u32,
+                owner: r.u16()?,
+                kind: EntityKind::from_u8(r.u8()?)?,
+                model: r.u64()?,
+                pos: finite3(r.vec3()?),
+                heading: finite(r.f32()?),
+                local_id: r.var()? as u32,
+            },
+            10 => ServerMsg::EntityDeleted { net_id: r.var()? as u32 },
+            11 => ServerMsg::EntityOwner { net_id: r.var()? as u32, owner: r.u16()? },
+            12 => ServerMsg::EntityStates(read_states(&mut r)?),
+            13 => ServerMsg::ChatLine { author: r.str()?, text: r.str()?, rgb: r.u32()? },
+            14 => ServerMsg::ResourceStart(ResourceInfo::read(&mut r)?),
+            15 => ServerMsg::ResourceStop { name: r.str()? },
+            16 => ServerMsg::Kick { reason: r.str()? },
+            t => return Err(DecodeError::BadTag("server message", u64::from(t))),
+        };
+        r.finish()?;
+        Ok(m)
+    }
+}

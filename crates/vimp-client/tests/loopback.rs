@@ -1,0 +1,226 @@
+//! One server and simulated clients over real UDP on 127.0.0.1: the join handshake with a
+//! resource download and hash check, player sync and interpolation onto stub peds, vehicle
+//! registration, replicas and ownership, chat, state bags and disconnects.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use vimp_client::stub::StubGame;
+use vimp_client::{Client, ClientConfig, NoClientScripts, Phase};
+use vimp_proto::{BagId, EntityKind, FileInfo, ResourceInfo, Value, file_hash};
+use vimp_server::{Scripts, Server, ServerConfig, Shared};
+
+const PLAYER_MODEL: u64 = 0x6B13_B6B4_3F95_9856;
+const CAR: u64 = 0x4A10_7770_FE63_D53A;
+
+/// Serves one client resource; `lie` makes the listed hash wrong (a mismatch).
+struct OneResource {
+    data: Vec<u8>,
+    lie: bool,
+}
+
+impl Scripts for OneResource {
+    fn client_resources(&self) -> Vec<ResourceInfo> {
+        let mut hash = file_hash(&self.data);
+        if self.lie {
+            hash[0] ^= 1;
+        }
+        vec![ResourceInfo { name: "demo".into(), files: vec![FileInfo { path: "client.lua".into(), size: self.data.len() as u32, hash }] }]
+    }
+    fn client_file(&self, resource: &str, path: &str) -> Option<Vec<u8>> {
+        (resource == "demo" && path == "client.lua").then(|| self.data.clone())
+    }
+}
+
+struct Rig {
+    server: Server,
+    clients: Vec<(Client, Rc<RefCell<StubGame>>)>,
+}
+
+impl Rig {
+    fn new(scripts: Box<dyn Scripts>, cfg: ServerConfig) -> Self {
+        let server = Server::new(ServerConfig { endpoint: "127.0.0.1:0".parse().unwrap(), ..cfg }, scripts).unwrap();
+        Self { server, clients: Vec::new() }
+    }
+
+    fn add(&mut self, name: &str, pos: [f32; 3], password: &str) -> usize {
+        let game = Rc::new(RefCell::new(StubGame::new(PLAYER_MODEL, pos)));
+        let cfg = ClientConfig { name: name.into(), password: password.into(), ..Default::default() };
+        let mut c = Client::new(cfg, game.clone(), Box::new(NoClientScripts));
+        c.connect(self.server.local_addr());
+        self.clients.push((c, game));
+        self.clients.len() - 1
+    }
+
+    fn step(&mut self) {
+        self.server.tick(Instant::now());
+        for (c, g) in &mut self.clients {
+            c.tick();
+            g.borrow_mut().step();
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    fn until(&mut self, what: &str, mut f: impl FnMut(&mut Self) -> bool) {
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(10) {
+            self.step();
+            if f(self) {
+                return;
+            }
+        }
+        let log = self.server.take_log();
+        panic!("timed out waiting for: {what}\nserver log: {log:#?}\nclient phases: {:?}", self.clients.iter().map(|c| c.0.phase.clone()).collect::<Vec<_>>());
+    }
+
+    fn run_for(&mut self, ms: u64) {
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_millis(ms) {
+            self.step();
+        }
+    }
+
+    fn c(&self, i: usize) -> &Client {
+        &self.clients[i].0
+    }
+    fn g(&self, i: usize) -> std::cell::RefMut<'_, StubGame> {
+        self.clients[i].1.borrow_mut()
+    }
+}
+
+fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+}
+
+#[test]
+fn two_players_meet_drive_and_leave() {
+    let mut rig = Rig::new(Box::new(OneResource { data: b"print('hi')".repeat(5000), lie: false }), ServerConfig::default());
+    let a = rig.add("Ann", [100.0, 200.0, 30.0], "");
+    let b = rig.add("Bob", [110.0, 200.0, 30.0], "");
+    rig.until("both joined (with a 55 KB resource download)", |r| r.c(a).phase == Phase::Ready && r.c(b).phase == Phase::Ready);
+    let (ida, idb) = (rig.c(a).me(), rig.c(b).me());
+    assert_ne!(ida, idb);
+    rig.until("each sees the other", |r| r.c(a).world.borrow().players.contains_key(&idb) && r.c(b).world.borrow().players.contains_key(&ida));
+    assert_eq!(rig.c(b).world.borrow().players[&ida].name, "Ann");
+
+    // Bob's game gets a ped for Ann, with her model, where she stands.
+    rig.until("Ann's ped at Bob's", |r| !r.c(b).remote_peds().is_empty());
+    let (_, ped) = rig.c(b).remote_peds()[0];
+    {
+        let g = rig.g(b);
+        let e = &g.entities[&ped];
+        assert_eq!(e.model, PLAYER_MODEL);
+        assert!(dist(e.pos, [100.0, 200.0, 30.0]) < 0.5, "{:?}", e.pos);
+    }
+
+    // Ann walks; Bob's copy follows, smoothly (driven, not only teleported).
+    for i in 0..60 {
+        let x = 100.0 + i as f32 * 0.25;
+        rig.g(a).walk([x, 200.0, 30.0], 1.0, [5.0, 0.0, 0.0]);
+        rig.run_for(10);
+    }
+    rig.until("Ann's copy caught up", |r| dist(r.g(b).entities[&ped].pos, [114.75, 200.0, 30.0]) < 0.6);
+    {
+        let g = rig.g(b);
+        let e = &g.entities[&ped];
+        assert!(e.drives > 10, "interpolated moves: {e:?}");
+        assert!((e.heading - 1.0).abs() < 0.01);
+    }
+
+    // Ann gets in a car and drives it: it becomes networked, owned by her; Bob gets a copy
+    // with Ann's ped in the driver's seat.
+    let car = {
+        let mut g = rig.g(a);
+        let car = g.make(EntityKind::Vehicle, CAR, [115.0, 200.0, 30.0], 0.0);
+        g.local_vehicle = Some(car);
+        car
+    };
+    rig.until("the car is networked", |r| r.c(a).entity_refs().iter().any(|(_, _, g)| *g == Some(car)));
+    let (net, owner, _) = rig.c(a).entity_refs()[0];
+    assert_eq!(owner, ida);
+    rig.until("Bob has a copy with Ann in it", |r| {
+        let refs = r.c(b).entity_refs();
+        let Some((_, _, Some(copy))) = refs.iter().find(|(id, _, _)| *id == net).copied() else { return false };
+        r.g(b).entities[&ped].vehicle == Some((copy, -1))
+    });
+    for i in 0..40 {
+        rig.g(a).walk([115.0 + i as f32, 200.0, 30.0], 0.5, [20.0, 0.0, 0.0]);
+        rig.run_for(10);
+    }
+    let copy = rig.c(b).entity_refs().iter().find(|(id, _, _)| *id == net).and_then(|e| e.2).unwrap();
+    rig.until("the copy follows", |r| dist(r.g(b).entities[&copy].pos, [154.0, 200.0, 30.0]) < 1.0);
+    assert_eq!(rig.g(b).of_kind(EntityKind::Vehicle).len(), 1, "one copy, not one a tick");
+
+    // Chat goes to everyone.
+    rig.clients[b].0.chat("hello there");
+    rig.until("Ann sees Bob's line", |r| r.g(a).hud.as_deref().is_some_and(|h| h.contains("hello there") && h.contains("Bob:")));
+
+    // State bags: Bob's own bag replicates; someone else's is refused by the server.
+    rig.c(b).world.borrow_mut().bag_set(BagId::Player(idb), "job", Value::str("taxi"), true);
+    rig.c(b).world.borrow_mut().bag_set(BagId::Player(ida), "job", Value::str("hacked"), true);
+    rig.until("Ann sees Bob's job", |r| r.c(a).world.borrow().bag_get(BagId::Player(idb), "job") == Some(&Value::str("taxi")));
+    rig.run_for(100);
+    assert_eq!(rig.c(a).world.borrow().bag_get(BagId::Player(ida), "job"), None);
+    {
+        let w = rig.server.world.borrow();
+        assert!(w.bag_get(BagId::Player(ida), "job").is_none());
+    }
+
+    // A server-made entity goes to the nearest player and appears in both games.
+    let crate_net = rig.server.create_entity(EntityKind::Object, 0x1234, [150.0, 200.0, 30.0], 0.0);
+    rig.until("the object's owner is set and both have it", |r| {
+        let ok = |i: usize| r.c(i).entity_refs().iter().any(|(id, o, g)| *id == crate_net && *o != vimp_proto::SERVER_ID && g.is_some());
+        ok(a) && ok(b)
+    });
+
+    // Ann leaves: her ped goes from Bob's game; her car (Bob is near) becomes Bob's.
+    rig.clients[a].0.disconnect("bye");
+    rig.until("Bob saw Ann leave", |r| r.c(b).remote_peds().is_empty() && !r.c(b).world.borrow().players.contains_key(&ida));
+    assert!(!rig.g(b).entities.contains_key(&ped), "the ped was deleted");
+    rig.until("the car is Bob's now", |r| r.c(b).entity_refs().iter().any(|(id, o, _)| *id == net && *o == idb));
+    assert!(rig.g(a).of_kind(EntityKind::Object).is_empty(), "Ann's copies were removed when she left");
+}
+
+#[test]
+fn hash_mismatch_password_and_full_server_are_refused() {
+    let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: true }), ServerConfig::default());
+    let a = rig.add("Ann", [0.0; 3], "");
+    rig.until("refused", |r| matches!(&r.c(a).phase, Phase::Failed(w) if w.contains("hash")));
+
+    let mut rig = Rig::new(Box::new(OneResource { data: Vec::new(), lie: false }), ServerConfig { password: "pw".into(), max_clients: 1, ..Default::default() });
+    let a = rig.add("Ann", [0.0; 3], "nope");
+    rig.until("wrong password", |r| matches!(&r.c(a).phase, Phase::Failed(w) if w.contains("wrong password")));
+    let b = rig.add("Bob", [0.0; 3], "pw");
+    rig.until("Bob in (an empty file downloads too)", |r| r.c(b).phase == Phase::Ready);
+    let c = rig.add("Cat", [0.0; 3], "pw");
+    rig.until("full", |r| matches!(&r.c(c).phase, Phase::Failed(w) if w.contains("full")));
+}
+
+#[test]
+fn listen_server_getinfo_and_rcon() {
+    let mut rig = Rig::new(Box::new(OneResource { data: Vec::new(), lie: false }), ServerConfig { hostname: "test box".into(), ..Default::default() });
+    rig.server.rcon_password = "letmein".into();
+    let mut probe = vimp_net::Host::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = rig.server.local_addr();
+    probe.send_oob(addr, b"getinfo abc");
+    probe.send_oob(addr, b"rcon letmein status");
+    probe.send_oob(addr, b"rcon wrong status");
+    let mut replies = Vec::new();
+    let t = Instant::now();
+    while replies.len() < 3 && t.elapsed() < Duration::from_secs(5) {
+        rig.step();
+        probe.update(Instant::now());
+        while let Some(e) = probe.poll() {
+            if let vimp_net::Event::Oob(_, d) = e {
+                replies.push(String::from_utf8_lossy(&d).into_owned());
+            }
+        }
+    }
+    assert!(replies.iter().any(|r| r.starts_with("infoResponse") && r.contains("test box") && r.contains("\\challenge\\abc")), "{replies:?}");
+    assert!(replies.iter().any(|r| r.starts_with("print test box - 0 / 32 players")), "{replies:?}");
+    assert!(replies.iter().any(|r| r == "print Invalid password."), "{replies:?}");
+}
+
+#[allow(dead_code)]
+fn _shared_is_rc(_: &Shared) {}

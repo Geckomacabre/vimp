@@ -1,0 +1,16 @@
+[package]
+name = "vimp-server"
+description = "vimp server: players, entities, state bags, resources; listen or dedicated"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+vimp-proto.workspace = true
+vimp-net.workspace = true
+vimp-script.workspace = true
+
+[[bin]]
+name = "vimp-server"
+path = "src/main.rs"

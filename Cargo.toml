@@ -1,0 +1,25 @@
+[workspace]
+resolver = "3"
+members = ["crates/vimp-proto", "crates/vimp-net", "crates/vimp-script", "crates/vimp-server", "crates/vimp-client"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace.dependencies]
+vimp-proto = { path = "crates/vimp-proto" }
+vimp-net = { path = "crates/vimp-net" }
+vimp-script = { path = "crates/vimp-script" }
+vimp-server = { path = "crates/vimp-server" }
+vimp-client = { path = "crates/vimp-client" }
+mlua = { version = "0.11", features = ["lua54", "vendored"] }
+sha2 = "0.10"
+serde_json = "1"
+
+# Unwinding stays on: every FFI entry and thread in vimp.asi catches panics, so a bug
+# in vimp stops vimp (logged), not the game.
+[profile.release]
+opt-level = 3
+debug = 1

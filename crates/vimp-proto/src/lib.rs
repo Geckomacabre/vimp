@@ -1,0 +1,212 @@
+//! vimp's wire protocol: the messages a vimp client and server exchange, the MessagePack
+//! values net events and state bags carry, model keys and join codes.
+//!
+//! Pure data and pure functions; no I/O. Every decoder is total: hostile bytes give an
+//! error, never a panic (see the fuzz test at the bottom).
+
+pub mod codec;
+pub mod joincode;
+pub mod model;
+pub mod msg;
+pub mod value;
+
+pub use codec::DecodeError;
+pub use msg::{
+    BagId, ClientMsg, EntityKind, EntityState, FileInfo, PROTOCOL_VERSION, PlayerState, ResourceInfo, SERVER_ID, ServerMsg,
+    file_hash, flags, manifest_hash,
+};
+pub use value::Value;
+
+#[cfg(test)]
+mod fuzz {
+    use super::*;
+
+    /// xorshift64*: deterministic, no dependency.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n.max(1)
+        }
+        fn f(&mut self) -> f32 {
+            (self.below(2_000_000) as f32 - 1_000_000.0) / 100.0
+        }
+        fn s(&mut self) -> String {
+            let n = self.below(40) as usize;
+            (0..n).map(|_| char::from_u32(0x20 + self.below(0x2FF) as u32).unwrap_or('?')).collect()
+        }
+        fn v3(&mut self) -> [f32; 3] {
+            [self.f(), self.f(), self.f()]
+        }
+        fn value(&mut self, depth: u32) -> Value {
+            match self.below(if depth > 3 { 6 } else { 8 }) {
+                0 => Value::Nil,
+                1 => Value::Bool(self.below(2) == 1),
+                2 => Value::Int(self.next() as i64 >> self.below(64)),
+                3 => Value::Float(f64::from(self.f())),
+                4 => Value::Str(self.s()),
+                5 => Value::Bin((0..self.below(20)).map(|_| self.next() as u8).collect()),
+                6 => Value::Array((0..self.below(20)).map(|_| self.value(depth + 1)).collect()),
+                _ => Value::Map((0..self.below(20)).map(|_| (Value::Str(self.s()), self.value(depth + 1))).collect()),
+            }
+        }
+        fn state(&mut self) -> PlayerState {
+            PlayerState {
+                time_ms: self.next() as u32,
+                pos: self.v3(),
+                heading: self.f(),
+                vel: self.v3(),
+                speed: self.f(),
+                model: self.next(),
+                vehicle: self.next() as u32,
+                seat: self.next() as i8,
+                health: self.next() as u16,
+                flags: self.next() as u8,
+            }
+        }
+        fn es(&mut self) -> EntityState {
+            EntityState { time_ms: self.next() as u32, pos: self.v3(), rot: self.v3(), vel: self.v3() }
+        }
+        fn bag(&mut self) -> BagId {
+            match self.below(3) {
+                0 => BagId::Global,
+                1 => BagId::Player(self.next() as u16),
+                _ => BagId::Entity(self.next() as u32),
+            }
+        }
+        fn kind(&mut self) -> EntityKind {
+            [EntityKind::Ped, EntityKind::Vehicle, EntityKind::Object][self.below(3) as usize]
+        }
+        fn res(&mut self) -> ResourceInfo {
+            ResourceInfo {
+                name: self.s(),
+                files: (0..self.below(5)).map(|_| FileInfo { path: self.s(), size: self.next() as u32, hash: [self.next() as u8; 16] }).collect(),
+            }
+        }
+        fn client(&mut self) -> ClientMsg {
+            match self.below(12) {
+                0 => ClientMsg::Hello { proto: self.next() as u16, name: self.s(), build: self.s(), password: self.s() },
+                1 => ClientMsg::ResourcesReady { manifest: [self.next() as u8; 16] },
+                2 => ClientMsg::RequestFile { resource: self.s(), path: self.s() },
+                3 => ClientMsg::State(self.state()),
+                4 => ClientMsg::Event { name: self.s(), payload: self.value(0).to_msgpack() },
+                5 => ClientMsg::StateBag { bag: self.bag(), key: self.s(), value: self.value(0).to_msgpack(), replicated: self.below(2) == 0 },
+                6 => ClientMsg::EntityCreate { local_id: self.next() as u32, kind: self.kind(), model: self.next(), pos: self.v3(), heading: self.f() },
+                7 => ClientMsg::EntityDelete { net_id: self.next() as u32 },
+                8 => ClientMsg::EntityStates((0..self.below(10)).map(|_| (self.next() as u32, self.es())).collect()),
+                9 => ClientMsg::Command { line: self.s() },
+                10 => ClientMsg::Chat { text: self.s() },
+                _ => ClientMsg::Bye,
+            }
+        }
+        fn server(&mut self) -> ServerMsg {
+            match self.below(17) {
+                0 => ServerMsg::Welcome {
+                    proto: self.next() as u16,
+                    player_id: self.next() as u16,
+                    server_name: self.s(),
+                    max_clients: self.next() as u16,
+                    resources: (0..self.below(4)).map(|_| self.res()).collect(),
+                    manifest: [self.next() as u8; 16],
+                },
+                1 => ServerMsg::Reject { reason: self.s() },
+                2 => ServerMsg::FileChunk {
+                    resource: self.s(),
+                    path: self.s(),
+                    offset: self.next() as u32,
+                    total: self.next() as u32,
+                    data: (0..self.below(100)).map(|_| self.next() as u8).collect(),
+                },
+                3 => ServerMsg::Ready,
+                4 => ServerMsg::PlayerJoined { id: self.next() as u16, name: self.s() },
+                5 => ServerMsg::PlayerLeft { id: self.next() as u16, reason: self.s() },
+                6 => ServerMsg::Snapshot { time_ms: self.next() as u32, players: (0..self.below(8)).map(|_| (self.next() as u16, self.state())).collect() },
+                7 => ServerMsg::Event { name: self.s(), payload: self.value(0).to_msgpack(), source: self.next() as u16 },
+                8 => ServerMsg::StateBag { bag: self.bag(), key: self.s(), value: self.value(0).to_msgpack() },
+                9 => ServerMsg::EntityCreated {
+                    net_id: self.next() as u32,
+                    owner: self.next() as u16,
+                    kind: self.kind(),
+                    model: self.next(),
+                    pos: self.v3(),
+                    heading: self.f(),
+                    local_id: self.next() as u32,
+                },
+                10 => ServerMsg::EntityDeleted { net_id: self.next() as u32 },
+                11 => ServerMsg::EntityOwner { net_id: self.next() as u32, owner: self.next() as u16 },
+                12 => ServerMsg::EntityStates((0..self.below(10)).map(|_| (self.next() as u32, self.es())).collect()),
+                13 => ServerMsg::ChatLine { author: self.s(), text: self.s(), rgb: self.next() as u32 },
+                14 => ServerMsg::ResourceStart(self.res()),
+                15 => ServerMsg::ResourceStop { name: self.s() },
+                _ => ServerMsg::Kick { reason: self.s() },
+            }
+        }
+    }
+
+    #[test]
+    fn every_message_round_trips() {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        for _ in 0..20_000 {
+            let c = rng.client();
+            assert_eq!(ClientMsg::decode(&c.encode()).as_ref(), Ok(&c));
+            let s = rng.server();
+            assert_eq!(ServerMsg::decode(&s.encode()).as_ref(), Ok(&s));
+            let v = rng.value(0);
+            assert_eq!(Value::from_msgpack(&v.to_msgpack()).as_ref(), Ok(&v));
+        }
+    }
+
+    /// Random bytes, truncations and bit flips of valid messages: decoding never panics.
+    #[test]
+    fn decoders_survive_garbage() {
+        let mut rng = Rng(42);
+        for i in 0..50_000 {
+            let mut bytes = if i % 2 == 0 { rng.client().encode() } else { rng.server().encode() };
+            match rng.below(3) {
+                0 => bytes.truncate(rng.below(bytes.len() as u64 + 1) as usize),
+                1 => {
+                    for _ in 0..1 + rng.below(4) {
+                        let at = rng.below(bytes.len() as u64) as usize;
+                        if let Some(b) = bytes.get_mut(at) {
+                            *b ^= 1 << rng.below(8);
+                        }
+                    }
+                }
+                _ => bytes = (0..rng.below(64)).map(|_| rng.next() as u8).collect(),
+            }
+            let _ = ClientMsg::decode(&bytes);
+            let _ = ServerMsg::decode(&bytes);
+            let _ = Value::from_msgpack(&bytes);
+        }
+    }
+
+    #[test]
+    fn non_finite_floats_are_zeroed() {
+        let s = PlayerState { pos: [f32::NAN, 1.0, f32::INFINITY], ..Default::default() };
+        let ClientMsg::State(back) = ClientMsg::decode(&ClientMsg::State(s).encode()).unwrap() else { panic!() };
+        assert_eq!(back.pos, [0.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn bag_names() {
+        for b in [BagId::Global, BagId::Player(3), BagId::Entity(77)] {
+            assert_eq!(BagId::parse(&b.name()), Some(b));
+        }
+        assert_eq!(BagId::parse("player:x"), None);
+        assert_eq!(BagId::parse("thing:1"), None);
+    }
+
+    #[test]
+    fn manifest_hash_depends_on_every_file() {
+        let a = vec![ResourceInfo { name: "chat".into(), files: vec![FileInfo { path: "c.lua".into(), size: 3, hash: file_hash(b"abc") }] }];
+        let mut b = a.clone();
+        b[0].files[0].hash = file_hash(b"abd");
+        assert_ne!(manifest_hash(&a), manifest_hash(&b));
+        assert_eq!(manifest_hash(&a), manifest_hash(&a.clone()));
+    }
+}

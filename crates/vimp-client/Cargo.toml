@@ -1,0 +1,15 @@
+[package]
+name = "vimp-client"
+description = "vimp client core: connection, resources, remote players and entities, UI; the game behind a trait"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+vimp-proto.workspace = true
+vimp-net.workspace = true
+vimp-script.workspace = true
+
+[dev-dependencies]
+vimp-server.workspace = true

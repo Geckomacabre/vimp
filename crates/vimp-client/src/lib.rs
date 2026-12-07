@@ -1,0 +1,15 @@
+//! vimp's client core, independent of the game: vimp.asi wraps it around Script Hook VI;
+//! tests drive it with [`stub::StubGame`].
+
+pub mod client;
+pub mod game;
+pub mod interp;
+pub mod scripted;
+pub mod stub;
+pub mod ui;
+pub mod world;
+
+pub use client::{CShared, Client, ClientConfig, ClientScripts, LoadedResource, NoClientScripts, Phase, SharedGame};
+pub use scripted::{ClientHost, ClientResources};
+pub use game::{Game, GameRef, LocalPlayer, LocalVehicle, SpawnStatus, Ticket};
+pub use world::{ClientWorld, ScriptRequest};

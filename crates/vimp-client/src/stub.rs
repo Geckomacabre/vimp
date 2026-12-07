@@ -1,0 +1,194 @@
+//! An in-memory game for tests and headless clients: entities are records, spawns finish a
+//! couple of ticks later (as GTA VI's script tasks do), natives answer from a small table.
+
+use std::collections::{BTreeMap, HashMap};
+
+use vimp_proto::{EntityKind, EntityState, PlayerState};
+
+use crate::game::{Game, GameRef, LocalPlayer, LocalVehicle, SpawnStatus, Ticket};
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StubEntity {
+    pub kind: EntityKind,
+    pub model: u64,
+    pub pos: [f32; 3],
+    pub heading: f32,
+    pub rot: [f32; 3],
+    pub vel: [f32; 3],
+    pub vehicle: Option<(GameRef, i8)>,
+    pub snaps: u32,
+    pub drives: u32,
+}
+
+#[derive(Debug, Default)]
+pub struct StubGame {
+    pub entities: BTreeMap<GameRef, StubEntity>,
+    next: u64,
+    tickets: HashMap<Ticket, (u32, Option<GameRef>, EntityKind, u64, [f32; 3], f32)>,
+    next_ticket: Ticket,
+    /// Ticks a spawn takes.
+    pub spawn_ticks: u32,
+    pub fail_models: Vec<u64>,
+    pub player: Option<GameRef>,
+    pub local: PlayerState,
+    pub local_vehicle: Option<GameRef>,
+    pub menu: Option<String>,
+    pub hud: Option<String>,
+    pub holding: bool,
+    pub logs: Vec<String>,
+    /// Natives called: (hash, args).
+    pub calls: Vec<(u64, Vec<u64>)>,
+    /// Canned native answers by hash.
+    pub answers: HashMap<u64, [u64; 4]>,
+    pub teleports: Vec<([f32; 3], f32)>,
+}
+
+impl StubGame {
+    pub fn new(model: u64, pos: [f32; 3]) -> Self {
+        let mut g = Self { spawn_ticks: 2, ..Default::default() };
+        let r = g.make(EntityKind::Ped, model, pos, 0.0);
+        g.player = Some(r);
+        g.local = PlayerState { pos, model, health: 200, ..Default::default() };
+        g
+    }
+
+    pub fn make(&mut self, kind: EntityKind, model: u64, pos: [f32; 3], heading: f32) -> GameRef {
+        self.next += 1;
+        let r = [0x1000 + self.next, 0xABCD];
+        self.entities.insert(r, StubEntity { kind, model, pos, heading, rot: [0.0, 0.0, heading], vel: [0.0; 3], vehicle: None, snaps: 0, drives: 0 });
+        r
+    }
+
+    /// Moves the local player (and its vehicle).
+    pub fn walk(&mut self, pos: [f32; 3], heading: f32, vel: [f32; 3]) {
+        self.local.pos = pos;
+        self.local.heading = heading;
+        self.local.vel = vel;
+        self.local.speed = (vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]).sqrt();
+        if let Some(p) = self.player.and_then(|p| self.entities.get_mut(&p)) {
+            p.pos = pos;
+        }
+        if let Some(v) = self.local_vehicle.and_then(|v| self.entities.get_mut(&v)) {
+            v.pos = pos;
+            v.rot[2] = heading;
+            v.vel = vel;
+        }
+    }
+
+    /// Ticks spawns along; call once per client tick.
+    pub fn step(&mut self) {
+        let mut done = Vec::new();
+        for (t, s) in self.tickets.iter_mut() {
+            if s.1.is_none() {
+                if s.0 > 0 {
+                    s.0 -= 1;
+                }
+                if s.0 == 0 {
+                    done.push(*t);
+                }
+            }
+        }
+        for t in done {
+            let (_, _, kind, model, pos, heading) = self.tickets[&t];
+            if self.fail_models.contains(&model) {
+                self.tickets.get_mut(&t).expect("listed").1 = Some([0, 0]);
+                continue;
+            }
+            let r = self.make(kind, model, pos, heading);
+            self.tickets.get_mut(&t).expect("listed").1 = Some(r);
+        }
+    }
+
+    pub fn of_kind(&self, kind: EntityKind) -> Vec<(&GameRef, &StubEntity)> {
+        self.entities.iter().filter(|(r, e)| e.kind == kind && Some(**r) != self.player).collect()
+    }
+}
+
+impl Game for StubGame {
+    fn local_player(&mut self) -> Option<LocalPlayer> {
+        let ped = self.player?;
+        let vehicle = self.local_vehicle.and_then(|v| self.entities.get(&v).map(|e| LocalVehicle { entity: v, model: e.model, seat: -1 }));
+        Some(LocalPlayer { ped, state: self.local, vehicle })
+    }
+    fn spawn(&mut self, kind: EntityKind, model: u64, pos: [f32; 3], heading: f32) -> Ticket {
+        self.next_ticket += 1;
+        self.tickets.insert(self.next_ticket, (self.spawn_ticks, None, kind, model, pos, heading));
+        self.next_ticket
+    }
+    fn spawn_status(&mut self, ticket: Ticket) -> SpawnStatus {
+        match self.tickets.get(&ticket) {
+            None => SpawnStatus::Failed("no such ticket".into()),
+            Some((_, None, ..)) => SpawnStatus::Pending,
+            Some((_, Some([0, 0]), ..)) => SpawnStatus::Failed("model refused".into()),
+            Some((_, Some(r), ..)) => SpawnStatus::Done(*r),
+        }
+    }
+    fn delete(&mut self, entity: GameRef) {
+        self.entities.remove(&entity);
+    }
+    fn exists(&mut self, entity: GameRef) -> bool {
+        self.entities.contains_key(&entity)
+    }
+    fn entity_pos(&mut self, entity: GameRef) -> Option<[f32; 3]> {
+        self.entities.get(&entity).map(|e| e.pos)
+    }
+    fn drive_ped(&mut self, ped: GameRef, target: &PlayerState, snap: bool) {
+        if let Some(e) = self.entities.get_mut(&ped) {
+            // The stub "walks" exactly to the target.
+            e.pos = target.pos;
+            e.heading = target.heading;
+            e.vel = target.vel;
+            if snap {
+                e.snaps += 1;
+            } else {
+                e.drives += 1;
+            }
+        }
+    }
+    fn seat_ped(&mut self, ped: GameRef, vehicle: Option<GameRef>, seat: i8) {
+        if let Some(e) = self.entities.get_mut(&ped) {
+            e.vehicle = vehicle.map(|v| (v, seat));
+        }
+    }
+    fn entity_state(&mut self, entity: GameRef) -> Option<EntityState> {
+        self.entities.get(&entity).map(|e| EntityState { time_ms: 0, pos: e.pos, rot: e.rot, vel: e.vel })
+    }
+    fn drive_entity(&mut self, entity: GameRef, target: &EntityState, snap: bool) {
+        if let Some(e) = self.entities.get_mut(&entity) {
+            e.pos = target.pos;
+            e.rot = target.rot;
+            e.vel = target.vel;
+            if snap {
+                e.snaps += 1;
+            } else {
+                e.drives += 1;
+            }
+        }
+    }
+    fn teleport_local(&mut self, pos: [f32; 3], heading: f32) {
+        self.teleports.push((pos, heading));
+        self.local.pos = pos;
+        if !heading.is_nan() {
+            self.local.heading = heading;
+        }
+    }
+    fn show_menu(&mut self, text: Option<&str>) {
+        self.menu = text.map(str::to_string);
+    }
+    fn show_hud(&mut self, text: Option<&str>) {
+        self.hud = text.map(str::to_string);
+    }
+    fn hold_input(&mut self, on: bool) {
+        self.holding = on;
+    }
+    fn invoke(&mut self, hash: u64, args: &[u64]) -> [u64; 4] {
+        self.calls.push((hash, args.to_vec()));
+        self.answers.get(&hash).copied().unwrap_or([0; 4])
+    }
+    fn native_exists(&mut self, hash: u64) -> bool {
+        self.answers.contains_key(&hash)
+    }
+    fn log(&mut self, line: &str) {
+        self.logs.push(line.to_string());
+    }
+}

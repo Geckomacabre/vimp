@@ -1,0 +1,1047 @@
+//! The client core: joins a server, downloads and checks its client resources, streams the
+//! local player, shows remote players and networked entities through the [`Game`] trait,
+//! and runs the UI. Client scripts plug in through [`ClientScripts`].
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::Instant;
+
+use vimp_net::{Channel, ConnId, Event, Host};
+use vimp_proto::joincode::{JoinTarget, parse_join};
+use vimp_proto::{
+    BagId, ClientMsg, EntityKind, EntityState, FileInfo, PROTOCOL_VERSION, PlayerState, ResourceInfo, SERVER_ID, ServerMsg,
+    Value, file_hash, flags, manifest_hash,
+};
+
+use crate::game::{Game, GameRef, SpawnStatus, Ticket, valid};
+use crate::interp::Buffer;
+use crate::ui::{Status, Ui, UiAction};
+use crate::world::{ClientWorld, EntityInfo, PlayerInfo, ScriptRequest};
+
+pub type CShared = Rc<RefCell<ClientWorld>>;
+pub type SharedGame = Rc<RefCell<dyn Game>>;
+
+/// A downloaded client resource: its files by path.
+#[derive(Debug, Clone)]
+pub struct LoadedResource {
+    pub name: String,
+    pub files: BTreeMap<String, Vec<u8>>,
+}
+
+/// The resource side of the client (vimp-script implements it).
+pub trait ClientScripts {
+    /// The server's resources, after the join handshake, in server order.
+    fn start(&mut self, _w: &CShared, _resources: Vec<LoadedResource>) {}
+    fn resource_started(&mut self, _w: &CShared, _r: LoadedResource) {}
+    fn resource_stopped(&mut self, _w: &CShared, _name: &str) {}
+    fn net_event(&mut self, _w: &CShared, _name: &str, _payload: &[u8], _source: u16) {}
+    /// Local game events the core raises (`playerJoined`, `onClientMapStart`...): a name and
+    /// arguments.
+    fn local_event(&mut self, _w: &CShared, _name: &str, _args: Vec<Value>) {}
+    fn tick(&mut self, _w: &CShared, _now_ms: u64) {}
+    /// A command typed in chat (without '/'); true if a client script handled it.
+    fn command(&mut self, _w: &CShared, _line: &str) -> bool {
+        false
+    }
+    fn stop_all(&mut self, _w: &CShared) {}
+    /// A key while a script page (NUI-lite) has focus; true if taken.
+    fn key(&mut self, _w: &CShared, _vk: u32, _down: bool, _shift: bool) -> bool {
+        false
+    }
+    /// The side panel a script page wants shown (NUI-lite), if any.
+    fn page(&mut self) -> Option<String> {
+        None
+    }
+    fn wants_focus(&self) -> bool {
+        false
+    }
+}
+
+pub struct NoClientScripts;
+impl ClientScripts for NoClientScripts {}
+
+#[derive(Debug, Clone)]
+pub struct ClientConfig {
+    pub name: String,
+    pub password: String,
+    pub default_port: u16,
+    /// Local player state and owned entities, per second.
+    pub send_rate: u32,
+    pub interp_delay_ms: i64,
+    /// Where downloaded files are kept by hash (None: memory only).
+    pub cache_dir: Option<PathBuf>,
+    /// The rendezvous service for room codes.
+    pub rendezvous: Option<SocketAddr>,
+    /// Remote peds further than this many metres from their target are teleported.
+    pub snap_distance: f32,
+}
+
+impl Default for ClientConfig {
+    fn default() -> Self {
+        Self {
+            name: "player".into(),
+            password: String::new(),
+            default_port: 30120,
+            send_rate: 20,
+            interp_delay_ms: 100,
+            cache_dir: None,
+            rendezvous: None,
+            snap_distance: 6.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Phase {
+    Idle,
+    LookingUp { code: String, since_ms: u64 },
+    Connecting,
+    Downloading,
+    Ready,
+    Failed(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Slot {
+    None,
+    Spawning { ticket: Ticket, model: u64 },
+    Live { entity: GameRef, model: u64, ours: bool },
+    /// Spawn failed; try again after this time.
+    Retry { at_ms: u64 },
+}
+
+struct Remote {
+    buf: Buffer<PlayerState>,
+    ped: Slot,
+    seated: Option<(u32, i8)>,
+    placed: bool,
+}
+
+struct NetEnt {
+    kind: EntityKind,
+    model: u64,
+    owner: u16,
+    slot: Slot,
+    buf: Buffer<EntityState>,
+    spawn_pos: [f32; 3],
+    heading: f32,
+    placed: bool,
+}
+
+struct Partial {
+    resource: String,
+    path: String,
+    info: FileInfo,
+    data: Vec<u8>,
+    done: bool,
+}
+
+pub struct Client {
+    pub cfg: ClientConfig,
+    pub game: SharedGame,
+    pub world: CShared,
+    pub ui: Ui,
+    scripts: Box<dyn ClientScripts>,
+    net: Option<Host>,
+    conn: ConnId,
+    pub phase: Phase,
+    server: Option<SocketAddr>,
+    started: Instant,
+    remotes: BTreeMap<u16, Remote>,
+    ents: BTreeMap<u32, NetEnt>,
+    /// EntityCreate sent: local id -> the game entity it is for.
+    pending_creates: HashMap<u32, GameRef>,
+    resources: Vec<ResourceInfo>,
+    manifest: [u8; 16],
+    downloads: Vec<Partial>,
+    last_send_ms: u64,
+    shown_menu: Option<String>,
+    shown_hud: Option<String>,
+    /// Status line for the menu.
+    pub status_line: String,
+    pub hosting: bool,
+    pub join_code: Option<String>,
+    rv_sent_ms: u64,
+    /// Script spawns waiting to exist: (ticket, kind, model, pos, heading, local id, networked).
+    script_spawns: Vec<(Ticket, EntityKind, u64, [f32; 3], f32, u32, bool)>,
+}
+
+impl Client {
+    pub fn new(cfg: ClientConfig, game: SharedGame, scripts: Box<dyn ClientScripts>) -> Self {
+        Self {
+            cfg,
+            game,
+            world: Rc::new(RefCell::new(ClientWorld::default())),
+            ui: Ui::default(),
+            scripts,
+            net: None,
+            conn: 0,
+            phase: Phase::Idle,
+            server: None,
+            started: Instant::now(),
+            remotes: BTreeMap::new(),
+            ents: BTreeMap::new(),
+            pending_creates: HashMap::new(),
+            resources: Vec::new(),
+            manifest: [0; 16],
+            downloads: Vec::new(),
+            last_send_ms: 0,
+            shown_menu: None,
+            shown_hud: None,
+            status_line: "not connected".into(),
+            hosting: false,
+            join_code: None,
+            rv_sent_ms: 0,
+            script_spawns: Vec::new(),
+        }
+    }
+
+    pub fn set_scripts(&mut self, scripts: Box<dyn ClientScripts>) {
+        self.scripts = scripts;
+    }
+
+    pub fn now_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+
+    pub fn player_id(&self) -> Option<u16> {
+        (self.phase == Phase::Ready).then(|| self.world.borrow().me)
+    }
+
+    fn log(&self, line: &str) {
+        self.game.borrow_mut().log(line);
+    }
+
+    fn set_status(&mut self, s: impl Into<String>) {
+        self.status_line = s.into();
+        let line = self.status_line.clone();
+        self.log(&format!("vimp: {line}"));
+    }
+
+    /// Joins what the user typed: `ip:port`, an IP, an address code or a room code.
+    pub fn join(&mut self, text: &str) {
+        match parse_join(text, self.cfg.default_port) {
+            Some(JoinTarget::Addr(a)) => self.connect(a),
+            Some(JoinTarget::Room(code)) => {
+                let Some(rv) = self.cfg.rendezvous else {
+                    self.fail("room codes need a rendezvous service (rendezvous= in vimp.ini)");
+                    return;
+                };
+                self.disconnect("joining another server");
+                match Host::client("0.0.0.0:0".parse().expect("constant")) {
+                    Ok(mut h) => {
+                        h.send_oob(rv, format!("rv lookup {code}").as_bytes());
+                        self.net = Some(h);
+                        let now = self.now_ms();
+                        self.rv_sent_ms = now;
+                        self.set_status(format!("looking up room {code}..."));
+                        self.phase = Phase::LookingUp { code, since_ms: now };
+                    }
+                    Err(e) => self.fail(&format!("no socket: {e}")),
+                }
+            }
+            None => self.fail(&format!("not an address or code: {text}")),
+        }
+    }
+
+    pub fn connect(&mut self, addr: SocketAddr) {
+        self.disconnect("joining another server");
+        let bind = if addr.ip().is_loopback() { "127.0.0.1:0" } else { "0.0.0.0:0" };
+        match Host::client(bind.parse().expect("constant")) {
+            Ok(mut h) => {
+                self.conn = h.connect(addr, Instant::now());
+                self.net = Some(h);
+                self.server = Some(addr);
+                self.phase = Phase::Connecting;
+                self.set_status(format!("connecting to {addr}..."));
+            }
+            Err(e) => self.fail(&format!("no socket: {e}")),
+        }
+    }
+
+    fn connect_with(&mut self, mut h: Host, addr: SocketAddr) {
+        for _ in 0..5 {
+            h.send_punch(addr);
+        }
+        self.conn = h.connect(addr, Instant::now());
+        self.net = Some(h);
+        self.server = Some(addr);
+        self.phase = Phase::Connecting;
+        self.set_status(format!("connecting to {addr}..."));
+    }
+
+    fn fail(&mut self, why: &str) {
+        self.set_status(why.to_string());
+        self.phase = Phase::Failed(why.to_string());
+    }
+
+    /// Leaves the server: scripts stop, replicas go.
+    pub fn disconnect(&mut self, reason: &str) {
+        if let Some(mut h) = self.net.take() {
+            if h.is_connected(self.conn) {
+                h.send(self.conn, Channel::Reliable, &ClientMsg::Bye.encode());
+                h.flush(Instant::now());
+                h.disconnect(self.conn, reason);
+            }
+        }
+        self.teardown();
+        if self.phase != Phase::Idle {
+            self.set_status(format!("disconnected ({reason})"));
+        }
+        self.phase = Phase::Idle;
+    }
+
+    fn teardown(&mut self) {
+        if self.phase == Phase::Ready {
+            self.scripts.stop_all(&self.world);
+        }
+        let mut doomed = Vec::new();
+        for r in self.remotes.values() {
+            if let Slot::Live { entity, ours: true, .. } = r.ped {
+                doomed.push(entity);
+            }
+        }
+        for e in self.ents.values() {
+            if let Slot::Live { entity, ours: true, .. } = e.slot {
+                doomed.push(entity);
+            }
+        }
+        {
+            let mut g = self.game.borrow_mut();
+            for d in &doomed {
+                g.delete(*d);
+            }
+        }
+        self.remotes.clear();
+        self.ents.clear();
+        self.pending_creates.clear();
+        self.downloads.clear();
+        let mut w = self.world.borrow_mut();
+        let log = std::mem::take(&mut w.log);
+        *w = ClientWorld { log, ..Default::default() };
+    }
+
+    fn send(&mut self, ch: Channel, m: &ClientMsg) {
+        if let Some(h) = self.net.as_mut() {
+            h.send(self.conn, ch, &m.encode());
+        }
+    }
+
+    /// A key change from the game.
+    pub fn key(&mut self, vk: u32, down: bool, shift: bool) -> Option<UiAction> {
+        if self.scripts.wants_focus() && self.scripts.key(&self.world, vk, down, shift) {
+            return None;
+        }
+        let action = self.ui.key(vk, down, shift)?;
+        match &action {
+            UiAction::Join(text) => {
+                let t = text.clone();
+                self.join(&t);
+            }
+            UiAction::Disconnect => self.disconnect("left"),
+            UiAction::Chat(text) => self.chat(text),
+            // Host / StopHosting are the embedder's (vimp.asi starts the server).
+            UiAction::Host | UiAction::StopHosting => return Some(action),
+        }
+        Some(action)
+    }
+
+    /// What the user typed in chat: `/command` (client commands first) or a message.
+    pub fn chat(&mut self, text: &str) {
+        if self.phase != Phase::Ready {
+            let now = self.now_ms();
+            self.ui.add_chat("vimp", "not connected (F7 opens the menu)", 0xFF8080, now);
+            return;
+        }
+        if let Some(cmd) = text.strip_prefix('/') {
+            if self.scripts.command(&self.world, cmd) {
+                return;
+            }
+            self.send(Channel::Reliable, &ClientMsg::Command { line: cmd.to_string() });
+        } else {
+            self.send(Channel::Reliable, &ClientMsg::Chat { text: text.to_string() });
+        }
+    }
+
+    /// One client frame (call once per game tick).
+    pub fn tick(&mut self) {
+        let now_ms = self.now_ms();
+        self.world.borrow_mut().now_ms = now_ms;
+        self.pump(now_ms);
+        if self.phase == Phase::Ready {
+            self.local(now_ms);
+            self.scripts.tick(&self.world, now_ms);
+            self.requests();
+            self.remote_players(now_ms);
+            self.net_entities(now_ms);
+            let out = std::mem::take(&mut self.world.borrow_mut().out);
+            for m in out {
+                let ch = match m {
+                    ClientMsg::EntityStates(_) => Channel::Unreliable,
+                    _ => Channel::Reliable,
+                };
+                self.send(ch, &m);
+            }
+        }
+        let chat = std::mem::take(&mut self.world.borrow_mut().chat);
+        for (a, t, rgb) in chat {
+            self.ui.add_chat(&a, &t, rgb, now_ms);
+        }
+        let log = std::mem::take(&mut self.world.borrow_mut().log);
+        for l in log {
+            self.log(&l);
+        }
+        self.draw(now_ms);
+        if let Some(h) = self.net.as_mut() {
+            h.flush(Instant::now());
+        }
+    }
+
+    fn pump(&mut self, now_ms: u64) {
+        let Some(mut h) = self.net.take() else { return };
+        h.update(Instant::now());
+        let mut msgs = Vec::new();
+        let mut dropped = None;
+        let mut connected = false;
+        let mut oob = Vec::new();
+        while let Some(ev) = h.poll() {
+            match ev {
+                Event::Connected(..) => connected = true,
+                Event::Disconnected(_, r) => dropped = Some(r),
+                Event::Message(_, _, data) => msgs.push(data),
+                Event::Oob(from, data) => oob.push((from, data)),
+            }
+        }
+        self.net = Some(h);
+        for (from, data) in oob {
+            self.on_oob(from, &data);
+        }
+        if let Phase::LookingUp { code, since_ms } = &self.phase
+            && now_ms.saturating_sub(*since_ms) > 8000
+        {
+            let c = code.clone();
+            self.net = None;
+            self.fail(&format!("room {c}: no answer from the rendezvous service"));
+            return;
+        }
+        if connected {
+            let hello = ClientMsg::Hello {
+                proto: PROTOCOL_VERSION,
+                name: self.cfg.name.clone(),
+                build: "b99f876b74d4a77f".into(),
+                password: self.cfg.password.clone(),
+            };
+            self.send(Channel::Reliable, &hello);
+            self.set_status("connected; joining...");
+        }
+        for data in msgs {
+            match ServerMsg::decode(&data) {
+                Ok(m) => self.on_message(m, now_ms),
+                Err(e) => self.log(&format!("vimp: bad message from the server: {e}")),
+            }
+            if self.net.is_none() {
+                return;
+            }
+        }
+        if let Some(r) = dropped {
+            self.net = None;
+            self.teardown();
+            self.fail(&format!("connection lost: {r}"));
+        }
+    }
+
+    fn on_oob(&mut self, _from: SocketAddr, data: &[u8]) {
+        let text = String::from_utf8_lossy(data);
+        let Phase::LookingUp { code, .. } = &self.phase else { return };
+        let code = code.clone();
+        match vimp_net::punch::parse_reply(&text) {
+            Some(vimp_net::punch::RvReply::Found { host, .. }) => {
+                if let Some(h) = self.net.take() {
+                    self.connect_with(h, host);
+                }
+            }
+            Some(vimp_net::punch::RvReply::Unknown { .. }) => {
+                self.net = None;
+                self.fail(&format!("room {code} not found"));
+            }
+            _ => {}
+        }
+    }
+
+    fn on_message(&mut self, m: ServerMsg, now_ms: u64) {
+        match m {
+            ServerMsg::Welcome { proto, player_id, server_name, resources, manifest, .. } => {
+                if proto != PROTOCOL_VERSION {
+                    self.disconnect("protocol mismatch");
+                    return;
+                }
+                {
+                    let mut w = self.world.borrow_mut();
+                    w.me = player_id;
+                    w.server_name = server_name.clone();
+                    w.players.insert(player_id, PlayerInfo { name: self.cfg.name.clone(), ..Default::default() });
+                }
+                self.resources = resources;
+                self.manifest = manifest;
+                self.phase = Phase::Downloading;
+                self.set_status(format!("joining {server_name} as player {player_id}: resources..."));
+                self.start_downloads();
+            }
+            ServerMsg::Reject { reason } | ServerMsg::Kick { reason } => {
+                self.net = None;
+                self.teardown();
+                self.fail(&format!("refused: {reason}"));
+                let now = self.now_ms();
+                self.ui.add_chat("vimp", &format!("refused: {reason}"), 0xFF8080, now);
+            }
+            ServerMsg::FileChunk { resource, path, offset, total, data } => self.on_chunk(&resource, &path, offset, total, data),
+            ServerMsg::Ready => {
+                self.phase = Phase::Ready;
+                let name = self.world.borrow().server_name.clone();
+                self.set_status(format!("playing on {name}"));
+                let loaded = self.loaded_resources();
+                self.downloads.clear();
+                self.scripts.start(&self.world, loaded);
+            }
+            ServerMsg::PlayerJoined { id, name } => {
+                self.world.borrow_mut().players.insert(id, PlayerInfo { name: name.clone(), ..Default::default() });
+                self.remotes.insert(id, Remote { buf: Buffer::new(self.cfg.interp_delay_ms), ped: Slot::None, seated: None, placed: false });
+                if self.phase == Phase::Ready {
+                    self.ui.add_chat("vimp", &format!("{name} joined"), 0xA0E0A0, now_ms);
+                }
+                self.scripts.local_event(&self.world, "vimp:playerJoined", vec![Value::Int(i64::from(id)), Value::str(name)]);
+            }
+            ServerMsg::PlayerLeft { id, reason } => {
+                let name = self.world.borrow_mut().players.remove(&id).map(|p| p.name).unwrap_or_default();
+                if let Some(r) = self.remotes.remove(&id)
+                    && let Slot::Live { entity, ours: true, .. } = r.ped
+                {
+                    self.game.borrow_mut().delete(entity);
+                    self.world.borrow_mut().handles.forget(entity);
+                }
+                self.world.borrow_mut().bags.remove(&BagId::Player(id));
+                self.ui.add_chat("vimp", &format!("{name} left ({reason})"), 0xA0A0A0, now_ms);
+                self.scripts.local_event(&self.world, "vimp:playerLeft", vec![Value::Int(i64::from(id)), Value::str(reason)]);
+            }
+            ServerMsg::Snapshot { players, .. } => {
+                let mut w = self.world.borrow_mut();
+                for (id, s) in players {
+                    if let Some(r) = self.remotes.get_mut(&id) {
+                        r.buf.push(s, now_ms);
+                    }
+                    if let Some(p) = w.players.get_mut(&id) {
+                        p.state = Some(s);
+                    }
+                }
+            }
+            // The server's own requests (SetEntityCoords on a player's ped, ...).
+            ServerMsg::Event { name, payload, .. } if name == "__vimp:teleport" => {
+                if let Ok(Value::Array(a)) = Value::from_msgpack(&payload) {
+                    let f = |i: usize| a.get(i).and_then(Value::as_f64).unwrap_or(0.0) as f32;
+                    let heading = a.get(3).and_then(Value::as_f64).map_or(f32::NAN, |h| h as f32);
+                    self.world.borrow_mut().requests.push(ScriptRequest::Teleport { pos: [f(0), f(1), f(2)], heading });
+                }
+            }
+            ServerMsg::Event { name, payload, source } => self.scripts.net_event(&self.world, &name, &payload, source),
+            ServerMsg::StateBag { bag, key, value } => {
+                if let Ok(v) = Value::from_msgpack(&value) {
+                    self.world.borrow_mut().bag_received(bag, &key, v);
+                }
+            }
+            ServerMsg::EntityCreated { net_id, owner, kind, model, pos, heading, local_id } => {
+                let me = self.world.borrow().me;
+                let mut slot = Slot::None;
+                if local_id != 0 && owner == me
+                    && let Some(r) = self.pending_creates.remove(&local_id)
+                {
+                    // Ours already: the entity the request was for (a script's spawn is ours to delete).
+                    slot = Slot::Live { entity: r, model, ours: false };
+                }
+                self.ents.insert(
+                    net_id,
+                    NetEnt { kind, model, owner, slot: slot.clone(), buf: Buffer::new(self.cfg.interp_delay_ms), spawn_pos: pos, heading, placed: false },
+                );
+                let game = if let Slot::Live { entity, .. } = slot { Some(entity) } else { None };
+                self.world.borrow_mut().entities.insert(net_id, EntityInfo { kind, model, owner, game });
+            }
+            ServerMsg::EntityDeleted { net_id } => {
+                if let Some(e) = self.ents.remove(&net_id)
+                    && let Slot::Live { entity, .. } = e.slot
+                {
+                    // Not the vehicle we sit in, even if the server lets it go.
+                    let mine = self.world.borrow().local.and_then(|l| l.vehicle).is_some_and(|v| v.entity == entity);
+                    if !mine {
+                        self.game.borrow_mut().delete(entity);
+                    }
+                    self.world.borrow_mut().handles.forget(entity);
+                }
+                self.world.borrow_mut().entities.remove(&net_id);
+                self.world.borrow_mut().bags.remove(&BagId::Entity(net_id));
+            }
+            ServerMsg::EntityOwner { net_id, owner } => {
+                if let Some(e) = self.ents.get_mut(&net_id) {
+                    e.owner = owner;
+                    // Fresh samples from the new owner only.
+                    e.buf = Buffer::new(self.cfg.interp_delay_ms);
+                }
+                if let Some(e) = self.world.borrow_mut().entities.get_mut(&net_id) {
+                    e.owner = owner;
+                }
+            }
+            ServerMsg::EntityStates(states) => {
+                for (id, s) in states {
+                    if let Some(e) = self.ents.get_mut(&id) {
+                        e.buf.push(s, now_ms);
+                    }
+                }
+            }
+            ServerMsg::ChatLine { author, text, rgb } => self.ui.add_chat(&author, &text, rgb, now_ms),
+            ServerMsg::ResourceStart(info) => {
+                if self.phase == Phase::Ready {
+                    // Fetched like at join; started when complete.
+                    self.resources.retain(|r| r.name != info.name);
+                    self.resources.push(info.clone());
+                    self.request_files(&info);
+                }
+            }
+            ServerMsg::ResourceStop { name } => {
+                self.resources.retain(|r| r.name != name);
+                self.scripts.resource_stopped(&self.world, &name);
+            }
+        }
+    }
+
+    // ---- downloads
+
+    fn cache_path(&self, hash: &[u8; 16]) -> Option<PathBuf> {
+        let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+        self.cfg.cache_dir.as_ref().map(|d| d.join(hex))
+    }
+
+    fn start_downloads(&mut self) {
+        self.downloads.clear();
+        let list = self.resources.clone();
+        for r in &list {
+            self.request_files(r);
+        }
+        self.check_downloads();
+    }
+
+    fn request_files(&mut self, r: &ResourceInfo) {
+        for f in &r.files {
+            let cached = self.cache_path(&f.hash).and_then(|p| std::fs::read(p).ok()).filter(|d| file_hash(d) == f.hash);
+            let done = cached.is_some();
+            self.downloads.retain(|d| !(d.resource == r.name && d.path == f.path));
+            self.downloads.push(Partial { resource: r.name.clone(), path: f.path.clone(), info: f.clone(), data: cached.unwrap_or_default(), done });
+            if !done {
+                self.send(Channel::Reliable, &ClientMsg::RequestFile { resource: r.name.clone(), path: f.path.clone() });
+            }
+        }
+        if self.phase == Phase::Ready {
+            self.check_downloads();
+        }
+    }
+
+    fn on_chunk(&mut self, resource: &str, path: &str, offset: u32, total: u32, data: Vec<u8>) {
+        let Some(i) = self.downloads.iter().position(|d| d.resource == resource && d.path == path && !d.done) else { return };
+        if total == 0 && data.is_empty() && self.downloads[i].info.size != 0 {
+            self.disconnect("download failed");
+            self.fail(&format!("the server could not send {resource}/{path}"));
+            return;
+        }
+        let d = &mut self.downloads[i];
+        if offset as usize != d.data.len() || total != d.info.size {
+            d.data.clear();
+            return;
+        }
+        d.data.extend_from_slice(&data);
+        if d.data.len() >= total as usize {
+            d.done = true;
+            if file_hash(&d.data) != d.info.hash {
+                let what = format!("{resource}/{path}");
+                self.disconnect("download failed");
+                self.fail(&format!("{what} arrived damaged (hash)"));
+                return;
+            }
+            let hash = d.info.hash;
+            let data = d.data.clone();
+            if let Some(p) = self.cache_path(&hash) {
+                if let Some(dir) = p.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                let _ = std::fs::write(p, data);
+            }
+        }
+        self.check_downloads();
+    }
+
+    fn check_downloads(&mut self) {
+        if !self.downloads.iter().all(|d| d.done) {
+            let done = self.downloads.iter().filter(|d| d.done).count();
+            self.status_line = format!("downloading resources {done} / {}", self.downloads.len());
+            return;
+        }
+        if self.phase == Phase::Downloading {
+            // The hash over what we have, as we computed it.
+            let infos: Vec<ResourceInfo> = self
+                .resources
+                .iter()
+                .map(|r| ResourceInfo {
+                    name: r.name.clone(),
+                    files: r
+                        .files
+                        .iter()
+                        .map(|f| {
+                            let data = self.downloads.iter().find(|d| d.resource == r.name && d.path == f.path).map(|d| d.data.as_slice()).unwrap_or(&[]);
+                            FileInfo { path: f.path.clone(), size: data.len() as u32, hash: file_hash(data) }
+                        })
+                        .collect(),
+                })
+                .collect();
+            let manifest = manifest_hash(&infos);
+            self.send(Channel::Reliable, &ClientMsg::ResourcesReady { manifest });
+            self.set_status("resources ready; entering...");
+        } else if self.phase == Phase::Ready {
+            // A resource (re)started while playing.
+            let names: Vec<String> = self.downloads.iter().map(|d| d.resource.clone()).collect();
+            let mut started = Vec::new();
+            for n in names {
+                if started.contains(&n) {
+                    continue;
+                }
+                started.push(n.clone());
+                let r = self.loaded(&n);
+                self.scripts.resource_started(&self.world, r);
+            }
+            self.downloads.clear();
+        }
+    }
+
+    fn loaded(&self, name: &str) -> LoadedResource {
+        LoadedResource {
+            name: name.to_string(),
+            files: self.downloads.iter().filter(|d| d.resource == name).map(|d| (d.path.clone(), d.data.clone())).collect(),
+        }
+    }
+
+    fn loaded_resources(&self) -> Vec<LoadedResource> {
+        self.resources.iter().map(|r| self.loaded(&r.name)).collect()
+    }
+
+    // ---- the local player
+
+    fn local(&mut self, now_ms: u64) {
+        let local = self.game.borrow_mut().local_player();
+        let me = self.world.borrow().me;
+        self.world.borrow_mut().local = local;
+        let Some(local) = local else { return };
+        if let Some(p) = self.world.borrow_mut().players.get_mut(&me) {
+            p.ped = Some(local.ped);
+        }
+        let mut state = local.state;
+        state.vehicle = 0;
+        if let Some(v) = local.vehicle {
+            let known = self.world.borrow().net_id_of(v.entity);
+            match known {
+                Some(net) => {
+                    state.vehicle = net;
+                    state.seat = v.seat;
+                    state.flags |= flags::IN_VEHICLE;
+                }
+                None if v.seat == -1 && !self.pending_creates.values().any(|r| *r == v.entity) => {
+                    // A world vehicle we drive: networked from now on, owned by us.
+                    let local_id = {
+                        let mut w = self.world.borrow_mut();
+                        w.next_local_id = w.next_local_id.wrapping_add(1).max(1);
+                        w.next_local_id
+                    };
+                    self.pending_creates.insert(local_id, v.entity);
+                    let pos = local.state.pos;
+                    let msg = ClientMsg::EntityCreate { local_id, kind: EntityKind::Vehicle, model: v.model, pos, heading: local.state.heading };
+                    self.send(Channel::Reliable, &msg);
+                }
+                None => {}
+            }
+        }
+        let interval = 1000 / u64::from(self.cfg.send_rate.max(1));
+        if now_ms.saturating_sub(self.last_send_ms) < interval {
+            return;
+        }
+        self.last_send_ms = now_ms;
+        state.time_ms = now_ms as u32;
+        self.send(Channel::Sequenced, &ClientMsg::State(state));
+        // Entities we own.
+        let mut states = Vec::new();
+        {
+            let mut g = self.game.borrow_mut();
+            for (id, e) in &self.ents {
+                if e.owner != me {
+                    continue;
+                }
+                if let Slot::Live { entity, .. } = e.slot
+                    && let Some(mut s) = g.entity_state(entity)
+                {
+                    s.time_ms = now_ms as u32;
+                    states.push((*id, s));
+                }
+            }
+        }
+        for chunk in states.chunks(20) {
+            self.send(Channel::Unreliable, &ClientMsg::EntityStates(chunk.to_vec()));
+        }
+    }
+
+    fn requests(&mut self) {
+        let reqs = std::mem::take(&mut self.world.borrow_mut().requests);
+        for r in reqs {
+            match r {
+                ScriptRequest::Teleport { pos, heading } => self.game.borrow_mut().teleport_local(pos, heading),
+                ScriptRequest::Disconnect => self.disconnect("script"),
+                ScriptRequest::Create { kind, model, pos, heading, local_id, networked } => {
+                    // Spawned here first; registered when it exists (see net_entities).
+                    let ticket = self.game.borrow_mut().spawn(kind, model, pos, heading);
+                    self.script_spawns.push((ticket, kind, model, pos, heading, local_id, networked));
+                }
+                ScriptRequest::Delete { entity } => {
+                    let net = self.world.borrow().net_id_of(entity);
+                    if let Some(net_id) = net {
+                        let mine = self.ents.get(&net_id).is_some_and(|e| e.owner == self.world.borrow().me);
+                        if mine {
+                            self.send(Channel::Reliable, &ClientMsg::EntityDelete { net_id });
+                        }
+                        self.ents.remove(&net_id);
+                        self.world.borrow_mut().entities.remove(&net_id);
+                    }
+                    self.game.borrow_mut().delete(entity);
+                    self.world.borrow_mut().handles.forget(entity);
+                }
+            }
+        }
+        let mut still = Vec::new();
+        for (ticket, kind, model, pos, heading, local_id, networked) in std::mem::take(&mut self.script_spawns) {
+            let st = self.game.borrow_mut().spawn_status(ticket);
+            match st {
+                SpawnStatus::Pending => still.push((ticket, kind, model, pos, heading, local_id, networked)),
+                SpawnStatus::Done(r) if !networked => {
+                    let mut w = self.world.borrow_mut();
+                    if let Some(h) = w.pending_handles.remove(&local_id) {
+                        w.handles.bind(h, r);
+                    }
+                }
+                SpawnStatus::Done(r) => {
+                    {
+                        let mut w = self.world.borrow_mut();
+                        if let Some(h) = w.pending_handles.remove(&local_id) {
+                            w.handles.bind(h, r);
+                        }
+                    }
+                    self.pending_creates.insert(local_id, r);
+                    self.send(Channel::Reliable, &ClientMsg::EntityCreate { local_id, kind, model, pos, heading });
+                }
+                SpawnStatus::Failed(why) => {
+                    self.world.borrow_mut().pending_handles.remove(&local_id);
+                    self.log(&format!("vimp: script spawn failed: {why}"));
+                }
+            }
+        }
+        self.script_spawns = still;
+    }
+
+    // ---- remote players
+
+    fn remote_players(&mut self, now_ms: u64) {
+        let snap = self.cfg.snap_distance;
+        let ids: Vec<u16> = self.remotes.keys().copied().collect();
+        for id in ids {
+            let Some(r) = self.remotes.get_mut(&id) else { continue };
+            let Some(target) = r.buf.sample(now_ms) else { continue };
+            let mut g = self.game.borrow_mut();
+            // The ped: spawned with the player's model, respawned if it changes.
+            match r.ped.clone() {
+                Slot::None => {
+                    let t = g.spawn(EntityKind::Ped, target.model, target.pos, target.heading);
+                    r.ped = Slot::Spawning { ticket: t, model: target.model };
+                }
+                Slot::Retry { at_ms } if now_ms >= at_ms => r.ped = Slot::None,
+                Slot::Retry { .. } => {}
+                Slot::Spawning { ticket, model } => match g.spawn_status(ticket) {
+                    SpawnStatus::Pending => {}
+                    SpawnStatus::Done(e) => {
+                        r.ped = Slot::Live { entity: e, model, ours: true };
+                        r.placed = false;
+                    }
+                    SpawnStatus::Failed(why) => {
+                        drop(g);
+                        self.log(&format!("vimp: player {id}'s ped not created: {why}"));
+                        if let Some(r) = self.remotes.get_mut(&id) {
+                            r.ped = Slot::Retry { at_ms: now_ms + 2000 };
+                        }
+                        continue;
+                    }
+                },
+                Slot::Live { entity, model, .. } => {
+                    if model != target.model && target.model != 0 || !g.exists(entity) {
+                        g.delete(entity);
+                        r.ped = Slot::None;
+                        r.seated = None;
+                        continue;
+                    }
+                    // In a vehicle: seated in its replica (when it exists here).
+                    let want = (target.vehicle != 0).then_some((target.vehicle, target.seat));
+                    if want != r.seated {
+                        let veh = want.and_then(|(v, _)| self.ents.get(&v)).and_then(|e| match e.slot {
+                            Slot::Live { entity, .. } => Some(entity),
+                            _ => None,
+                        });
+                        match (want, veh) {
+                            (Some((_, seat)), Some(v)) => {
+                                g.seat_ped(entity, Some(v), seat);
+                                r.seated = want;
+                            }
+                            (None, _) => {
+                                g.seat_ped(entity, None, 0);
+                                r.seated = None;
+                                r.placed = false;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if r.seated.is_none() {
+                        let err = g.entity_pos(entity).map_or(f32::MAX, |p| dist(p, target.pos));
+                        let snap_now = !r.placed || err > snap;
+                        g.drive_ped(entity, &target, snap_now);
+                        r.placed = true;
+                    }
+                }
+            }
+            drop(g);
+            let ped = match &self.remotes.get(&id).map(|r| r.ped.clone()) {
+                Some(Slot::Live { entity, .. }) => Some(*entity),
+                _ => None,
+            };
+            if let Some(p) = self.world.borrow_mut().players.get_mut(&id) {
+                p.ped = ped;
+            }
+        }
+    }
+
+    // ---- networked entities
+
+    fn net_entities(&mut self, now_ms: u64) {
+        let me = self.world.borrow().me;
+        let ids: Vec<u32> = self.ents.keys().copied().collect();
+        for id in ids {
+            let Some(e) = self.ents.get_mut(&id) else { continue };
+            let mut g = self.game.borrow_mut();
+            match e.slot.clone() {
+                Slot::None => {
+                    let (pos, heading) = e.buf.latest().map_or((e.spawn_pos, e.heading), |s| (s.pos, s.rot[2]));
+                    let t = g.spawn(e.kind, e.model, pos, heading);
+                    e.slot = Slot::Spawning { ticket: t, model: e.model };
+                }
+                Slot::Retry { at_ms } if now_ms >= at_ms => e.slot = Slot::None,
+                Slot::Retry { .. } => {}
+                Slot::Spawning { ticket, model } => match g.spawn_status(ticket) {
+                    SpawnStatus::Pending => {}
+                    SpawnStatus::Done(r) => {
+                        e.slot = Slot::Live { entity: r, model, ours: true };
+                        drop(g);
+                        if let Some(info) = self.world.borrow_mut().entities.get_mut(&id) {
+                            info.game = Some(r);
+                        }
+                        continue;
+                    }
+                    SpawnStatus::Failed(_) => e.slot = Slot::Retry { at_ms: now_ms + 3000 },
+                },
+                Slot::Live { entity, .. } => {
+                    if e.owner == me {
+                        continue;
+                    }
+                    // A replica: follow the owner's stream.
+                    if let Some(target) = e.buf.sample(now_ms) {
+                        let err = g.entity_pos(entity).map_or(f32::MAX, |p| dist(p, target.pos));
+                        let snap = !e.placed || err > 8.0;
+                        g.drive_entity(entity, &target, snap);
+                        e.placed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- UI
+
+    pub fn status(&self) -> Status {
+        let w = self.world.borrow();
+        let mut players: Vec<(u16, String, u32)> = w.players.iter().map(|(id, p)| (*id, p.name.clone(), 0)).collect();
+        if let Some(h) = self.net.as_ref()
+            && let Some(s) = h.stats(self.conn)
+            && let Some(me) = players.iter_mut().find(|p| p.0 == w.me)
+        {
+            me.2 = s.rtt_ms as u32;
+        }
+        Status {
+            line: self.status_line.clone(),
+            hosting: self.hosting,
+            connected: self.phase == Phase::Ready,
+            join_code: self.join_code.clone(),
+            players,
+        }
+    }
+
+    fn draw(&mut self, now_ms: u64) {
+        self.ui.nui_focus = self.scripts.wants_focus();
+        let page = self.scripts.page();
+        let menu = if self.ui.menu_open() { self.ui.menu_text(&self.status()) } else { page };
+        let hud = self.ui.hud_text(now_ms);
+        let mut g = self.game.borrow_mut();
+        if menu != self.shown_menu {
+            g.show_menu(menu.as_deref());
+            self.shown_menu = menu;
+        }
+        if hud != self.shown_hud {
+            g.show_hud(hud.as_deref());
+            self.shown_hud = hud;
+        }
+        g.hold_input(self.ui.wants_input());
+    }
+
+    /// Remote players whose ped exists here (for tests and the status line).
+    pub fn remote_peds(&self) -> Vec<(u16, GameRef)> {
+        self.remotes
+            .iter()
+            .filter_map(|(id, r)| match r.ped {
+                Slot::Live { entity, .. } if valid(entity) => Some((*id, entity)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Networked entities and their game entity here, if any.
+    pub fn entity_refs(&self) -> Vec<(u32, u16, Option<GameRef>)> {
+        self.ents
+            .iter()
+            .map(|(id, e)| (*id, e.owner, if let Slot::Live { entity, .. } = e.slot { Some(entity) } else { None }))
+            .collect()
+    }
+
+    /// Sends a server event (TriggerServerEvent from Rust).
+    pub fn trigger_server(&mut self, name: &str, args: Vec<Value>) {
+        self.send(Channel::Reliable, &ClientMsg::Event { name: name.into(), payload: Value::Array(args).to_msgpack() });
+    }
+
+    pub fn server_addr(&self) -> Option<SocketAddr> {
+        self.server
+    }
+
+    pub fn me(&self) -> u16 {
+        if self.phase == Phase::Ready { self.world.borrow().me } else { SERVER_ID }
+    }
+}
+
+fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+}

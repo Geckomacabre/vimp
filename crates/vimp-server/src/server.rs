@@ -1,0 +1,715 @@
+//! The server core: connections, the join handshake, snapshots, events, state bags,
+//! entities and their owners. Scripts (resources) plug in through [`Scripts`].
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use vimp_net::{Channel, ConnId, Event, Host};
+use vimp_proto::{
+    BagId, ClientMsg, EntityKind, PROTOCOL_VERSION, ResourceInfo, SERVER_ID, ServerMsg, Value, manifest_hash,
+    msg::CHUNK,
+};
+
+use crate::world::{Lane, Phase, Player, Target, World};
+
+pub type Shared = Rc<RefCell<World>>;
+
+/// What scripts say about a connecting player.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    Allow,
+    Reject(String),
+    /// Deferred: ask again with [`Scripts::poll_connecting`].
+    Wait,
+}
+
+/// The resource side of the server (vimp-script's runtime implements it; tests may use
+/// [`NoScripts`]). Every call gets the shared world; none may keep a borrow of it.
+pub trait Scripts {
+    fn connecting(&mut self, _w: &Shared, _id: u16, _name: &str, _endpoint: &str) -> Verdict {
+        Verdict::Allow
+    }
+    fn poll_connecting(&mut self, _w: &Shared, _id: u16) -> Verdict {
+        Verdict::Allow
+    }
+    fn joined(&mut self, _w: &Shared, _id: u16) {}
+    fn dropped(&mut self, _w: &Shared, _id: u16, _reason: &str) {}
+    fn net_event(&mut self, _w: &Shared, _source: u16, _name: &str, _payload: &[u8]) {}
+    /// A command line from a player (`source`) or the console (`0`); true if handled.
+    fn command(&mut self, _w: &Shared, _source: u16, _line: &str) -> bool {
+        false
+    }
+    /// A chat line; true if a script cancelled it (it is then not broadcast).
+    fn chat(&mut self, _w: &Shared, _source: u16, _author: &str, _text: &str) -> bool {
+        false
+    }
+    /// Pending state bag changes are in `w.bag_changes`.
+    fn tick(&mut self, _w: &Shared, _now_ms: u64) {}
+    fn client_resources(&self) -> Vec<ResourceInfo> {
+        Vec::new()
+    }
+    fn client_file(&self, _resource: &str, _path: &str) -> Option<Vec<u8>> {
+        None
+    }
+    /// Has the scripts' client resource set changed (start/stop/restart)? Taken once.
+    fn take_resource_changes(&mut self) -> Vec<ServerMsg> {
+        Vec::new()
+    }
+}
+
+pub struct NoScripts;
+impl Scripts for NoScripts {}
+
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    pub endpoint: SocketAddr,
+    pub hostname: String,
+    pub max_clients: u16,
+    pub password: String,
+    /// Snapshot rate (Hz).
+    pub send_rate: u32,
+    /// Ownership range (m).
+    pub owner_range: f32,
+    /// Most entities one client may create.
+    pub max_entities_per_player: u32,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            endpoint: "0.0.0.0:30120".parse().expect("constant"),
+            hostname: "vimp server".into(),
+            max_clients: 32,
+            password: String::new(),
+            send_rate: 20,
+            owner_range: 400.0,
+            max_entities_per_player: 64,
+        }
+    }
+}
+
+pub struct Server {
+    pub net: Host,
+    pub world: Shared,
+    pub cfg: ServerConfig,
+    scripts: Box<dyn Scripts>,
+    conn_player: HashMap<ConnId, u16>,
+    next_player: u16,
+    started: Instant,
+    last_snapshot: Instant,
+    last_owner_pass: Instant,
+    resources: Vec<ResourceInfo>,
+    manifest: [u8; 16],
+    /// Players waiting on deferrals: (id, since).
+    deferred: Vec<(u16, Instant)>,
+    pub rcon_password: String,
+    /// A rendezvous service to register with (room code, hole punching).
+    pub rendezvous: Option<SocketAddr>,
+    /// The room code the service gave.
+    pub room_code: Option<String>,
+    rv_secret: String,
+    rv_sent: Option<Instant>,
+}
+
+/// Cleans a player name: no control characters, trimmed, 1..=32 characters.
+pub fn clean_name(name: &str) -> String {
+    let n: String = name.chars().filter(|c| !c.is_control()).take(32).collect();
+    let n = n.trim();
+    if n.is_empty() { "player".into() } else { n.to_string() }
+}
+
+impl Server {
+    pub fn new(cfg: ServerConfig, scripts: Box<dyn Scripts>) -> std::io::Result<Self> {
+        let net = Host::server(cfg.endpoint, usize::from(cfg.max_clients) + 8)?;
+        let world = Rc::new(RefCell::new(World::new(&cfg.hostname, cfg.max_clients)));
+        let now = Instant::now();
+        let mut s = Self {
+            net,
+            world,
+            cfg,
+            scripts,
+            conn_player: HashMap::new(),
+            next_player: 1,
+            started: now,
+            last_snapshot: now,
+            last_owner_pass: now,
+            resources: Vec::new(),
+            manifest: [0; 16],
+            deferred: Vec::new(),
+            rcon_password: String::new(),
+            rendezvous: None,
+            room_code: None,
+            rv_secret: {
+                let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+                format!("{:016x}", (t as u64) ^ (u64::from(std::process::id()) << 32) ^ 0x9E37_79B9_7F4A_7C15)
+            },
+            rv_sent: None,
+        };
+        s.refresh_resources();
+        Ok(s)
+    }
+
+    /// Replaces the scripts (used once the world exists: the runtime needs it).
+    pub fn set_scripts(&mut self, scripts: Box<dyn Scripts>) {
+        self.scripts = scripts;
+        self.refresh_resources();
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.net.local_addr().unwrap_or(self.cfg.endpoint)
+    }
+
+    fn refresh_resources(&mut self) {
+        self.resources = self.scripts.client_resources();
+        self.manifest = manifest_hash(&self.resources);
+    }
+
+    pub fn now_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+
+    fn print(&self, line: impl Into<String>) {
+        self.world.borrow_mut().print(line);
+    }
+
+    /// Takes the console output produced since the last call.
+    pub fn take_log(&self) -> Vec<String> {
+        std::mem::take(&mut self.world.borrow_mut().log)
+    }
+
+    fn send_to(&mut self, id: u16, ch: Channel, msg: &ServerMsg) {
+        let conn = self.world.borrow().players.get(&id).map(|p| p.conn);
+        if let Some(conn) = conn {
+            self.net.send(conn, ch, &msg.encode());
+        }
+    }
+
+    fn reject(&mut self, conn: ConnId, reason: &str) {
+        self.net.send(conn, Channel::Reliable, &ServerMsg::Reject { reason: reason.to_string() }.encode());
+        // Let the reject go out before the disconnect.
+        self.net.flush(Instant::now());
+        self.net.disconnect(conn, reason);
+    }
+
+    /// One server frame.
+    pub fn tick(&mut self, now: Instant) {
+        self.world.borrow_mut().now_ms = self.now_ms();
+        self.net.update(now);
+        while let Some(ev) = self.net.poll() {
+            match ev {
+                Event::Connected(..) => {}
+                Event::Disconnected(conn, reason) => {
+                    if let Some(id) = self.conn_player.remove(&conn) {
+                        self.player_gone(id, &reason);
+                    }
+                }
+                Event::Message(conn, _, data) => match ClientMsg::decode(&data) {
+                    Ok(m) => self.on_message(conn, m, now),
+                    Err(e) => self.print(format!("bad message from connection {conn}: {e}")),
+                },
+                Event::Oob(from, data) => self.on_oob(from, &data),
+            }
+        }
+        self.poll_deferred(now);
+        if let Some(rv) = self.rendezvous
+            && self.rv_sent.is_none_or(|t| now.saturating_duration_since(t) >= vimp_net::punch::REFRESH)
+        {
+            self.rv_sent = Some(now);
+            let msg = format!("rv register {}", self.rv_secret);
+            self.net.send_oob(rv, msg.as_bytes());
+        }
+        let now_ms = self.now_ms();
+        self.scripts.tick(&self.world, now_ms);
+        for m in self.scripts.take_resource_changes() {
+            self.refresh_resources();
+            self.world.borrow_mut().send(Target::All, m);
+        }
+        let cmds = std::mem::take(&mut self.world.borrow_mut().commands);
+        for c in cmds {
+            self.console(&c);
+        }
+        let drops = std::mem::take(&mut self.world.borrow_mut().drops);
+        for (id, reason) in drops {
+            self.drop_player(id, &reason);
+        }
+        if now.saturating_duration_since(self.last_snapshot) >= Duration::from_millis(1000 / u64::from(self.cfg.send_rate.max(1))) {
+            self.last_snapshot = now;
+            self.send_snapshots();
+        }
+        if now.saturating_duration_since(self.last_owner_pass) >= Duration::from_millis(500) {
+            self.last_owner_pass = now;
+            self.world.borrow_mut().migrate_ownership(self.cfg.owner_range);
+        }
+        self.flush_out();
+        self.net.flush(now);
+    }
+
+    /// Runs until `stop()`; ~60 frames a second.
+    pub fn run(&mut self, mut stop: impl FnMut(&mut Self) -> bool) {
+        while !stop(self) {
+            let t = Instant::now();
+            self.tick(t);
+            let spent = t.elapsed();
+            if spent < Duration::from_millis(15) {
+                std::thread::sleep(Duration::from_millis(15) - spent);
+            }
+        }
+        self.shutdown("server shutting down");
+    }
+
+    pub fn shutdown(&mut self, reason: &str) {
+        let ids: Vec<u16> = self.world.borrow().players.keys().copied().collect();
+        for id in ids {
+            self.drop_player(id, reason);
+        }
+        self.net.flush(Instant::now());
+    }
+
+    fn flush_out(&mut self) {
+        let out = std::mem::take(&mut self.world.borrow_mut().out);
+        if out.is_empty() {
+            return;
+        }
+        let w = self.world.borrow();
+        let active: Vec<(u16, u32)> = w.active().map(|p| (p.id, p.conn)).collect();
+        // Messages for a joining player (One) also go before it is active.
+        let all: HashMap<u16, u32> = w.players.values().map(|p| (p.id, p.conn)).collect();
+        drop(w);
+        for o in out {
+            let bytes = o.msg.encode();
+            let ch = match o.lane {
+                Lane::Reliable => Channel::Reliable,
+                Lane::Unreliable => Channel::Unreliable,
+            };
+            match o.to {
+                Target::All => active.iter().for_each(|(_, c)| {
+                    self.net.send(*c, ch, &bytes);
+                }),
+                Target::AllExcept(x) => active.iter().filter(|(id, _)| *id != x).for_each(|(_, c)| {
+                    self.net.send(*c, ch, &bytes);
+                }),
+                Target::One(id) => {
+                    if let Some(c) = all.get(&id) {
+                        self.net.send(*c, ch, &bytes);
+                    }
+                }
+            }
+        }
+    }
+
+    fn send_snapshots(&mut self) {
+        let w = self.world.borrow();
+        let time_ms = w.now_ms as u32;
+        let states: Vec<(u16, vimp_proto::PlayerState)> = w.active().filter_map(|p| p.state.map(|s| (p.id, s))).collect();
+        let conns: Vec<(u16, u32)> = w.active().map(|p| (p.id, p.conn)).collect();
+        drop(w);
+        for (id, conn) in conns {
+            let others: Vec<_> = states.iter().filter(|(o, _)| *o != id).copied().collect();
+            // Twelve players a message keeps it inside one packet.
+            for chunk in others.chunks(12) {
+                let m = ServerMsg::Snapshot { time_ms, players: chunk.to_vec() };
+                self.net.send(conn, Channel::Unreliable, &m.encode());
+            }
+        }
+    }
+
+    fn on_oob(&mut self, from: SocketAddr, data: &[u8]) {
+        let text = String::from_utf8_lossy(data).into_owned();
+        let mut it = text.splitn(3, ' ');
+        match it.next().unwrap_or("") {
+            "getinfo" => {
+                let w = self.world.borrow();
+                let reply = format!(
+                    "infoResponse\n\\hostname\\{}\\clients\\{}\\sv_maxclients\\{}\\protocol\\{}\\challenge\\{}",
+                    w.hostname,
+                    w.active().count(),
+                    w.max_clients,
+                    PROTOCOL_VERSION,
+                    it.next().unwrap_or("")
+                );
+                drop(w);
+                self.net.send_oob(from, reply.as_bytes());
+            }
+            "rv" if Some(from) == self.rendezvous => match vimp_net::punch::parse_reply(&text) {
+                Some(vimp_net::punch::RvReply::Registered { code, public }) => {
+                    if self.room_code.as_deref() != Some(code.as_str()) {
+                        self.print(format!("room code {code} (public address {public})"));
+                    }
+                    self.room_code = Some(code);
+                }
+                Some(vimp_net::punch::RvReply::Peer { addr }) => {
+                    // Opens our NAT toward the joining player; its connect retries get through.
+                    for _ in 0..3 {
+                        self.net.send_punch(addr);
+                    }
+                }
+                _ => {}
+            },
+            "rcon" => {
+                let (pass, cmd) = (it.next().unwrap_or(""), it.next().unwrap_or(""));
+                let reply = if self.rcon_password.is_empty() {
+                    "print rcon is off (set rcon_password)".to_string()
+                } else if pass != self.rcon_password {
+                    self.print(format!("rcon: bad password from {from}"));
+                    "print Invalid password.".to_string()
+                } else {
+                    self.print(format!("rcon from {from}: {cmd}"));
+                    let before = self.world.borrow().log.len();
+                    self.console(cmd);
+                    let w = self.world.borrow();
+                    format!("print {}", w.log[before.min(w.log.len())..].join("\n"))
+                };
+                self.net.send_oob(from, reply.as_bytes());
+            }
+            _ => {}
+        }
+    }
+
+    fn on_message(&mut self, conn: ConnId, m: ClientMsg, now: Instant) {
+        let Some(&id) = self.conn_player.get(&conn) else {
+            if let ClientMsg::Hello { proto, name, build, password } = m {
+                self.on_hello(conn, proto, &name, &build, &password, now);
+            }
+            return;
+        };
+        let phase = self.world.borrow().players.get(&id).map(|p| p.phase);
+        let Some(phase) = phase else { return };
+        match m {
+            ClientMsg::Hello { .. } => {}
+            ClientMsg::RequestFile { resource, path } => self.send_file(id, &resource, &path),
+            ClientMsg::ResourcesReady { manifest } => {
+                if phase != Phase::Downloading {
+                    return;
+                }
+                if manifest != self.manifest {
+                    self.print(format!("player {id}: resource hash mismatch: refused"));
+                    self.reject(conn, "your resources do not match the server's (hash mismatch); reconnect to download again");
+                    self.conn_player.remove(&conn);
+                    self.world.borrow_mut().players.remove(&id);
+                    return;
+                }
+                self.activate(id);
+            }
+            _ if phase != Phase::Active => {}
+            ClientMsg::State(s) => {
+                let mut w = self.world.borrow_mut();
+                let now_ms = w.now_ms;
+                if let Some(p) = w.players.get_mut(&id) {
+                    p.state = Some(s);
+                    p.last_state_ms = now_ms;
+                }
+            }
+            ClientMsg::Event { name, payload } => {
+                self.scripts.net_event(&self.world, id, &name, &payload);
+            }
+            ClientMsg::StateBag { bag, key, value, replicated } => {
+                let ok = self.world.borrow().may_set_bag(id, bag);
+                if !ok {
+                    return;
+                }
+                let Ok(v) = Value::from_msgpack(&value) else { return };
+                self.world.borrow_mut().bag_set(bag, &key, v, replicated, id);
+            }
+            ClientMsg::EntityCreate { local_id, kind, model, pos, heading } => {
+                let mut w = self.world.borrow_mut();
+                let made = w.players.get(&id).map_or(0, |p| p.entities_made);
+                let mine = w.entities.values().filter(|e| e.creator == Some(id)).count() as u32;
+                if mine >= self.cfg.max_entities_per_player {
+                    w.print(format!("player {id}: entity limit reached"));
+                    return;
+                }
+                let net_id = w.create_entity(kind, model, pos, heading, Some(id), id);
+                if let Some(p) = w.players.get_mut(&id) {
+                    p.entities_made = made + 1;
+                }
+                let e = w.entities[&net_id].clone();
+                w.send(Target::One(id), World::entity_created_msg(&e, local_id));
+                w.send(Target::AllExcept(id), World::entity_created_msg(&e, 0));
+            }
+            ClientMsg::EntityDelete { net_id } => {
+                let mut w = self.world.borrow_mut();
+                let ok = w.entities.get(&net_id).is_some_and(|e| e.owner == id || e.creator == Some(id));
+                if ok {
+                    w.delete_entity(net_id);
+                }
+            }
+            ClientMsg::EntityStates(states) => {
+                let mut w = self.world.borrow_mut();
+                let mut relay = Vec::new();
+                for (net_id, st) in states {
+                    if let Some(e) = w.entities.get_mut(&net_id)
+                        && e.owner == id
+                    {
+                        e.state = st;
+                        e.heading = st.rot[2];
+                        relay.push((net_id, st));
+                    }
+                }
+                for chunk in relay.chunks(20) {
+                    w.out.push(crate::world::Outgoing {
+                        to: Target::AllExcept(id),
+                        lane: Lane::Unreliable,
+                        msg: ServerMsg::EntityStates(chunk.to_vec()),
+                    });
+                }
+            }
+            ClientMsg::Command { line } => {
+                if !self.scripts.command(&self.world, id, &line) {
+                    let cmd = line.split_whitespace().next().unwrap_or("").to_string();
+                    self.world.borrow_mut().send(
+                        Target::One(id),
+                        ServerMsg::ChatLine { author: "server".into(), text: format!("unknown command: {cmd}"), rgb: 0xFF8080 },
+                    );
+                }
+            }
+            ClientMsg::Chat { text } => {
+                let text: String = text.chars().filter(|c| !c.is_control()).take(256).collect();
+                if text.trim().is_empty() {
+                    return;
+                }
+                if let Some(cmd) = text.strip_prefix('/') {
+                    self.on_message(conn, ClientMsg::Command { line: cmd.to_string() }, now);
+                    return;
+                }
+                let author = self.world.borrow().players.get(&id).map(|p| p.name.clone()).unwrap_or_default();
+                if !self.scripts.chat(&self.world, id, &author, &text) {
+                    self.world.borrow_mut().send(Target::All, ServerMsg::ChatLine { author, text, rgb: 0xFFFFFF });
+                }
+            }
+            ClientMsg::Bye => self.drop_player(id, "left"),
+        }
+    }
+
+    fn on_hello(&mut self, conn: ConnId, proto: u16, name: &str, _build: &str, password: &str, now: Instant) {
+        if proto != PROTOCOL_VERSION {
+            self.reject(conn, &format!("protocol {proto} is not this server's ({PROTOCOL_VERSION}): update vimp"));
+            return;
+        }
+        if !self.cfg.password.is_empty() && password != self.cfg.password {
+            self.reject(conn, "wrong password");
+            return;
+        }
+        let count = self.world.borrow().players.len();
+        if count >= usize::from(self.cfg.max_clients) {
+            self.reject(conn, "server is full");
+            return;
+        }
+        // Lowest free id from 1 (FiveM's server ids are small numbers).
+        let id = {
+            let w = self.world.borrow();
+            let mut id = self.next_player.max(1);
+            for _ in 0..65534 {
+                if !w.players.contains_key(&id) && id != SERVER_ID && id != 0 {
+                    break;
+                }
+                id = id.wrapping_add(1);
+            }
+            id
+        };
+        self.next_player = 1;
+        let endpoint = self.net.addr_of(conn).map(|a| a.to_string()).unwrap_or_default();
+        let name = clean_name(name);
+        let now_ms = self.now_ms();
+        self.world.borrow_mut().players.insert(
+            id,
+            Player {
+                id,
+                conn,
+                name: name.clone(),
+                endpoint: endpoint.clone(),
+                phase: Phase::Connecting,
+                state: None,
+                joined_ms: now_ms,
+                last_state_ms: 0,
+                entities_made: 0,
+            },
+        );
+        self.conn_player.insert(conn, id);
+        self.print(format!("connecting: {name} [{id}] from {endpoint}"));
+        match self.scripts.connecting(&self.world, id, &name, &endpoint) {
+            Verdict::Allow => self.welcome(id),
+            Verdict::Reject(r) => self.refuse(id, &r),
+            Verdict::Wait => self.deferred.push((id, now)),
+        }
+    }
+
+    fn poll_deferred(&mut self, now: Instant) {
+        let waiting = std::mem::take(&mut self.deferred);
+        for (id, since) in waiting {
+            if !self.world.borrow().players.contains_key(&id) {
+                continue;
+            }
+            match self.scripts.poll_connecting(&self.world, id) {
+                Verdict::Allow => self.welcome(id),
+                Verdict::Reject(r) => self.refuse(id, &r),
+                Verdict::Wait if now.saturating_duration_since(since) > Duration::from_secs(60) => self.refuse(id, "connection deferral timed out"),
+                Verdict::Wait => self.deferred.push((id, since)),
+            }
+        }
+    }
+
+    fn refuse(&mut self, id: u16, reason: &str) {
+        let conn = self.world.borrow_mut().players.remove(&id).map(|p| p.conn);
+        if let Some(conn) = conn {
+            self.print(format!("refused [{id}]: {reason}"));
+            self.conn_player.remove(&conn);
+            self.reject(conn, reason);
+        }
+    }
+
+    fn welcome(&mut self, id: u16) {
+        let msg = ServerMsg::Welcome {
+            proto: PROTOCOL_VERSION,
+            player_id: id,
+            server_name: self.world.borrow().hostname.clone(),
+            max_clients: self.cfg.max_clients,
+            resources: self.resources.clone(),
+            manifest: self.manifest,
+        };
+        if let Some(p) = self.world.borrow_mut().players.get_mut(&id) {
+            p.phase = Phase::Downloading;
+        }
+        self.send_to(id, Channel::Reliable, &msg);
+    }
+
+    fn send_file(&mut self, id: u16, resource: &str, path: &str) {
+        let listed = self.resources.iter().any(|r| r.name == resource && r.files.iter().any(|f| f.path == path));
+        let data = if listed { self.scripts.client_file(resource, path) } else { None };
+        let Some(data) = data else {
+            self.send_to(id, Channel::Reliable, &ServerMsg::FileChunk { resource: resource.into(), path: path.into(), offset: 0, total: 0, data: Vec::new() });
+            return;
+        };
+        let total = data.len() as u32;
+        if data.is_empty() {
+            self.send_to(id, Channel::Reliable, &ServerMsg::FileChunk { resource: resource.into(), path: path.into(), offset: 0, total, data });
+            return;
+        }
+        for (i, c) in data.chunks(CHUNK).enumerate() {
+            let m = ServerMsg::FileChunk { resource: resource.into(), path: path.into(), offset: (i * CHUNK) as u32, total, data: c.to_vec() };
+            self.send_to(id, Channel::Reliable, &m);
+        }
+    }
+
+    fn activate(&mut self, id: u16) {
+        let (name, world_msgs) = {
+            let mut w = self.world.borrow_mut();
+            let Some(p) = w.players.get_mut(&id) else { return };
+            p.phase = Phase::Active;
+            let name = p.name.clone();
+            let mut msgs = vec![ServerMsg::Ready];
+            for o in w.active().filter(|o| o.id != id) {
+                msgs.push(ServerMsg::PlayerJoined { id: o.id, name: o.name.clone() });
+            }
+            for (bag, entries) in &w.bags {
+                for (k, e) in entries.iter().filter(|(_, e)| e.replicated) {
+                    msgs.push(ServerMsg::StateBag { bag: *bag, key: k.clone(), value: e.value.to_msgpack() });
+                }
+            }
+            for e in w.entities.values() {
+                msgs.push(World::entity_created_msg(e, 0));
+            }
+            (name, msgs)
+        };
+        for m in &world_msgs {
+            self.send_to(id, Channel::Reliable, m);
+        }
+        self.world.borrow_mut().send(Target::AllExcept(id), ServerMsg::PlayerJoined { id, name: name.clone() });
+        self.print(format!("joined: {name} [{id}]"));
+        self.scripts.joined(&self.world, id);
+    }
+
+    fn player_gone(&mut self, id: u16, reason: &str) {
+        let p = self.world.borrow().players.get(&id).cloned();
+        let Some(p) = p else { return };
+        self.deferred.retain(|(d, _)| *d != id);
+        if p.phase == Phase::Active {
+            self.print(format!("dropped: {} [{id}] ({reason})", p.name));
+            // playerDropped handlers still see the player (GetPlayerName(source) and so on).
+            self.scripts.dropped(&self.world, id, reason);
+        }
+        self.world.borrow_mut().players.remove(&id);
+        if p.phase == Phase::Active {
+            let mut w = self.world.borrow_mut();
+            w.bags.remove(&BagId::Player(id));
+            w.send(Target::All, ServerMsg::PlayerLeft { id, reason: reason.to_string() });
+            // Its entities find new owners (or go) at once.
+            w.migrate_ownership(self.cfg.owner_range);
+        }
+    }
+
+    /// Kicks a player (DropPlayer).
+    pub fn drop_player(&mut self, id: u16, reason: &str) {
+        let conn = self.world.borrow().players.get(&id).map(|p| p.conn);
+        if let Some(conn) = conn {
+            self.net.send(conn, Channel::Reliable, &ServerMsg::Kick { reason: reason.into() }.encode());
+            self.net.flush(Instant::now());
+            self.net.disconnect(conn, reason);
+            self.conn_player.remove(&conn);
+            self.player_gone(id, reason);
+        }
+    }
+
+    /// A console line: built-in commands, else the scripts'.
+    pub fn console(&mut self, line: &str) {
+        let line = line.trim();
+        if line.is_empty() {
+            return;
+        }
+        let mut it = line.split_whitespace();
+        let cmd = it.next().unwrap_or("").to_ascii_lowercase();
+        let rest: Vec<&str> = it.collect();
+        match cmd.as_str() {
+            "status" => {
+                let w = self.world.borrow();
+                let mut lines = vec![format!("{} - {} / {} players, {} entities", w.hostname, w.active().count(), w.max_clients, w.entities.len())];
+                for p in w.players.values() {
+                    let rtt = self.net.stats(p.conn).map_or(0.0, |s| s.rtt_ms);
+                    lines.push(format!("  [{}] {} {:?} {} ping {:.0} ms", p.id, p.name, p.phase, p.endpoint, rtt));
+                }
+                drop(w);
+                lines.into_iter().for_each(|l| self.print(l));
+            }
+            "say" => {
+                let text = rest.join(" ");
+                self.world.borrow_mut().send(Target::All, ServerMsg::ChatLine { author: "console".into(), text, rgb: 0xFFD27F });
+            }
+            "kick" | "clientkick" => {
+                let Some(id) = rest.first().and_then(|s| s.parse::<u16>().ok()) else {
+                    self.print("usage: kick <id> [reason]");
+                    return;
+                };
+                let reason = if rest.len() > 1 { rest[1..].join(" ") } else { "kicked".into() };
+                self.drop_player(id, &reason);
+            }
+            _ => {
+                if !self.scripts.command(&self.world, 0, line) {
+                    self.print(format!("unknown command: {cmd}"));
+                }
+            }
+        }
+    }
+
+    /// Creates a server-owned networked entity (CreateVehicle and friends on the server).
+    pub fn create_entity(&mut self, kind: EntityKind, model: u64, pos: [f32; 3], heading: f32) -> u32 {
+        let mut w = self.world.borrow_mut();
+        let id = w.create_entity(kind, model, pos, heading, None, SERVER_ID);
+        let e = w.entities[&id].clone();
+        w.send(Target::All, World::entity_created_msg(&e, 0));
+        id
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_are_cleaned() {
+        assert_eq!(clean_name("  bob\u{7}  "), "bob");
+        assert_eq!(clean_name(""), "player");
+        assert_eq!(clean_name(&"x".repeat(50)).len(), 32);
+    }
+}

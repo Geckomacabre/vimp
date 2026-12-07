@@ -1,0 +1,6 @@
+/target/
+/dist/
+/third_party/
+*.log
+/vimp-cache/
+/scratch/
