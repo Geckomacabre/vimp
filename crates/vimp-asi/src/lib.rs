@@ -25,7 +25,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use vimp_client::ui::UiAction;
-use vimp_client::{Client, ClientConfig, ClientResources, NoClientScripts, SharedGame};
+use vimp_client::{Client, ClientConfig, ClientResources, MotionConfig, NoClientScripts, RemoteMotion, SharedGame};
 use vimp_script::NativeTable;
 
 use crate::game::LarpGame;
@@ -259,6 +259,7 @@ fn run() {
         interp_delay_ms: ini.num("interp_delay_ms", 100i64).clamp(0, 1000),
         cache_dir: Some(dir.join("vimp-cache")),
         rendezvous,
+        motion: motion_config(&ini),
         ..Default::default()
     };
     let game = Rc::new(RefCell::new(LarpGame::new()));
@@ -285,5 +286,39 @@ fn run() {
     loop {
         app.frame();
         ffi::wait(0);
+    }
+}
+
+/// Remote motion settings from vimp.ini; a missing key keeps the default (the new behaviour),
+/// so an old vimp.ini gets it too.
+fn motion_config(ini: &Ini) -> MotionConfig {
+    let d = MotionConfig::default();
+    let on = |k: &str, def: bool| if ini.get(k).is_empty() { def } else { ini.flag(k) };
+    MotionConfig {
+        remote_motion: RemoteMotion::parse(ini.get("remote_motion")),
+        task_interval_ms: ini.num("task_interval_ms", d.task_interval_ms).clamp(50, 2000),
+        ped_snap: ini.num("ped_snap", d.ped_snap).clamp(0.5, 100.0),
+        jumps: on("jumps", d.jumps),
+        jump_vz: ini.num("jump_vz", d.jump_vz).clamp(0.5, 20.0),
+        vehicle_smoothing: on("vehicle_smoothing", d.vehicle_smoothing),
+        vehicle_snap: ini.num("vehicle_snap", d.vehicle_snap).clamp(0.5, 100.0),
+        vehicle_tilt: on("vehicle_tilt", d.vehicle_tilt),
+        ..d
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn motion_settings() {
+        let d = MotionConfig::default();
+        assert_eq!(motion_config(&Ini::parse(ini::TEMPLATE)), d, "the template is the default");
+        assert_eq!(motion_config(&Ini::parse("")), d, "an old vimp.ini gets the new behaviour");
+        let m = motion_config(&Ini::parse("remote_motion = place\njumps = 0\nvehicle_smoothing = 0\nvehicle_tilt=0\nped_snap = 5\n"));
+        assert_eq!(m.remote_motion, RemoteMotion::Place);
+        assert!(!m.jumps && !m.vehicle_smoothing && !m.vehicle_tilt);
+        assert_eq!(m.ped_snap, 5.0);
     }
 }

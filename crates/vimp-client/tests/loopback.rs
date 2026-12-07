@@ -45,8 +45,11 @@ impl Rig {
     }
 
     fn add(&mut self, name: &str, pos: [f32; 3], password: &str) -> usize {
+        self.add_with(ClientConfig { name: name.into(), password: password.into(), ..Default::default() }, pos)
+    }
+
+    fn add_with(&mut self, cfg: ClientConfig, pos: [f32; 3]) -> usize {
         let game = Rc::new(RefCell::new(StubGame::new(PLAYER_MODEL, pos)));
-        let cfg = ClientConfig { name: name.into(), password: password.into(), ..Default::default() };
         let mut c = Client::new(cfg, game.clone(), Box::new(NoClientScripts));
         c.connect(self.server.local_addr());
         self.clients.push((c, game));
@@ -124,7 +127,10 @@ fn two_players_meet_drive_and_leave() {
     {
         let g = rig.g(b);
         let e = &g.entities[&ped];
-        assert!(e.drives > 10, "interpolated moves: {e:?}");
+        // remote_motion = tasks (the default): walk tasks at the sender's gait (5 m/s: run),
+        // a few a second rather than a placement every frame.
+        assert!(e.tasks >= 2, "walk tasks: {e:?}");
+        assert_eq!(e.task.map(|t| t.1), Some(vimp_client::motion::RUN), "{e:?}");
         assert!((e.heading - 1.0).abs() < 0.01);
     }
 
@@ -150,6 +156,7 @@ fn two_players_meet_drive_and_leave() {
     }
     let copy = rig.c(b).entity_refs().iter().find(|(id, _, _)| *id == net).and_then(|e| e.2).unwrap();
     rig.until("the copy follows", |r| dist(r.g(b).entities[&copy].pos, [154.0, 200.0, 30.0]) < 1.0);
+    assert!(rig.g(b).entities[&copy].steers > 0, "steered by velocity (vehicle_smoothing = 1)");
     assert_eq!(rig.g(b).of_kind(EntityKind::Vehicle).len(), 1, "one copy, not one a tick");
 
     // Chat goes to everyone.
@@ -180,6 +187,75 @@ fn two_players_meet_drive_and_leave() {
     assert!(!rig.g(b).entities.contains_key(&ped), "the ped was deleted");
     rig.until("the car is Bob's now", |r| r.c(b).entity_refs().iter().any(|(id, o, _)| *id == net && *o == idb));
     assert!(rig.g(a).of_kind(EntityKind::Object).is_empty(), "Ann's copies were removed when she left");
+}
+
+/// Remote motion: tasks mode replays a jump detected from the sender's upward speed and stands
+/// a stopped player; `remote_motion = place` and `vehicle_smoothing = 0` are the old placement.
+#[test]
+fn remote_motion_modes_and_jumps() {
+    use vimp_client::{MotionConfig, RemoteMotion};
+    let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
+    let a = rig.add("Ann", [100.0, 200.0, 30.0], "");
+    let b = rig.add("Bob", [110.0, 200.0, 30.0], "");
+    let place = MotionConfig { remote_motion: RemoteMotion::Place, vehicle_smoothing: false, ..Default::default() };
+    let c = rig.add_with(ClientConfig { name: "Cid".into(), motion: place, ..Default::default() }, [120.0, 200.0, 30.0]);
+    rig.until("all joined", |r| [a, b, c].iter().all(|&i| r.c(i).phase == Phase::Ready));
+    let ida = rig.c(a).me();
+    let ped_of = |r: &Rig, i: usize| r.c(i).remote_peds().into_iter().find(|(id, _)| *id == ida).map(|p| p.1);
+    rig.until("Ann's ped at Bob's and Cid's", |r| ped_of(r, b).is_some() && ped_of(r, c).is_some());
+    let (pb, pc) = (ped_of(&rig, b).unwrap(), ped_of(&rig, c).unwrap());
+
+    // Ann walks at 1.5 m/s, then jumps (4 m/s up), then stands.
+    for i in 0..30 {
+        rig.g(a).walk([100.0 + i as f32 * 0.03, 200.0, 30.0], 0.5, [1.5, 0.0, 0.0]);
+        rig.run_for(10);
+    }
+    rig.g(a).walk([101.0, 200.0, 30.3], 0.5, [1.5, 0.0, 4.0]);
+    rig.run_for(60);
+    rig.g(a).walk([101.0, 200.0, 30.0], 0.5, [0.0, 0.0, 0.0]);
+    rig.until("Bob's copy jumped and stands where Ann stands", |r| {
+        let g = r.g(b);
+        let e = &g.entities[&pb];
+        e.jumps >= 1 && dist(e.pos, [101.0, 200.0, 30.0]) < 0.3
+    });
+    rig.run_for(300);
+    {
+        let g = rig.g(b);
+        let e = &g.entities[&pb];
+        assert_eq!(e.jumps, 1, "one jump, not one per packet: {e:?}");
+        assert!(e.tasks >= 2, "{e:?}");
+        assert!((e.heading - 0.5).abs() < 0.01, "faces Ann's way: {e:?}");
+    }
+    {
+        let g = rig.g(c);
+        let e = &g.entities[&pc];
+        assert_eq!((e.tasks, e.jumps), (0, 0), "place mode: no tasks, no jumps: {e:?}");
+        assert!(e.drives > 10, "placed every frame: {e:?}");
+        assert!(dist(e.pos, [101.0, 200.0, 30.0]) < 0.3, "{e:?}");
+    }
+
+    // Ann drives: Bob's copy is steered by velocity, Cid's placed.
+    let car = {
+        let mut g = rig.g(a);
+        let car = g.make(EntityKind::Vehicle, CAR, [101.0, 200.0, 30.0], 0.0);
+        g.local_vehicle = Some(car);
+        car
+    };
+    rig.until("the car is networked", |r| r.c(a).entity_refs().iter().any(|(_, _, g)| *g == Some(car)));
+    let net = rig.c(a).entity_refs().iter().find(|(_, _, g)| *g == Some(car)).unwrap().0;
+    let copy = |r: &Rig, i: usize| r.c(i).entity_refs().iter().find(|(id, _, _)| *id == net).and_then(|e| e.2);
+    rig.until("both have a copy", |r| copy(r, b).is_some() && copy(r, c).is_some());
+    for i in 0..30 {
+        rig.g(a).walk([101.0 + i as f32 * 0.2, 200.0, 30.0], 0.0, [20.0, 0.0, 0.0]);
+        rig.run_for(10);
+    }
+    rig.until("the copies follow", |r| {
+        let (cb, cc) = (copy(r, b).unwrap(), copy(r, c).unwrap());
+        dist(r.g(b).entities[&cb].pos, [106.8, 200.0, 30.0]) < 1.0 && dist(r.g(c).entities[&cc].pos, [106.8, 200.0, 30.0]) < 1.0
+    });
+    let (cb, cc) = (copy(&rig, b).unwrap(), copy(&rig, c).unwrap());
+    assert!(rig.g(b).entities[&cb].steers > 0);
+    assert_eq!(rig.g(c).entities[&cc].steers, 0, "vehicle_smoothing = 0: placed");
 }
 
 #[test]

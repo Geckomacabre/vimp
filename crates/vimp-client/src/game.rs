@@ -53,6 +53,31 @@ pub trait Game {
     fn entity_state(&mut self, entity: GameRef) -> Option<EntityState>;
     /// Moves a replica entity toward `target`.
     fn drive_entity(&mut self, entity: GameRef, target: &EntityState, snap: bool);
+    // ---- remote motion (`remote_motion = tasks`, `vehicle_smoothing = 1`). The defaults fall
+    // back to the placement above.
+
+    /// Tasks a remote ped to walk/run/sprint toward `goal` (move blend 1, 2 or 3); `target` is
+    /// where it should be now (for games that cannot animate).
+    fn ped_go(&mut self, ped: GameRef, _goal: [f32; 3], _blend: f32, target: &PlayerState) {
+        self.drive_ped(ped, target, false);
+    }
+    /// Makes a remote ped jump.
+    fn ped_jump(&mut self, _ped: GameRef) {}
+    /// Turns a standing remote ped to `heading` (radians).
+    fn ped_face(&mut self, _ped: GameRef, _heading: f32) {}
+    /// Teleports a remote ped (tasks mode's snap): position and heading, no velocity.
+    fn place_ped(&mut self, ped: GameRef, target: &PlayerState) {
+        self.drive_ped(ped, target, true);
+    }
+    /// An entity's rotation (pitch, roll, yaw in radians), if known.
+    fn entity_rot(&mut self, _entity: GameRef) -> Option<[f32; 3]> {
+        None
+    }
+    /// Steers a replica vehicle by physics: sets its velocity and rotation, never its position
+    /// (`target` is where it should be, for games that cannot simulate).
+    fn steer_entity(&mut self, entity: GameRef, _vel: [f32; 3], _rot: [f32; 3], target: &EntityState) {
+        self.drive_entity(entity, target, false);
+    }
     /// Moves the local player (radians; a NaN heading keeps the current one).
     fn teleport_local(&mut self, pos: [f32; 3], heading: f32);
     /// The side panel (overlay text format) or none.

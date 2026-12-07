@@ -18,6 +18,12 @@ pub struct StubEntity {
     pub vehicle: Option<(GameRef, i8)>,
     pub snaps: u32,
     pub drives: u32,
+    /// Tasks mode: the last walk task (goal, move blend), tasks given, jumps.
+    pub task: Option<([f32; 3], f32)>,
+    pub tasks: u32,
+    pub jumps: u32,
+    /// Vehicle smoothing: velocity/rotation steers.
+    pub steers: u32,
 }
 
 #[derive(Debug, Default)]
@@ -55,7 +61,7 @@ impl StubGame {
     pub fn make(&mut self, kind: EntityKind, model: u64, pos: [f32; 3], heading: f32) -> GameRef {
         self.next += 1;
         let r = [0x1000 + self.next, 0xABCD];
-        self.entities.insert(r, StubEntity { kind, model, pos, heading, rot: [0.0, 0.0, heading], vel: [0.0; 3], vehicle: None, snaps: 0, drives: 0 });
+        self.entities.insert(r, StubEntity { kind, model, pos, heading, rot: [0.0, 0.0, heading], vel: [0.0; 3], vehicle: None, snaps: 0, drives: 0, task: None, tasks: 0, jumps: 0, steers: 0 });
         r
     }
 
@@ -143,6 +149,40 @@ impl Game for StubGame {
             } else {
                 e.drives += 1;
             }
+        }
+    }
+    fn ped_go(&mut self, ped: GameRef, goal: [f32; 3], blend: f32, target: &PlayerState) {
+        if let Some(e) = self.entities.get_mut(&ped) {
+            // Perfect locomotion: the ped is where it should be, facing its way.
+            e.pos = target.pos;
+            e.heading = target.heading;
+            e.task = Some((goal, blend));
+            e.tasks += 1;
+            e.drives += 1;
+        }
+    }
+    fn ped_jump(&mut self, ped: GameRef) {
+        if let Some(e) = self.entities.get_mut(&ped) {
+            e.jumps += 1;
+        }
+    }
+    fn ped_face(&mut self, ped: GameRef, heading: f32) {
+        if let Some(e) = self.entities.get_mut(&ped) {
+            e.heading = heading;
+            e.drives += 1;
+        }
+    }
+    fn entity_rot(&mut self, entity: GameRef) -> Option<[f32; 3]> {
+        self.entities.get(&entity).map(|e| e.rot)
+    }
+    fn steer_entity(&mut self, entity: GameRef, vel: [f32; 3], rot: [f32; 3], target: &EntityState) {
+        if let Some(e) = self.entities.get_mut(&entity) {
+            // Perfect physics: on track, with the velocity and rotation given.
+            e.pos = target.pos;
+            e.vel = vel;
+            e.rot = rot;
+            e.steers += 1;
+            e.drives += 1;
         }
     }
     fn seat_ped(&mut self, ped: GameRef, vehicle: Option<GameRef>, seat: i8) {

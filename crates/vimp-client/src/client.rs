@@ -18,6 +18,7 @@ use vimp_proto::{
 
 use crate::game::{Game, GameRef, SpawnStatus, Ticket, valid};
 use crate::interp::Buffer;
+use crate::motion::{self, JumpDetector, MotionConfig, RemoteMotion};
 use crate::ui::{Status, Ui, UiAction};
 use crate::world::{ClientWorld, EntityInfo, PlayerInfo, ScriptRequest};
 
@@ -77,6 +78,9 @@ pub struct ClientConfig {
     pub rendezvous: Option<SocketAddr>,
     /// Remote peds further than this many metres from their target are teleported.
     pub snap_distance: f32,
+    /// How remote players and replica vehicles move (vimp.ini: remote_motion, jumps,
+    /// vehicle_smoothing...).
+    pub motion: MotionConfig,
 }
 
 impl Default for ClientConfig {
@@ -90,6 +94,7 @@ impl Default for ClientConfig {
             cache_dir: None,
             rendezvous: None,
             snap_distance: 6.0,
+            motion: MotionConfig::default(),
         }
     }
 }
@@ -118,7 +123,22 @@ struct Remote {
     ped: Slot,
     seated: Option<(u32, i8)>,
     placed: bool,
+    /// Tasks mode: next re-task, whether it was last sent moving, the JUMPING flag last seen,
+    /// and the end of a jump being played (no re-tasks until then).
+    next_task_ms: u64,
+    moving: bool,
+    was_jumping: bool,
+    jump_until_ms: u64,
 }
+
+impl Remote {
+    fn new(delay_ms: i64) -> Self {
+        Self { buf: Buffer::new(delay_ms), ped: Slot::None, seated: None, placed: false, next_task_ms: 0, moving: false, was_jumping: false, jump_until_ms: 0 }
+    }
+}
+
+/// A replayed jump is left alone this long (ms).
+const JUMP_PLAY_MS: u64 = 800;
 
 struct NetEnt {
     kind: EntityKind,
@@ -129,6 +149,8 @@ struct NetEnt {
     spawn_pos: [f32; 3],
     heading: f32,
     placed: bool,
+    /// Vehicle smoothing: since when it has been off its track (for the stuck snap).
+    off_since: Option<u64>,
 }
 
 struct Partial {
@@ -167,6 +189,8 @@ pub struct Client {
     rv_sent_ms: u64,
     /// Script spawns waiting to exist: (ticket, kind, model, pos, heading, local id, networked).
     script_spawns: Vec<(Ticket, EntityKind, u64, [f32; 3], f32, u32, bool)>,
+    /// The local player's jumps, sent as flags::JUMPING.
+    jump: JumpDetector,
 }
 
 impl Client {
@@ -196,6 +220,7 @@ impl Client {
             join_code: None,
             rv_sent_ms: 0,
             script_spawns: Vec::new(),
+            jump: JumpDetector::default(),
         }
     }
 
@@ -508,7 +533,7 @@ impl Client {
             }
             ServerMsg::PlayerJoined { id, name } => {
                 self.world.borrow_mut().players.insert(id, PlayerInfo { name: name.clone(), ..Default::default() });
-                self.remotes.insert(id, Remote { buf: Buffer::new(self.cfg.interp_delay_ms), ped: Slot::None, seated: None, placed: false });
+                self.remotes.insert(id, Remote::new(self.cfg.interp_delay_ms));
                 if self.phase == Phase::Ready {
                     self.ui.add_chat("vimp", &format!("{name} joined"), 0xA0E0A0, now_ms);
                 }
@@ -562,7 +587,7 @@ impl Client {
                 }
                 self.ents.insert(
                     net_id,
-                    NetEnt { kind, model, owner, slot: slot.clone(), buf: Buffer::new(self.cfg.interp_delay_ms), spawn_pos: pos, heading, placed: false },
+                    NetEnt { kind, model, owner, slot: slot.clone(), buf: Buffer::new(self.cfg.interp_delay_ms), spawn_pos: pos, heading, placed: false, off_since: None },
                 );
                 let game = if let Slot::Live { entity, .. } = slot { Some(entity) } else { None };
                 self.world.borrow_mut().entities.insert(net_id, EntityInfo { kind, model, owner, game });
@@ -743,6 +768,10 @@ impl Client {
         }
         let mut state = local.state;
         state.vehicle = 0;
+        // Jumps from the motion (IS_PED_JUMPING does not read true on this build).
+        if self.jump.update(&self.cfg.motion, state.vel, local.vehicle.is_some(), now_ms) {
+            state.flags |= flags::JUMPING;
+        }
         if let Some(v) = local.vehicle {
             let known = self.world.borrow().net_id_of(v.entity);
             match known {
@@ -854,6 +883,7 @@ impl Client {
 
     fn remote_players(&mut self, now_ms: u64) {
         let snap = self.cfg.snap_distance;
+        let mc = self.cfg.motion;
         let ids: Vec<u16> = self.remotes.keys().copied().collect();
         for id in ids {
             let Some(r) = self.remotes.get_mut(&id) else { continue };
@@ -911,9 +941,14 @@ impl Client {
                     }
                     if r.seated.is_none() {
                         let err = g.entity_pos(entity).map_or(f32::MAX, |p| dist(p, target.pos));
-                        let snap_now = !r.placed || err > snap;
-                        g.drive_ped(entity, &target, snap_now);
-                        r.placed = true;
+                        match mc.remote_motion {
+                            RemoteMotion::Place => {
+                                let snap_now = !r.placed || err > snap;
+                                g.drive_ped(entity, &target, snap_now);
+                                r.placed = true;
+                            }
+                            RemoteMotion::Tasks => drive_on_foot(&mut *g, &mc, r, entity, &target, err, now_ms),
+                        }
                     }
                 }
             }
@@ -932,6 +967,7 @@ impl Client {
 
     fn net_entities(&mut self, now_ms: u64) {
         let me = self.world.borrow().me;
+        let mc = self.cfg.motion;
         let ids: Vec<u32> = self.ents.keys().copied().collect();
         for id in ids {
             let Some(e) = self.ents.get_mut(&id) else { continue };
@@ -962,9 +998,14 @@ impl Client {
                     }
                     // A replica: follow the owner's stream.
                     if let Some(target) = e.buf.sample(now_ms) {
-                        let err = g.entity_pos(entity).map_or(f32::MAX, |p| dist(p, target.pos));
-                        let snap = !e.placed || err > 8.0;
-                        g.drive_entity(entity, &target, snap);
+                        let cur = g.entity_pos(entity);
+                        let err = cur.map_or(f32::MAX, |p| dist(p, target.pos));
+                        if mc.vehicle_smoothing && e.kind == EntityKind::Vehicle {
+                            steer_vehicle(&mut *g, &mc, e, entity, &target, cur, err, now_ms);
+                        } else {
+                            let snap = !e.placed || err > 8.0;
+                            g.drive_entity(entity, &target, snap);
+                        }
                         e.placed = true;
                     }
                 }
@@ -1043,5 +1084,72 @@ impl Client {
 }
 
 fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
-    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+    motion::dist(a, b)
+}
+
+/// `remote_motion = tasks`: a remote player on foot, moved by the game's locomotion. Re-tasked
+/// every `task_interval_ms` (and at once on starting or stopping) toward a point a little ahead
+/// of where it should be, at the sender's gait; jumps replayed; teleported only when far off.
+#[allow(clippy::too_many_arguments)]
+fn drive_on_foot(g: &mut dyn Game, mc: &MotionConfig, r: &mut Remote, ped: GameRef, t: &PlayerState, err: f32, now_ms: u64) {
+    let jumping = t.has(flags::JUMPING);
+    let jump_edge = mc.jumps && jumping && !r.was_jumping;
+    r.was_jumping = jumping;
+    let in_jump = now_ms < r.jump_until_ms;
+    // A jump in the air may stray further before it counts as lost.
+    let limit = if in_jump { mc.ped_snap * 2.0 } else { mc.ped_snap };
+    if !r.placed || err > limit {
+        g.place_ped(ped, t);
+        r.placed = true;
+        r.moving = false;
+        r.next_task_ms = 0;
+        r.jump_until_ms = 0;
+        return;
+    }
+    if jump_edge {
+        g.ped_jump(ped);
+        r.jump_until_ms = now_ms + JUMP_PLAY_MS;
+        r.next_task_ms = 0;
+        return;
+    }
+    if in_jump {
+        return;
+    }
+    let blend = motion::gait(mc, t);
+    let moving = blend.is_some();
+    if moving == r.moving && now_ms < r.next_task_ms {
+        return;
+    }
+    r.next_task_ms = now_ms + mc.task_interval_ms.max(1);
+    match blend {
+        Some(b) => g.ped_go(ped, motion::ped_goal(mc, t), b, t),
+        // Just stopped, or standing off the spot: walk to exactly where they stand.
+        None if r.moving || err > 0.6 => g.ped_go(ped, t.pos, motion::WALK, t),
+        None => g.ped_face(ped, t.heading),
+    }
+    r.moving = moving;
+}
+
+/// `vehicle_smoothing = 1`: a vehicle someone else drives keeps its physics (gravity, collision,
+/// suspension); it gets the sender's velocity plus a capped correction toward where it should
+/// be, and its rotation eased toward the sender's. Teleported only when far off, overturned, or
+/// stuck off its track.
+#[allow(clippy::too_many_arguments)]
+fn steer_vehicle(g: &mut dyn Game, mc: &MotionConfig, e: &mut NetEnt, entity: GameRef, t: &EntityState, cur: Option<[f32; 3]>, err: f32, now_ms: u64) {
+    let rot = g.entity_rot(entity);
+    if err > 1.5 {
+        e.off_since.get_or_insert(now_ms);
+    } else {
+        e.off_since = None;
+    }
+    let stuck = e.off_since.is_some_and(|s| now_ms.saturating_sub(s) > 1500);
+    if !e.placed || cur.is_none() || err > mc.vehicle_snap || stuck || motion::overturned(t, rot) {
+        g.drive_entity(entity, t, true);
+        g.steer_entity(entity, t.vel, t.rot, t);
+        e.off_since = None;
+        return;
+    }
+    let vel = motion::vehicle_velocity(mc, t, cur.unwrap_or(t.pos));
+    let r = motion::vehicle_rotation(mc, t, rot);
+    g.steer_entity(entity, vel, r, t);
 }

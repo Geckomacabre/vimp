@@ -4,6 +4,7 @@
 pub mod client;
 pub mod game;
 pub mod interp;
+pub mod motion;
 pub mod scripted;
 pub mod stub;
 pub mod ui;
@@ -11,5 +12,6 @@ pub mod world;
 
 pub use client::{CShared, Client, ClientConfig, ClientScripts, LoadedResource, NoClientScripts, Phase, SharedGame};
 pub use scripted::{ClientHost, ClientResources};
+pub use motion::{MotionConfig, RemoteMotion};
 pub use game::{Game, GameRef, LocalPlayer, LocalVehicle, SpawnStatus, Ticket};
 pub use world::{ClientWorld, ScriptRequest};

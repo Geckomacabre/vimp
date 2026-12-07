@@ -4,8 +4,15 @@
 //!   0x48391B87): the async natives crash when a plugin calls them. One request is in flight at
 //!   a time, from vimp's script fiber; its task is pinned by Larp and read at +0x28 (the new
 //!   entity's reference) until it is there, then unpinned.
-//! - Remote peds and replica entities are moved with SET_ENTITY_COORDS_NO_OFFSET, heading and
-//!   velocity each tick (no walking animation: ped tasks are not mapped on this build yet).
+//! - Remote peds: `remote_motion = place` sets SET_ENTITY_COORDS_NO_OFFSET, heading and velocity
+//!   each tick (gliding); `tasks` (default) gives them TASK_GO_STRAIGHT_TO_COORD / TASK_JUMP so
+//!   the game's locomotion animates them. Natives are called by name through Script Hook VI's
+//!   native-names.txt; no signature table is involved (that is vimp-script's, for Lua).
+//! - Replica vehicles: `vehicle_smoothing = 0` places them like peds; `1` (default) sets only
+//!   velocity and rotation so gravity, collision and suspension keep them on the road.
+//!
+//! Argument layouts below are taken from the title's own scripts ((local folder),
+//! studied; `Vm.Native(hash, rva, returns, args...)`), file:line at each call.
 //! - The local player's velocity is taken from its positions (GET_ENTITY_VELOCITY's cell layout
 //!   is not confirmed).
 
@@ -137,6 +144,34 @@ impl LarpGame {
         self.n.call("SET_ENTITY_HEADING", &[e[0], e[1], f2c(h)]);
     }
 
+    /// GET_ENTITY_ROTATION(entity, order 2) -> Vector3: the game's scripts.
+    /// Returned in radians with the yaw taken from GET_ENTITY_HEADING. The rotation's units are
+    /// checked against the heading (radians or degrees); None if neither fits.
+    fn rotation(&mut self, e: GameRef) -> Option<[f32; 3]> {
+        let r = vec_of(&self.n.call("GET_ENTITY_ROTATION", &[e[0], e[1], 2])?);
+        let heading = self.heading(e);
+        let near = |a: f32, b: f32| {
+            let d = (b - a).rem_euclid(std::f32::consts::TAU);
+            d.min(std::f32::consts::TAU - d) < 0.05
+        };
+        let r = if near(r[2], heading) {
+            r
+        } else if near(r[2].to_radians(), heading) {
+            [r[0].to_radians(), r[1].to_radians(), r[2].to_radians()]
+        } else {
+            return None;
+        };
+        Some([r[0], r[1], heading])
+    }
+
+    /// SET_ENTITY_ROTATION(entity, Vector3, order 2, 0): the game's scripts
+    /// (radians there: -1.5707964).
+    fn set_rotation(&mut self, e: GameRef, r: [f32; 3]) {
+        self.n.call("SET_ENTITY_ROTATION", &[e[0], e[1], pack_xy(r[0], r[1]), f2c(r[2]), 2, 0]);
+    }
+
+    /// SET_ENTITY_VELOCITY(entity, Vector3): the game's scripts (and VI Menu's super
+    /// jump, proven in game).
     fn set_velocity(&mut self, e: GameRef, v: [f32; 3]) {
         self.n.call("SET_ENTITY_VELOCITY", &[e[0], e[1], pack_xy(v[0], v[1]), f2c(v[2])]);
     }
@@ -164,6 +199,8 @@ impl LarpGame {
         self.n.call("SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", &[ped[0], ped[1], 1]);
         self.n.call("SET_ENTITY_INVINCIBLE", &[ped[0], ped[1], 1]);
         self.n.call("SET_PED_CAN_RAGDOLL", &[ped[0], ped[1], 0]);
+        // SET_PED_KEEP_TASK(ped, 1): the game's scripts.
+        self.n.call("SET_PED_KEEP_TASK", &[ped[0], ped[1], 1]);
     }
 
     fn request(&mut self, s: &Spawn) -> Result<(u64, u64), i32> {
@@ -432,6 +469,48 @@ impl Game for LarpGame {
         self.set_velocity(ped, target.vel);
     }
 
+    /// TASK_GO_STRAIGHT_TO_COORD(ped, block): the ped (2 cells) then an 80-byte block (10 cells):
+    /// +0x00 target Vector3, +0x10 move blend (f32: 1.0 walk, 2.0 run, 3.0 sprint), +0x14 timeout
+    /// ms (i32, -1 none), +0x18 an int flag (0), +0x1C distance (f32, 0.25 typical), +0x20 final
+    /// heading (f32, 40000.0 = none), the rest zero. From the game's scripts
+    /// (pos, 1.0, 20000, 0.25, 0, 40000.0, call at 64822) and the game's scripts
+    /// (sprint 3.0, -1, flag 1, 1.0).
+    fn ped_go(&mut self, ped: GameRef, goal: [f32; 3], blend: f32, _target: &PlayerState) {
+        let mut a = [0u64; 12];
+        a[0] = ped[0];
+        a[1] = ped[1];
+        a[2] = pack_xy(goal[0], goal[1]);
+        a[3] = f2c(goal[2]);
+        a[4] = f2c(blend) | (u64::from((-1i32) as u32) << 32);
+        a[5] = f2c(0.25) << 32;
+        a[6] = f2c(40000.0);
+        self.n.call("TASK_GO_STRAIGHT_TO_COORD", &a);
+    }
+
+    /// TASK_JUMP(ped, 0): the game's scripts (a ped by reference; a sequence at
+    /// the game's scripts passes 1).
+    fn ped_jump(&mut self, ped: GameRef) {
+        self.n.call("TASK_JUMP", &[ped[0], ped[1], 0]);
+    }
+
+    fn ped_face(&mut self, ped: GameRef, heading: f32) {
+        self.set_heading(ped, heading);
+    }
+
+    fn place_ped(&mut self, ped: GameRef, target: &PlayerState) {
+        self.set_coords(ped, target.pos);
+        self.set_heading(ped, target.heading);
+    }
+
+    fn entity_rot(&mut self, entity: GameRef) -> Option<[f32; 3]> {
+        self.rotation(entity)
+    }
+
+    fn steer_entity(&mut self, entity: GameRef, vel: [f32; 3], rot: [f32; 3], _target: &EntityState) {
+        self.set_velocity(entity, vel);
+        self.set_rotation(entity, rot);
+    }
+
     fn seat_ped(&mut self, ped: GameRef, vehicle: Option<GameRef>, seat: i8) {
         match vehicle {
             Some(v) => {
@@ -445,9 +524,12 @@ impl Game for LarpGame {
 
     fn entity_state(&mut self, entity: GameRef) -> Option<EntityState> {
         let pos = self.coords(entity)?;
-        let heading = self.heading(entity);
+        let rot = match self.rotation(entity) {
+            Some(r) => r,
+            None => [0.0, 0.0, self.heading(entity)],
+        };
         let vel = self.velocity_of(entity, pos);
-        Some(EntityState { time_ms: self.uptime_ms() as u32, pos, rot: [0.0, 0.0, heading], vel })
+        Some(EntityState { time_ms: self.uptime_ms() as u32, pos, rot, vel })
     }
 
     fn drive_entity(&mut self, entity: GameRef, target: &EntityState, snap: bool) {

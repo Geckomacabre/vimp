@@ -33,6 +33,20 @@ natives_json =
 interp_delay_ms = 100
 ; Updates sent per second.
 send_rate = 20
+; How other players on foot are shown: tasks (walk/run/sprint animations by the game) or
+; place (their position set every frame: vimp's first behaviour, gliding).
+remote_motion = tasks
+; tasks: re-task this often (ms), teleport when this far off (m).
+task_interval_ms = 150
+ped_snap = 3.0
+; Jumps: sent when you rise faster than jump_vz m/s on foot, replayed as a jump (1) or not (0).
+jumps = 1
+jump_vz = 2.5
+; Cars others drive: steered by velocity on the road (1) or placed every frame (0).
+vehicle_smoothing = 1
+; Teleport a car when this far off (m); follow its pitch and roll (1) or yaw only (0).
+vehicle_snap = 4.0
+vehicle_tilt = 1
 ";
 
 #[derive(Debug, Clone, Default)]
