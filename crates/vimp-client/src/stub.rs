@@ -138,6 +138,9 @@ impl Game for StubGame {
     fn entity_pos(&mut self, entity: GameRef) -> Option<[f32; 3]> {
         self.entities.get(&entity).map(|e| e.pos)
     }
+    fn entity_model(&mut self, entity: GameRef) -> u64 {
+        self.entities.get(&entity).map_or(0, |e| e.model)
+    }
     fn drive_ped(&mut self, ped: GameRef, target: &PlayerState, snap: bool) {
         if let Some(e) = self.entities.get_mut(&ped) {
             // The stub "walks" exactly to the target.

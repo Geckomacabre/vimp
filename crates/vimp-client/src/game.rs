@@ -44,6 +44,10 @@ pub trait Game {
     fn delete(&mut self, entity: GameRef);
     fn exists(&mut self, entity: GameRef) -> bool;
     fn entity_pos(&mut self, entity: GameRef) -> Option<[f32; 3]>;
+    /// An entity's model hash (0 if unknown): for entities other plugins made.
+    fn entity_model(&mut self, _entity: GameRef) -> u64 {
+        0
+    }
     /// Moves a remote player's ped toward `target` (tasks or set coords, the game's choice);
     /// `snap` asks for a teleport (large error, first placement).
     fn drive_ped(&mut self, ped: GameRef, target: &PlayerState, snap: bool);

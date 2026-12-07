@@ -351,4 +351,35 @@ fn room_code_join_through_rendezvous() {
 }
 
 #[allow(dead_code)]
+/// A vehicle another plugin spawned (VI Menu), handed over with `network_entity`: announced with
+/// EntityCreate, owned by its spawner, copied in the other game while parked (nobody drives it),
+/// and deleted for everyone when the plugin deletes it.
+#[test]
+fn shared_spawn_is_networked_while_parked() {
+    let mut rig = Rig::new(Box::new(OneResource { data: b"print('hi')".to_vec(), lie: false }), ServerConfig::default());
+    let a = rig.add("Ann", [100.0, 200.0, 30.0], "");
+    let b = rig.add("Bob", [110.0, 200.0, 30.0], "");
+    let car = rig.g(a).make(EntityKind::Vehicle, CAR, [104.0, 200.0, 30.0], 1.5);
+    assert!(!rig.clients[a].0.network_entity(car, EntityKind::Vehicle), "refused before joining");
+    rig.until("both joined", |r| r.c(a).phase == Phase::Ready && r.c(b).phase == Phase::Ready);
+    let ida = rig.c(a).me();
+    assert!(rig.clients[a].0.network_entity(car, EntityKind::Vehicle));
+    assert!(rig.clients[a].0.network_entity(car, EntityKind::Vehicle), "a repeat is harmless");
+    rig.until("the parked car is networked", |r| r.c(a).entity_refs().iter().any(|(_, _, g)| *g == Some(car)));
+    let (net, owner, _) = rig.c(a).entity_refs().into_iter().find(|(_, _, g)| *g == Some(car)).unwrap();
+    assert_eq!(owner, ida);
+    assert_eq!(rig.c(a).entity_refs().len(), 1, "announced once");
+    assert!(rig.g(a).entities.contains_key(&car), "Ann's car is hers, not replaced");
+    rig.until("Bob has a copy where it is parked", |r| {
+        let refs = r.c(b).entity_refs();
+        let Some((_, _, Some(copy))) = refs.iter().find(|(id, _, _)| *id == net).copied() else { return false };
+        r.g(b).entities.get(&copy).is_some_and(|e| e.model == CAR && dist(e.pos, [104.0, 200.0, 30.0]) < 0.5)
+    });
+    assert_eq!(rig.g(b).of_kind(EntityKind::Vehicle).len(), 1);
+    // The plugin deletes it (VI Menu's "replace last"): gone for Bob too.
+    rig.g(a).entities.remove(&car);
+    rig.until("Bob's copy is gone", |r| r.g(b).of_kind(EntityKind::Vehicle).is_empty() && !r.c(b).entity_refs().iter().any(|(id, _, _)| *id == net));
+    assert!(rig.c(a).entity_refs().is_empty());
+}
+
 fn _shared_is_rc(_: &Shared) {}

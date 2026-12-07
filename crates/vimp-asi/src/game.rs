@@ -462,6 +462,10 @@ impl Game for LarpGame {
         self.coords(entity)
     }
 
+    fn entity_model(&mut self, entity: GameRef) -> u64 {
+        self.model(entity)
+    }
+
     fn drive_ped(&mut self, ped: GameRef, target: &PlayerState, snap: bool) {
         let _ = snap;
         self.set_coords(ped, target.pos);

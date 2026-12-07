@@ -3,7 +3,7 @@
 //! and runs the UI. Client scripts plug in through [`ClientScripts`].
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -191,6 +191,10 @@ pub struct Client {
     script_spawns: Vec<(Ticket, EntityKind, u64, [f32; 3], f32, u32, bool)>,
     /// The local player's jumps, sent as flags::JUMPING.
     jump: JumpDetector,
+    /// Entities other plugins made (VI Menu's spawns), to announce on the next tick.
+    external: Vec<(GameRef, EntityKind)>,
+    /// Those announced: deleted for everyone when they stop existing here.
+    shared: HashSet<GameRef>,
 }
 
 impl Client {
@@ -221,6 +225,8 @@ impl Client {
             rv_sent_ms: 0,
             script_spawns: Vec::new(),
             jump: JumpDetector::default(),
+            external: Vec::new(),
+            shared: HashSet::new(),
         }
     }
 
@@ -234,6 +240,18 @@ impl Client {
 
     pub fn player_id(&self) -> Option<u16> {
         (self.phase == Phase::Ready).then(|| self.world.borrow().me)
+    }
+
+    /// An entity another plugin made (VI Menu's vehicle spawns): networked from the next tick,
+    /// owned by us, as a world vehicle we drive is. False when not playing.
+    pub fn network_entity(&mut self, entity: GameRef, kind: EntityKind) -> bool {
+        if self.phase != Phase::Ready || !valid(entity) {
+            return false;
+        }
+        if !self.external.iter().any(|(r, _)| *r == entity) {
+            self.external.push((entity, kind));
+        }
+        true
     }
 
     fn log(&self, line: &str) {
@@ -343,6 +361,8 @@ impl Client {
         self.remotes.clear();
         self.ents.clear();
         self.pending_creates.clear();
+        self.external.clear();
+        self.shared.clear();
         self.downloads.clear();
         let mut w = self.world.borrow_mut();
         let log = std::mem::take(&mut w.log);
@@ -398,6 +418,7 @@ impl Client {
         self.pump(now_ms);
         if self.phase == Phase::Ready {
             self.local(now_ms);
+            self.externals();
             self.scripts.tick(&self.world, now_ms);
             self.requests();
             self.remote_players(now_ms);
@@ -802,12 +823,21 @@ impl Client {
         self.last_send_ms = now_ms;
         state.time_ms = now_ms as u32;
         self.send(Channel::Sequenced, &ClientMsg::State(state));
-        // Entities we own.
+        // Entities we own; shared spawns that are gone here (deleted by the plugin that made them)
+        // are deleted for everyone.
         let mut states = Vec::new();
+        let mut gone = Vec::new();
         {
             let mut g = self.game.borrow_mut();
             for (id, e) in &self.ents {
                 if e.owner != me {
+                    continue;
+                }
+                if let Slot::Live { entity, .. } = e.slot
+                    && self.shared.contains(&entity)
+                    && !g.exists(entity)
+                {
+                    gone.push((*id, entity));
                     continue;
                 }
                 if let Slot::Live { entity, .. } = e.slot
@@ -818,8 +848,45 @@ impl Client {
                 }
             }
         }
+        for (net_id, entity) in gone {
+            self.send(Channel::Reliable, &ClientMsg::EntityDelete { net_id });
+            self.ents.remove(&net_id);
+            self.shared.remove(&entity);
+            let mut w = self.world.borrow_mut();
+            w.entities.remove(&net_id);
+            w.handles.forget(entity);
+        }
         for chunk in states.chunks(20) {
             self.send(Channel::Unreliable, &ClientMsg::EntityStates(chunk.to_vec()));
+        }
+    }
+
+    /// Announces the entities queued by [`Client::network_entity`].
+    fn externals(&mut self) {
+        for (entity, kind) in std::mem::take(&mut self.external) {
+            let known = self.world.borrow().net_id_of(entity).is_some() || self.pending_creates.values().any(|r| *r == entity);
+            if known {
+                continue;
+            }
+            let (model, state) = {
+                let mut g = self.game.borrow_mut();
+                if !g.exists(entity) {
+                    continue;
+                }
+                (g.entity_model(entity), g.entity_state(entity))
+            };
+            let Some(s) = state.filter(|_| model != 0) else {
+                self.log("vimp: a shared spawn has no model or position; not networked");
+                continue;
+            };
+            let local_id = {
+                let mut w = self.world.borrow_mut();
+                w.next_local_id = w.next_local_id.wrapping_add(1).max(1);
+                w.next_local_id
+            };
+            self.pending_creates.insert(local_id, entity);
+            self.shared.insert(entity);
+            self.send(Channel::Reliable, &ClientMsg::EntityCreate { local_id, kind, model, pos: s.pos, heading: s.rot[2] });
         }
     }
 
