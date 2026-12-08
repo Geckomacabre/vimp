@@ -19,6 +19,7 @@ use std::net::{SocketAddr, ToSocketAddrs};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use vimp_client::interp::{lerp_angle, Sample};
 use vimp_client::stub::StubGame;
 use vimp_client::{Client, ClientConfig, NoClientScripts, Phase, PopulationConfig};
 use vimp_proto::{EntityKind, PlayerState};
@@ -137,7 +138,24 @@ fn main() {
             while seen.len() > 1 && seen[1].at <= due {
                 seen.pop_front();
             }
-            if let Some(m) = seen.front().copied().filter(|m| m.at <= due) {
+            // Blended between the two moments around then (stepping from one to the next, re-sent on
+            // the ghost's own 20 Hz clock, made it jerk and snap on the host's screen).
+            let blended = match (seen.front().copied(), seen.get(1).copied()) {
+                (Some(m0), Some(m1)) if m0.at <= due && m1.at > m0.at => {
+                    let t = (due - m0.at).as_secs_f32() / (m1.at - m0.at).as_secs_f32();
+                    let t = t.clamp(0.0, 1.0);
+                    let car = match (m0.car, m1.car) {
+                        (Some((model, r0)), Some((m1model, r1))) if model == m1model => {
+                            Some((model, [lerp_angle(r0[0], r1[0], t), lerp_angle(r0[1], r1[1], t), lerp_angle(r0[2], r1[2], t)]))
+                        }
+                        (c0, c1) => if t < 0.5 { c0 } else { c1 },
+                    };
+                    Some(Moment { at: due, state: PlayerState::lerp(&m0.state, &m1.state, t), car })
+                }
+                (Some(m0), _) if m0.at <= due => Some(m0),
+                _ => None,
+            };
+            if let Some(m) = blended {
                 let mut g = game.borrow_mut();
                 let mut s = m.state;
                 s.vehicle = 0;
