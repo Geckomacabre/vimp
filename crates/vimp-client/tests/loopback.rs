@@ -1311,3 +1311,27 @@ fn coop_quick_chat_teleport_and_summon() {
     rig.clients[b].0.chat("/accept");
     assert_eq!(rig.g(b).teleports.len(), 1, "a summon is used once");
 }
+
+/// `share_props`: a prop Ann has (a trainer's spawn) is found among the game's objects and
+/// shown in Bob's game; the map's own objects and far ones are not.
+#[test]
+fn coop_props_are_shared() {
+    let on = vimp_client::CoopConfig { share_props: true, ..Default::default() };
+    let (mut rig, a, b) = coop_rig(on, vimp_client::CoopConfig::default());
+    let (prop, far) = {
+        let mut g = rig.g(a);
+        g.lists = true;
+        let prop = g.make(EntityKind::Object, 0x5151, [105.0, 200.0, 30.0], 0.0);
+        let far = g.make(EntityKind::Object, 0x5252, [900.0, 200.0, 30.0], 0.0);
+        g.make(EntityKind::Object, 0x5353, [104.0, 200.0, 30.0], 0.0);
+        g.own_props.insert(prop);
+        g.own_props.insert(far);
+        (prop, far)
+    };
+    rig.until("Bob has Ann's prop", |r| r.g(b).of_kind(EntityKind::Object).iter().any(|(_, e)| e.model == 0x5151));
+    rig.run_for(200);
+    let models: Vec<u64> = rig.g(b).of_kind(EntityKind::Object).iter().map(|(_, e)| e.model).collect();
+    assert_eq!(models, vec![0x5151], "only Ann's near prop");
+    assert!(rig.c(a).entity_refs().iter().any(|(_, o, g)| *g == Some(prop) && *o == rig.c(a).me()), "owned by Ann");
+    assert!(!rig.c(a).entity_refs().iter().any(|(_, _, g)| *g == Some(far)));
+}

@@ -38,6 +38,7 @@ What was **seen in a real two-player game** is kept apart from what is only writ
 | 🧪 | Map blips on other players | New, **off by default** (`friend_blips = 1`) |
 | 🧪 | Shared wanted level: everyone's stars are shown; when a friend loses the police, so do you | New, **off by default** (`shared_wanted = 1`); raising a friend's level to yours is not possible yet (no usable native) |
 | 📝 | Quick chat (8 lines), teleport to a friend, summon a friend (they must accept) | In the code, not yet confirmed (F7 > Co-op, or `/q`, `/tp`, `/summon`, `/accept`, `/deny`) |
+| 🧪 | Shared props: props you spawn show up for everyone | New, **off by default** (`share_props = 1`: vimp looks through the game's objects for ones you spawned near you); VI Menu's prop spawner can also hand its props to vimp directly once it calls `vimp_network_entity(lo, hi, 1)` |
 | 🧪 | Falls and crouch: a copy falls when its player falls, gets up when they do, crouches with them | New, **off by default** (`stance_sync = 1` on both PCs); crouch is read with a native not yet seen working; no prone |
 | 🧪 | Shared NPCs and traffic | Didn't work; reworked in release y, **off by default** (`shared_population = 1` on both PCs) |
 | 📝 | Damage and deaths beyond explosions, aiming poses | In the code, not yet confirmed |
@@ -260,6 +261,7 @@ Every key can also be set by an environment variable `VIMP_<KEY>` (`VIMP_NAME`, 
 | `world_sync` | 1 | Follow the server's time and weather |
 | `compass`, `friend_blips` | 1, 0 | Show the others' distance, direction and wanted stars; put a map blip on them (testing) |
 | `shared_wanted` | 0 | Lose the police when a friend does (testing) |
+| `share_props` | 0 | Share the props you spawn (mission-entity objects within 60 m that vimp did not make, not attached); testing |
 
 </details>
 
