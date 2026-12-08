@@ -83,6 +83,7 @@ an address code (e.g. `7ZQ3M-0FV8K`) that can be typed instead of `ip:port`.
 | `crates/vimp-launcher` | `vimp-launcher.exe` (server browser, game start, pack updates) and `vimp-pack.exe` (release builder) |
 | `resources/` | Default resources (original code): spawnmanager, mapmanager, sessionmanager, chat, playernames, playerblips, races, basic-gamemode, hardcap, rconlog, example |
 | `server.cfg` | The default server config |
+| `vimenu/vimenu.asi` | A build of **VI Menu**, the trainer menu that ships in the pack beside vimp (F5 or RB + D-pad right opens it; set in `vimenu.ini`). Its source: [github.com/Geckomacabre/VIMenu](https://github.com/Geckomacabre/VIMenu) |
 
 ## Building
 
