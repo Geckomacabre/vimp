@@ -153,8 +153,8 @@ Two larp instances on one PC also work: start one with `VIMP_HOST=1`, the other 
 - **Shared NPCs and traffic** (**off by default**, `shared_population = 1` on both PCs; not yet
   seen working, see Status). Of two players within 85 m who both have it on, one game is the
   population host. Its sync area is 85 m around the point halfway between them, where its game
-  has its own population. Ten times a second it picks up to 12 cars (each with its driver) and
-  12 peds there, keeping those already shared so the set does not churn, and streams them; the
+  has its own population. Ten times a second it picks up to 12 cars and 12 peds there (a car's
+  driver comes with it and counts as one of the peds), keeping those already shared so the set does not churn, and streams them; the
   other game shows them as copies, turns its own density to 0 and removes its ambient peds and
   cars in the area. In the 2026-12-08 session (the earlier design, on by default) each game
   still had its own traffic.

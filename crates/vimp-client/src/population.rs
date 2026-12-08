@@ -10,7 +10,7 @@
 //!   its own population there (a game only makes peds and traffic around its own player). Ambient
 //!   peds and vehicles in it are found by Larp's `world_get_all` pool walk (else by sampling
 //!   `closest_ambient`). Ten times a second the nearest are chosen, at most `max_vehicles` cars
-//!   (each with its driver) and `max_peds` peds; those already shared are kept while they stay
+//!   and `max_peds` peds (a car's driver comes with it and counts as one of the peds); those already shared are kept while they stay
 //!   within [`KEEP`] x the radius and are not much further than a new one, so the set does not
 //!   churn. Each is networked (`EntityCreate { population: true }`) and streamed ten times a
 //!   second; one no longer chosen is let go (EntityDelete; the host's game keeps its own).
@@ -80,6 +80,14 @@ pub fn midpoint(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
 /// The host's sync centres: the midpoint between it and each follower.
 pub fn centres(host: [f32; 3], followers: &[[f32; 3]]) -> Vec<[f32; 3]> {
     followers.iter().map(|f| midpoint(host, *f)).collect()
+}
+
+/// The next time something done every `every` ms is due, on a fixed schedule: a tick that comes
+/// a little late does not push the rest back (`now + every` on a 25-40 ms tick gave ~8 a second,
+/// not 10); one far behind starts again from now.
+pub fn next_due(due: u64, now: u64, every: u64) -> u64 {
+    let every = every.max(1);
+    if now.saturating_sub(due) >= every { now + every } else { due + every }
 }
 
 /// This client's population role.
@@ -193,6 +201,20 @@ mod tests {
         assert_eq!(choose(vec![(1, 90.0)], &live, 85.0, 12), vec![1]);
         assert!(choose(vec![(1, 85.0 * KEEP + 1.0)], &live, 85.0, 12).is_empty());
         assert!(choose(vec![(2, 90.0)], &live, 85.0, 12).is_empty());
+    }
+
+    #[test]
+    fn ten_a_second_on_a_slow_tick() {
+        // Ticks every 35 ms: due times stay on the 100 ms grid, so 10 a second.
+        let (mut due, mut n) = (0u64, 0);
+        for now in (0..10_000u64).step_by(35) {
+            if now >= due {
+                due = next_due(due, now, 100);
+                n += 1;
+            }
+        }
+        assert!((99..=101).contains(&n), "{n}");
+        assert_eq!(next_due(100, 5000, 100), 5100, "far behind: from now");
     }
 
     #[test]

@@ -344,6 +344,10 @@ pub struct Client {
     /// the next line is due.
     pop_deleted: u32,
     next_pop_report_ms: u64,
+    /// Host churn since the last status line: entities shared, let go, and found despawned.
+    pop_shared_n: u32,
+    pop_dropped_n: u32,
+    pop_gone_n: u32,
     /// Arrivals and copy errors per player and entity, for the `vimp: net:` lines.
     pub net_stats: crate::netstats::NetStats,
     /// How often the tick runs and what its parts take (`vimp: tick:` lines).
@@ -405,6 +409,9 @@ impl Client {
             pop_list_vehicles: false,
             pop_deleted: 0,
             next_pop_report_ms: 0,
+            pop_shared_n: 0,
+            pop_dropped_n: 0,
+            pop_gone_n: 0,
             net_stats: Default::default(),
             tick_times: Default::default(),
             next_net_report_ms: 0,
@@ -571,15 +578,22 @@ impl Client {
                 doomed.push(entity);
             }
         }
+        let mut released = Vec::new();
         for e in self.ents.values() {
-            if let Slot::Live { entity, ours: true, .. } = e.slot {
-                doomed.push(entity);
+            match e.slot {
+                Slot::Live { entity, ours: true, .. } => doomed.push(entity),
+                Slot::Live { entity, .. } if e.adopted => released.push(entity),
+                _ => {}
             }
         }
         {
             let mut g = self.game.borrow_mut();
             for d in &doomed {
                 g.delete(*d);
+            }
+            // Cars of this game that stood for others' stay, damageable again.
+            for r in &released {
+                g.guard_replica(*r, false);
             }
         }
         self.remotes.clear();
@@ -909,9 +923,12 @@ impl Client {
                 } else if let Some(e) = self.ents.remove(&net_id)
                     && let Slot::Live { entity, .. } = e.slot
                 {
-                    // Not the vehicle we sit in, even if the server lets it go.
+                    // Not the vehicle we sit in, even if the server lets it go; not a car of this
+                    // game that stood for another's (it is let go, as it was before).
                     let mine = self.world.borrow().local.and_then(|l| l.vehicle).is_some_and(|v| v.entity == entity);
-                    if !mine {
+                    if e.adopted {
+                        self.game.borrow_mut().guard_replica(entity, false);
+                    } else if !mine {
                         self.game.borrow_mut().delete(entity);
                     }
                     self.world.borrow_mut().handles.forget(entity);
@@ -1261,7 +1278,7 @@ impl Client {
                     if now_ms < e.next_pop_send_ms {
                         continue;
                     }
-                    e.next_pop_send_ms = now_ms + self.cfg.population.rate_ms.max(20);
+                    e.next_pop_send_ms = population::next_due(e.next_pop_send_ms, now_ms, self.cfg.population.rate_ms.max(20));
                     if !g.exists(entity) {
                         pop_gone.push(*id);
                         continue;
@@ -1346,6 +1363,7 @@ impl Client {
             self.log(&format!("vimp: your vehicle {net} could not be read (no position): not sent"));
         }
         for net_id in pop_gone {
+            self.pop_gone_n += 1;
             self.drop_population(net_id);
         }
         for (net_id, entity) in gone {
@@ -1831,7 +1849,14 @@ impl Client {
                             damage.push(ClientMsg::Damage { victim: Victim::Entity(id), amount: a, weapon: my_weapon });
                         }
                         if out.respawn && my_vehicle != Some(entity) {
-                            g.delete(entity);
+                            if e.adopted {
+                                // A car of this game: left as it is, and a copy made instead.
+                                g.guard_replica(entity, false);
+                                e.adopted = false;
+                                e.guarded = false;
+                            } else {
+                                g.delete(entity);
+                            }
                             e.slot = Slot::None;
                             e.placed = false;
                             e.foot = Foot::default();
@@ -1922,7 +1947,9 @@ impl Client {
         to_spawn.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
         // Another player's car this game already has (a parked car both games show, the one they
         // just got into): that car stands for it, not a second one made on top of it.
-        to_spawn.retain(|&(id, _)| !self.adopt_twin(id, me, my_vehicle));
+        let ids: Vec<u32> = to_spawn.iter().map(|(id, _)| *id).collect();
+        let adopted = self.adopt_twins(&ids, me, my_vehicle);
+        to_spawn.retain(|(id, _)| !adopted.contains(id));
         let room = if pc.max_spawning == 0 { usize::MAX } else { pc.max_spawning.saturating_sub(spawning) };
         for (id, _) in to_spawn.into_iter().take(room) {
             let Some(e) = self.ents.get_mut(&id) else { continue };
@@ -1935,15 +1962,17 @@ impl Client {
         }
     }
 
-    /// For another player's vehicle with no replica yet: a car of its model this game already has
-    /// where it was networked or is now (within [`veh::TWIN_RADIUS`], nobody at the wheel) is taken
-    /// to stand for it. One of our own shared ambient cars may be that twin: it stops being shared
-    /// (one car, not two records of it). Searched once per vehicle; whether one was taken.
-    fn adopt_twin(&mut self, id: u32, me: u16, my_vehicle: Option<GameRef>) -> bool {
-        let (model, at) = {
-            let Some(e) = self.ents.get_mut(&id) else { return false };
+    /// For other players' vehicles with no replica yet: a car of the model this game already has
+    /// where one was networked or is now (within [`veh::TWIN_RADIUS`], nobody at the wheel) is taken
+    /// to stand for it. One listing of the game's vehicles for all of them (a listing is a pool walk).
+    /// One of our own shared ambient cars may be a twin: it stops being shared (one car, not two
+    /// records of it). Each vehicle is searched for once. Returns the ids that took a twin.
+    fn adopt_twins(&mut self, ids: &[u32], me: u16, my_vehicle: Option<GameRef>) -> HashSet<u32> {
+        let mut want: Vec<(u32, u64, Vec<[f32; 3]>)> = Vec::new();
+        for &id in ids {
+            let Some(e) = self.ents.get_mut(&id) else { continue };
             if e.kind != EntityKind::Vehicle || e.owner == me || e.twin_checked || !matches!(e.slot, Slot::None) {
-                return false;
+                continue;
             }
             e.twin_checked = true;
             let mut at = vec![e.spawn_pos];
@@ -1952,35 +1981,47 @@ impl Client {
             {
                 at.push(s.pos);
             }
-            (e.model, at)
-        };
+            want.push((id, e.model, at));
+        }
+        let mut done = HashSet::new();
+        if want.is_empty() {
+            return done;
+        }
+        let points: Vec<[f32; 3]> = want.iter().flat_map(|w| w.2.iter().copied()).collect();
+        let near = self.game.borrow_mut().vehicles_near(&points, veh::TWIN_RADIUS);
+        if near.is_empty() {
+            return done;
+        }
         let shared: HashMap<GameRef, u32> = self.pop_live.iter().map(|(n, r)| (*r, *n)).collect();
         let mut taken = self.game_refs();
         taken.retain(|r| !shared.contains_key(r));
         taken.extend(my_vehicle);
-        let near = self.game.borrow_mut().vehicles_near(&at, veh::TWIN_RADIUS);
-        let Some(twin) = veh::pick_twin(model, &at, &near, &taken, veh::TWIN_RADIUS) else { return false };
-        if let Some(&n) = shared.get(&twin) {
-            self.drop_population(n);
+        for (id, model, at) in want {
+            let Some(twin) = veh::pick_twin(model, &at, &near, &taken, veh::TWIN_RADIUS) else { continue };
+            taken.insert(twin);
+            if let Some(&n) = shared.get(&twin) {
+                self.drop_population(n);
+            }
             self.pop_known.remove(&twin);
+            {
+                let mut g = self.game.borrow_mut();
+                g.adopt_vehicle(twin);
+                g.guard_replica(twin, true);
+            }
+            let Some(e) = self.ents.get_mut(&id) else { continue };
+            e.slot = Slot::Live { entity: twin, model, ours: false };
+            e.adopted = true;
+            e.guarded = true;
+            e.placed = false;
+            e.vehicle.forget_replica();
+            let owner = e.owner;
+            if let Some(info) = self.world.borrow_mut().entities.get_mut(&id) {
+                info.game = Some(twin);
+            }
+            self.log(&format!("vimp: player {owner}'s vehicle {id} (model {model:#x}) is a car this game already has: that car is used, no copy made"));
+            done.insert(id);
         }
-        {
-            let mut g = self.game.borrow_mut();
-            g.adopt_vehicle(twin);
-            g.guard_replica(twin, true);
-        }
-        let Some(e) = self.ents.get_mut(&id) else { return false };
-        e.slot = Slot::Live { entity: twin, model, ours: false };
-        e.adopted = true;
-        e.guarded = true;
-        e.placed = false;
-        e.vehicle.forget_replica();
-        let owner = e.owner;
-        if let Some(info) = self.world.borrow_mut().entities.get_mut(&id) {
-            info.game = Some(twin);
-        }
-        self.log(&format!("vimp: player {owner}'s vehicle {id} (model {model:#x}) is a car this game already has: that car is used, no copy made"));
-        true
+        done
     }
 
     // ---- population
@@ -1996,6 +2037,7 @@ impl Client {
 
     fn drop_population(&mut self, net_id: u32) {
         if let Some(r) = self.pop_live.remove(&net_id) {
+            self.pop_dropped_n += 1;
             self.send(Channel::Reliable, &ClientMsg::EntityDelete { net_id });
             self.ents.remove(&net_id);
             let mut w = self.world.borrow_mut();
@@ -2015,13 +2057,17 @@ impl Client {
             self.next_pop_report_ms = now_ms + 15_000;
             let replicas = self.ents.values().filter(|e| e.owner != self.world.borrow().me && matches!(e.slot, Slot::Live { .. })).count();
             let line = format!(
-                "vimp: population status: {:?}, listing {}, networked here {}, others' copies shown {}, own ambient deleted {}",
+                "vimp: population status: {:?}, listing {}, networked here {} (in 15 s: {} shared, {} let go, {} despawned first), others' copies shown {}, own ambient deleted {}",
                 self.role,
                 if self.pop_listed { "yes" } else { "no (sampling)" },
                 self.pop_live.len(),
+                self.pop_shared_n,
+                self.pop_dropped_n,
+                self.pop_gone_n,
                 replicas,
                 self.pop_deleted
             );
+            (self.pop_shared_n, self.pop_dropped_n, self.pop_gone_n) = (0, 0, 0);
             self.log(&line);
         }
         match self.role.clone() {
@@ -2144,7 +2190,7 @@ impl Client {
                 if now_ms < self.next_pop_select_ms {
                     return;
                 }
-                self.next_pop_select_ms = now_ms + pc.rate_ms.max(20);
+                self.next_pop_select_ms = population::next_due(self.next_pop_select_ms, now_ms, pc.rate_ms.max(20));
                 let t = Instant::now();
                 self.select_population(&centres, &local);
                 self.tick_times.part("pop-select", t);
@@ -2294,6 +2340,7 @@ impl Client {
             self.pending_creates.insert(local_id, e);
             self.pop_pending.insert(e);
             self.send(Channel::Reliable, &ClientMsg::EntityCreate { local_id, kind, model, pos: s.pos, heading: s.rot[2], population: true });
+            self.pop_shared_n += 1;
             budget -= 1;
         }
     }

@@ -72,8 +72,8 @@ shared_population = 0
 ; Who runs it: the highest population_priority (1..255), then the lowest player id (usually the
 ; one hosting). Give the faster PC a higher number.
 population_priority = 1
-; The shared area around the point halfway between you (m), and at most this many cars (each
-; with its driver) and peds on foot.
+; The shared area around the point halfway between you (m), and at most this many cars and
+; peds (a shared car's driver is one of the peds).
 shared_population_radius = 85
 shared_population_vehicles = 12
 shared_population_peds = 12
