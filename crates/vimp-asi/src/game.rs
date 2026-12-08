@@ -55,6 +55,15 @@ const PRESSING_HORN: u64 = 0x379E_C409_C764_E2E7;
 const HORN_FOR: u64 = 0x7301_8455_AC00_2583;
 /// _STOP_VEHICLE_HORN(v) (0x4A95A40).
 const STOP_HORN: u64 = 0xF11E_7CCD_193A_47CC;
+/// A vehicle state flag by hash (0x4A83F70 -> 0x4AB14C0): the bit of the flag's index (0x6BEE0) in
+/// the vehicle light component's resolved mask (component+0x20, as the game's own test 0x6BD00 ->
+/// 0x4EC39F0 reads it). VISE calls it _GET_LIGHTS_STATE; it takes any flag hash.
+const FLAG_SET: u64 = 0x67AB_7A08_3869_3A63;
+/// Headlights on: the flag the car's light logic (0x4EC4230) computes from the light mode and time
+/// of day, and SET_VEHICLE_LIGHTS (0x58E01F0) requests (key at 0x146700B88).
+const FLAG_HEADLIGHTS: u32 = 0xC6A2_C4F2;
+/// Full beam: the flag SET_VEHICLE_FULLBEAM (0x4A9D610) requests (key at 0x146700B8C).
+const FLAG_FULLBEAM: u32 = 0xE3A0_BAC9;
 /// A replica's horn sounds this long per call, and is called again before it ends while held.
 const HORN_MS: u64 = 1500;
 const HORN_AGAIN: std::time::Duration = std::time::Duration::from_millis(1000);
@@ -1208,13 +1217,20 @@ impl Game for LarpGame {
     }
 
     /// SET_VEHICLE_ENGINE_ON(v, 1, 1, 0): the game's scripts.
-    /// Engine, siren and horn, as far as this build can read them: the engine from
-    /// GET_IS_VEHICLE_ENGINE_RUNNING, the siren from IS_VEHICLE_SIREN_ON, the horn from the driver
-    /// pressing it (_IS_PED_PRESSING_HORN). Lights have no reader known to be one (the candidate
-    /// 0x869C1F4818C690F1 reads a byte of the vehicle's component whose meaning is not known).
+    /// Engine, lights, full beam, siren and horn, as far as this build can read them: the engine
+    /// from GET_IS_VEHICLE_ENGINE_RUNNING, lights and full beam from their state flags (FLAG_SET),
+    /// the siren from IS_VEHICLE_SIREN_ON, the horn from the driver pressing it.
     fn vehicle_switches(&mut self, v: GameRef) -> (u16, u16) {
         let (mut on, mut known) = (0u16, 0u16);
         let yes = |r: [u64; 4]| r[0] & 0xFF != 0;
+        for (flag, bit) in [(FLAG_HEADLIGHTS, vehicle_flags::LIGHTS), (FLAG_FULLBEAM, vehicle_flags::HIGH_BEAMS)] {
+            if let Some(r) = self.n.call_hash(FLAG_SET, &[v[0], v[1], u64::from(flag)]) {
+                known |= bit;
+                if yes(r) {
+                    on |= bit;
+                }
+            }
+        }
         if let Some(r) = self.n.call_hash(ENGINE_RUNNING, &[v[0], v[1]]) {
             known |= vehicle_flags::ENGINE;
             if yes(r) {
@@ -1257,10 +1273,9 @@ impl Game for LarpGame {
     // - health: GET/SET_VEHICLE_BODY_HEALTH, _ENGINE_HEALTH, _PETROL_TANK_HEALTH (floats; the
     //   scripts set body and engine to 0..1, the tank to 1000.0); a repair: SET_VEHICLE_FIXED(v).
     // - looks (paint, neon, tint, styling): recipes per category, carlook.rs.
-    // - switches (vehicle_switches): engine, siren and horn, partly by hash (see ENGINE_RUNNING).
+    // - switches (vehicle_switches): engine, lights, full beam, siren and horn, partly by hash.
     // Not synced, no pair in the table: colours (GET_VEHICLE_COLOURS only), mods
-    // (SET_VEHICLE_MOD_KIT only), plate text, livery (neither); switches: lights, full beam,
-    // indicators (setters only).
+    // (SET_VEHICLE_MOD_KIT only), plate text, livery (neither); indicators (setter only).
     // Writers run only on vehicles another player owns: replicas vimp made and holds as its own
     // mission entities (a car of ours someone else now drives keeps its maker's script).
 
@@ -1348,6 +1363,14 @@ impl Game for LarpGame {
             }
             VehicleOp::Switch { flag: vehicle_flags::ENGINE, on } => {
                 self.n.call("SET_VEHICLE_ENGINE_ON", &[a, b, u64::from(on), 1, 0]);
+            }
+            // SET_VEHICLE_LIGHTS(v, 2) on, (v, 1) off (0x58E01F0: 2 requests the headlights flag
+            // set, 1 cleared); SET_VEHICLE_FULLBEAM(v, on).
+            VehicleOp::Switch { flag: vehicle_flags::LIGHTS, on } => {
+                self.n.call("SET_VEHICLE_LIGHTS", &[a, b, if on { 2 } else { 1 }]);
+            }
+            VehicleOp::Switch { flag: vehicle_flags::HIGH_BEAMS, on } => {
+                self.n.call("SET_VEHICLE_FULLBEAM", &[a, b, u64::from(on)]);
             }
             VehicleOp::Switch { flag: vehicle_flags::SIREN, on } => {
                 self.n.call_hash(SET_SIREN, &[a, b, u64::from(on)]);
