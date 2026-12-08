@@ -8,12 +8,13 @@ pub mod codec;
 pub mod joincode;
 pub mod model;
 pub mod msg;
+pub mod status;
 pub mod value;
 pub mod weather;
 
 pub use codec::DecodeError;
 pub use msg::{
-    BagId, ClientMsg, EntityKind, EntityState, FileInfo, MAX_LOOK_ITEMS, PROTOCOL_VERSION, PlayerState, ResourceInfo, SERVER_ID, ServerMsg, Victim,
+    BagId, ClientMsg, EntityKind, EntityState, FileInfo, MAX_LOOK_ITEMS, PROTOCOL_TAG, PROTOCOL_VERSION, PlayerState, ResourceInfo, SERVER_ID, ServerMsg, Victim,
     WorldState, entity_flags, file_hash, flags, manifest_hash,
 };
 pub use value::Value;

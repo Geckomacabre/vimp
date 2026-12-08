@@ -431,17 +431,20 @@ impl Server {
         let mut it = text.splitn(3, ' ');
         match it.next().unwrap_or("") {
             "getinfo" => {
+                // The status query (server browsers, the launcher's LAN search); see
+                // vimp_proto::status. Same answer from a dedicated and a listen server.
                 let w = self.world.borrow();
-                let reply = format!(
-                    "infoResponse\n\\hostname\\{}\\clients\\{}\\sv_maxclients\\{}\\protocol\\{}\\challenge\\{}",
-                    w.hostname,
-                    w.active().count(),
-                    w.max_clients,
-                    PROTOCOL_VERSION,
-                    it.next().unwrap_or("")
-                );
+                let info = vimp_proto::status::ServerInfo {
+                    hostname: w.hostname.clone(),
+                    clients: u16::try_from(w.active().count()).unwrap_or(u16::MAX),
+                    max_clients: w.max_clients,
+                    protocol: Some(PROTOCOL_VERSION),
+                    challenge: vimp_proto::status::parse_query(&text).unwrap_or_default(),
+                    password: Some(!self.cfg.password.is_empty()),
+                    version: env!("CARGO_PKG_VERSION").to_string(),
+                };
                 drop(w);
-                self.net.send_oob(from, reply.as_bytes());
+                self.net.send_oob(from, info.encode().as_bytes());
             }
             "rv" if Some(from) == self.rendezvous => match vimp_net::punch::parse_reply(&text) {
                 Some(vimp_net::punch::RvReply::Registered { code, public }) => {

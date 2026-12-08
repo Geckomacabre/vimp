@@ -298,6 +298,68 @@ fn listen_server_getinfo_and_rcon() {
     assert!(replies.iter().any(|r| r == "print Invalid password."), "{replies:?}");
 }
 
+/// Sends `texts` out of band and collects the answers for up to 2 s.
+fn ask(rig: &mut Rig, probe: &mut vimp_net::Host, texts: &[&str], want: usize) -> Vec<String> {
+    let addr = rig.server.local_addr();
+    for t in texts {
+        probe.send_oob(addr, t.as_bytes());
+    }
+    let mut replies = Vec::new();
+    let t = Instant::now();
+    while replies.len() < want && t.elapsed() < Duration::from_secs(2) {
+        rig.step();
+        probe.update(Instant::now());
+        while let Some(e) = probe.poll() {
+            if let vimp_net::Event::Oob(_, d) = e {
+                replies.push(String::from_utf8_lossy(&d).into_owned());
+            }
+        }
+    }
+    replies
+}
+
+#[test]
+fn status_query_beside_a_normal_join() {
+    use vimp_proto::status::{ServerInfo, query};
+    let cfg = ServerConfig { hostname: "browse me".into(), password: "pw".into(), max_clients: 4, ..Default::default() };
+    let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), cfg);
+    let mut probe = vimp_net::Host::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    // A launcher's padded query, an old tool's bare one, and packets no server knows: those get
+    // no answer and change nothing.
+    let q = query("launch1");
+    let replies = ask(&mut rig, &mut probe, &[&q, "getinfo old7", "getstatus", "\u{1}\u{2}junk"], 2);
+    let infos: Vec<ServerInfo> = replies.iter().filter_map(|r| ServerInfo::decode(r)).collect();
+    assert_eq!(infos.len(), 2, "{replies:?}");
+    let new = infos.iter().find(|i| i.challenge == "launch1").expect("padded query answered");
+    assert_eq!((new.hostname.as_str(), new.clients, new.max_clients), ("browse me", 0, 4));
+    assert_eq!(new.protocol, Some(vimp_proto::PROTOCOL_VERSION));
+    assert_eq!(new.password, Some(true));
+    assert!(!new.version.is_empty());
+    assert!(infos.iter().any(|i| i.challenge == "old7"), "bare query answered");
+    assert!(replies.iter().all(|r| r.len() <= q.len()), "no answer larger than the padded question");
+    assert!(replies.iter().all(|r| r.starts_with("infoResponse\n\\hostname\\browse me\\clients\\")), "the old key order is kept");
+
+    // An ordinary client (the plugin's join path, unchanged) joins as before, queries keep
+    // coming in while it does, and the count follows.
+    let a = rig.add("Ann", [0.0; 3], "pw");
+    for i in 0..200 {
+        if i % 20 == 0 {
+            probe.send_oob(rig.server.local_addr(), query("mid").as_bytes());
+        }
+        rig.step();
+        if rig.c(a).phase == Phase::Ready {
+            break;
+        }
+    }
+    assert_eq!(rig.c(a).phase, Phase::Ready);
+    let replies = ask(&mut rig, &mut probe, &[&query("after")], 1);
+    let after = replies.iter().filter_map(|r| ServerInfo::decode(r)).find(|i| i.challenge == "after").expect("answer after the join");
+    assert_eq!(after.clients, 1);
+    let mut rig2 = Rig::new(Box::new(OneResource { data: Vec::new(), lie: false }), ServerConfig::default());
+    let r = ask(&mut rig2, &mut probe, &[&query("o")], 1);
+    assert_eq!(r.iter().filter_map(|r| ServerInfo::decode(r)).find(|i| i.challenge == "o").and_then(|i| i.password), Some(false));
+}
+
 #[test]
 fn room_code_join_through_rendezvous() {
     // The rendezvous service, the server registering with it, a client joining by room code.

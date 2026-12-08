@@ -36,6 +36,22 @@ use crate::game::LarpGame;
 use crate::host::ListenServer;
 use crate::ini::{Ini, vk_of};
 
+/// The protocol as plain text in the built file (`vimp-protocol=N;`): the launcher reads it to
+/// check a pack's vimp.asi matches a server without loading the plugin.
+#[used]
+static PROTOCOL_TAG: [u8; vimp_proto::PROTOCOL_TAG.len()] = tag_bytes(vimp_proto::PROTOCOL_TAG);
+
+const fn tag_bytes<const N: usize>(s: &str) -> [u8; N] {
+    let b = s.as_bytes();
+    let mut out = [0u8; N];
+    let mut i = 0;
+    while i < N {
+        out[i] = b[i];
+        i += 1;
+    }
+    out
+}
+
 static ANCHOR: u8 = 0;
 /// Key changes from the host's handler: (vk, down).
 static KEYS: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
@@ -283,7 +299,7 @@ fn run() {
     let dir = module_dir();
     let ini_path = std::env::var_os("VIMP_INI").map(PathBuf::from).unwrap_or_else(|| dir.join("vimp.ini"));
     let ini = Ini::load(&ini_path, &|k| std::env::var(k).ok());
-    ffi::log(&format!("vimp {}: settings {}", env!("CARGO_PKG_VERSION"), ini_path.display()));
+    ffi::log(&format!("vimp {} (protocol {}): settings {}", env!("CARGO_PKG_VERSION"), vimp_proto::status::protocol_in(&PROTOCOL_TAG).unwrap_or(0), ini_path.display()));
     let natives = load_natives(&ini, &dir);
     let rendezvous = Some(ini.get("rendezvous")).filter(|s| !s.is_empty()).and_then(|s| s.to_socket_addrs().ok()).and_then(|mut a| a.find(SocketAddr::is_ipv4));
     let cfg = ClientConfig {

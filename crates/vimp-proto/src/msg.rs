@@ -10,8 +10,16 @@
 
 use crate::codec::{DecodeError, Reader, Result, Writer};
 
+macro_rules! protocol_version {
+    () => {
+        6
+    };
+}
 /// Bumped on every incompatible change; Hello carries it and the server refuses others.
-pub const PROTOCOL_VERSION: u16 = 6;
+pub const PROTOCOL_VERSION: u16 = protocol_version!();
+/// The protocol as text, kept in built binaries (vimp.asi) so a launcher can tell which
+/// protocol a plugin file speaks without loading it (see [`crate::status::protocol_in`]).
+pub const PROTOCOL_TAG: &str = concat!("vimp-protocol=", protocol_version!(), ";");
 /// Player id meaning "the server" (event source) or "nobody" (entity owner).
 pub const SERVER_ID: u16 = 0xFFFF;
 /// Most appearance items (clothing, hair) in one look.
