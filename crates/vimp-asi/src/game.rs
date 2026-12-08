@@ -1393,6 +1393,12 @@ impl Game for LarpGame {
         out
     }
 
+    /// GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS(v), then IS_VEHICLE_SEAT_FREE(v, seat) from seat 0.
+    fn free_seat(&mut self, v: GameRef) -> Option<i8> {
+        let max = self.n.call("GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS", &[v[0], v[1]])?[0] as u32 as i32;
+        (0..max.clamp(0, 15) as i8).find(|&seat| self.n.call("IS_VEHICLE_SEAT_FREE", &[v[0], v[1], i64::from(seat) as u64]).is_some_and(|r| r[0] & 0xFF != 0))
+    }
+
     /// SET_ENTITY_AS_MISSION_ENTITY(v, 1, 1), as for vimp's own spawns, unless a script holds it
     /// already (IS_ENTITY_A_MISSION_ENTITY: the protagonist's car stays its script's).
     fn adopt_vehicle(&mut self, vehicle: GameRef) {

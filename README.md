@@ -39,6 +39,7 @@ What was **seen in a real two-player game** is kept apart from what is only writ
 | 📝 | Time and weather following the host | In the code, not yet confirmed |
 | 📝 | Car damage, lock, doors, windows, tyres, health, looks and switches | In the code, not yet confirmed |
 | 📝 | Entering and leaving cars with the game's animations | In the code, not yet confirmed |
+| 📝 | Riding as a passenger: others' copies sit in the seat they sit in; F7 > Co-op > "Get in a friend's car" (`/board`) puts you in a free seat of the nearest friend's car | In the code, not yet confirmed |
 | ❌ | Car colour indices, mods, plate text, livery, indicators | No way found yet on this build |
 | ❌ | Custom streamed assets; HTML NUI | Not possible yet (see NUI-lite) |
 
@@ -54,6 +55,7 @@ What was **seen in a real two-player game** is kept apart from what is only writ
 |---|---|
 | **F7** | vimp menu |
 | **T** | Chat (`/command` runs a command) |
+| `/board` | Get in a free seat of the nearest friend's car (within 15 m) |
 | **F5** | VI Menu |
 
 > 🌍 **Over the internet:** forward the host's UDP port **30120**, or have both sides use a rendezvous service, which punches through most home routers. The host's menu shows an address code (e.g. `7ZQ3M-0FV8K`) you can type instead of `ip:port`.

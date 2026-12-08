@@ -64,6 +64,10 @@ pub struct StubGame {
     pub player: Option<GameRef>,
     pub local: PlayerState,
     pub local_vehicle: Option<GameRef>,
+    /// The local player's seat in `local_vehicle` (-1 the driver's, the default).
+    pub local_seat: Option<i8>,
+    /// Passenger seats a vehicle has (`free_seat`; 3 if not set).
+    pub passenger_seats: HashMap<GameRef, i8>,
     pub menu: Option<String>,
     pub hud: Option<String>,
     pub holding: bool,
@@ -209,7 +213,8 @@ impl StubGame {
 impl Game for StubGame {
     fn local_player(&mut self) -> Option<LocalPlayer> {
         let ped = self.player?;
-        let vehicle = self.local_vehicle.and_then(|v| self.entities.get(&v).map(|e| LocalVehicle { entity: v, model: e.model, seat: -1 }));
+        let seat = self.local_seat.unwrap_or(-1);
+        let vehicle = self.local_vehicle.and_then(|v| self.entities.get(&v).map(|e| LocalVehicle { entity: v, model: e.model, seat }));
         Some(LocalPlayer { ped, state: self.local, vehicle })
     }
     fn spawn(&mut self, kind: EntityKind, model: u64, pos: [f32; 3], heading: f32) -> Ticket {
@@ -552,6 +557,11 @@ impl Game for StubGame {
     }
     fn vehicle_driver(&mut self, vehicle: GameRef) -> Option<GameRef> {
         self.entities.iter().find(|(_, e)| e.vehicle == Some((vehicle, -1))).map(|(r, _)| *r)
+    }
+    fn free_seat(&mut self, vehicle: GameRef) -> Option<i8> {
+        let n = self.passenger_seats.get(&vehicle).copied().unwrap_or(3);
+        let local = (self.local_vehicle == Some(vehicle)).then(|| self.local_seat.unwrap_or(-1));
+        (0..n).find(|&s| local != Some(s) && !self.entities.values().any(|e| e.vehicle == Some((vehicle, s))))
     }
     fn clock(&mut self) -> Option<(u8, u8, u8)> {
         self.clock

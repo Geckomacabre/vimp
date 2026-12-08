@@ -1177,3 +1177,44 @@ fn remote_players_get_in_and_out_by_task() {
     rig.run_for(60);
     assert_eq!(rig.g(b).entities[&ped].snaps, snaps, "walks on from where it got out");
 }
+
+/// Ann drives; Bob, on foot beside her car, asks to get in (`/board`, the co-op menu's "Get in a
+/// friend's car"): his game puts him in the first free passenger seat of his copy of her car, and
+/// Ann's game shows Bob's copy in that seat of her car (the car stays hers).
+#[test]
+fn a_friend_gets_in_as_a_passenger() {
+    let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
+    let a = rig.add("Ann", [100.0, 200.0, 30.0], "");
+    let b = rig.add("Bob", [106.0, 200.0, 30.0], "");
+    rig.until("both joined", |r| r.c(a).phase == Phase::Ready && r.c(b).phase == Phase::Ready);
+    let idb = rig.c(b).me();
+    rig.until("each has the other's ped", |r| !r.c(a).remote_peds().is_empty() && !r.c(b).remote_peds().is_empty());
+    let car = {
+        let mut g = rig.g(a);
+        let car = g.make(EntityKind::Vehicle, CAR, [103.0, 200.0, 30.0], 0.0);
+        g.local_vehicle = Some(car);
+        car
+    };
+    rig.until("the car is networked", |r| r.c(a).entity_refs().iter().any(|(_, _, g)| *g == Some(car)));
+    let net = rig.c(a).entity_refs().iter().find(|(_, _, g)| *g == Some(car)).unwrap().0;
+    let (_, ann) = rig.c(b).remote_peds()[0];
+    rig.until("Bob's copy of Ann sits at the wheel", |r| {
+        let copy = r.c(b).entity_refs().iter().find(|(id, _, _)| *id == net).and_then(|e| e.2);
+        copy.is_some() && r.g(b).entities[&ann].vehicle == Some((copy.unwrap(), -1))
+    });
+    let copy = rig.c(b).entity_refs().iter().find(|(id, _, _)| *id == net).and_then(|e| e.2).unwrap();
+    rig.clients[b].0.chat("/board");
+    let bob = rig.g(b).player.unwrap();
+    assert_eq!(rig.g(b).entities[&bob].vehicle, Some((copy, 0)), "put in the first passenger seat");
+    {
+        let mut g = rig.g(b);
+        g.local_vehicle = Some(copy);
+        g.local_seat = Some(0);
+    }
+    rig.until("Ann sees Bob in her passenger seat", |r| {
+        let peds = r.c(a).remote_peds();
+        let Some((_, bp)) = peds.iter().find(|(id, _)| *id == idb).copied() else { return false };
+        r.g(a).entities[&bp].vehicle == Some((car, 0))
+    });
+    assert!(rig.c(a).entity_refs().iter().any(|(id, o, _)| *id == net && *o == rig.c(a).me()), "still Ann's car");
+}

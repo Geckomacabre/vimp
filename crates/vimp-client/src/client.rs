@@ -196,6 +196,8 @@ struct Remote {
 /// a game whose references go bad (2026-12-08: under another script thread every check said gone) would
 /// otherwise stack copy after copy of the player.
 const LOST_MAX: usize = 3;
+/// How near (m) a friend's car must be to get in it (`/board`).
+const BOARD_RANGE_M: f32 = 15.0;
 const LOST_WINDOW_MS: u64 = 10_000;
 const LOST_PAUSE_MS: u64 = 30_000;
 
@@ -635,6 +637,10 @@ impl Client {
             }
             UiAction::Disconnect => self.disconnect("left"),
             UiAction::Chat(text) => self.chat(text),
+            UiAction::Command(cmd) => {
+                let line = format!("/{cmd}");
+                self.chat(&line);
+            }
             // Host / StopHosting are the embedder's (vimp.asi starts the server).
             UiAction::Host | UiAction::StopHosting => return Some(action),
         }
@@ -649,6 +655,9 @@ impl Client {
             return;
         }
         if let Some(cmd) = text.strip_prefix('/') {
+            if self.builtin(cmd) {
+                return;
+            }
             if self.scripts.command(&self.world, cmd) {
                 return;
             }
@@ -656,6 +665,51 @@ impl Client {
         } else {
             self.send(Channel::Reliable, &ClientMsg::Chat { text: text.to_string() });
         }
+    }
+
+    /// vimp's own commands (the co-op menu runs them too); false: not one of them.
+    fn builtin(&mut self, line: &str) -> bool {
+        let mut words = line.split_whitespace();
+        let Some(cmd) = words.next() else { return false };
+        let reply = match cmd.to_ascii_lowercase().as_str() {
+            "board" => self.board(),
+            _ => return false,
+        };
+        let now = self.now_ms();
+        self.ui.add_chat("vimp", &reply, 0x9FD8FF, now);
+        true
+    }
+
+    /// Gets the local player into a free seat of the nearest car another player sits in (its copy
+    /// or the twin standing for it here) within [`BOARD_RANGE_M`], by the game's own get-in task
+    /// (put in the seat if the game cannot task it).
+    fn board(&mut self) -> String {
+        let Some(local) = self.world.borrow().local else { return "not in the game yet".into() };
+        if local.vehicle.is_some() {
+            return "you are in a vehicle already".into();
+        }
+        let mut g = self.game.borrow_mut();
+        let w = self.world.borrow();
+        let mut best: Option<(f32, GameRef, String)> = None;
+        for (id, r) in &self.remotes {
+            let Some((net, _)) = r.seated else { continue };
+            let Some(v) = w.entities.get(&net).and_then(|e| e.game) else { continue };
+            let Some(p) = g.entity_pos(v) else { continue };
+            let d = dist(p, local.state.pos);
+            let name = w.players.get(id).map_or_else(|| format!("player {id}"), |p| p.name.clone());
+            if d <= BOARD_RANGE_M && best.as_ref().is_none_or(|b| d < b.0) {
+                best = Some((d, v, name));
+            }
+        }
+        let Some((_, v, name)) = best else { return format!("no friend's car within {BOARD_RANGE_M} m") };
+        let Some(seat) = g.free_seat(v) else { return format!("{name}'s car has no free seat") };
+        if !g.ped_enter(local.ped, v, seat) {
+            g.seat_ped(local.ped, Some(v), seat);
+        }
+        drop(w);
+        drop(g);
+        self.log(&format!("vimp: getting in {name}'s car, seat {seat}"));
+        format!("getting in {name}'s car (seat {seat})")
     }
 
     /// One client frame (call once per game tick).

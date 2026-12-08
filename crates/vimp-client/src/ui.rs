@@ -109,6 +109,8 @@ pub enum UiAction {
     Join(String),
     Disconnect,
     Chat(String),
+    /// A built-in command from the co-op menu (as typed after `/` in chat).
+    Command(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,6 +118,7 @@ enum Item {
     Host,
     Join,
     Players,
+    Coop,
     Disconnect,
     Close,
 }
@@ -126,7 +129,11 @@ enum Mode {
     Menu { index: usize },
     Typing { join: bool },
     Players,
+    Coop { index: usize },
 }
+
+/// The co-op menu: label and the built-in command it runs.
+pub const COOP_ITEMS: [(&str, &str); 1] = [("Get in a friend's car", "board")];
 
 #[derive(Debug, Clone)]
 pub struct ChatLine {
@@ -177,7 +184,7 @@ impl Default for Ui {
     }
 }
 
-const ITEMS: [Item; 5] = [Item::Host, Item::Join, Item::Players, Item::Disconnect, Item::Close];
+const ITEMS: [Item; 6] = [Item::Host, Item::Join, Item::Players, Item::Coop, Item::Disconnect, Item::Close];
 
 impl Ui {
     /// Is the UI taking the keyboard (the game's input must be held)?
@@ -186,7 +193,7 @@ impl Ui {
     }
 
     pub fn menu_open(&self) -> bool {
-        matches!(self.mode, Mode::Menu { .. } | Mode::Players | Mode::Typing { join: true })
+        matches!(self.mode, Mode::Menu { .. } | Mode::Players | Mode::Coop { .. } | Mode::Typing { join: true })
     }
 
     pub fn chat_open(&self) -> bool {
@@ -250,6 +257,10 @@ impl Ui {
                         self.mode = Mode::Players;
                         None
                     }
+                    Item::Coop => {
+                        self.mode = Mode::Coop { index: 0 };
+                        None
+                    }
                     Item::Disconnect => {
                         self.mode = Mode::Closed;
                         Some(UiAction::Disconnect)
@@ -267,6 +278,25 @@ impl Ui {
                 }
                 None
             }
+            Mode::Coop { index } => match vkey {
+                k if k == self.open_key || k == vk::ESCAPE || k == vk::BACK => {
+                    self.mode = Mode::Menu { index: 3 };
+                    None
+                }
+                vk::UP => {
+                    self.mode = Mode::Coop { index: (index + COOP_ITEMS.len() - 1) % COOP_ITEMS.len() };
+                    None
+                }
+                vk::DOWN => {
+                    self.mode = Mode::Coop { index: (index + 1) % COOP_ITEMS.len() };
+                    None
+                }
+                vk::RETURN => {
+                    self.mode = Mode::Closed;
+                    Some(UiAction::Command(COOP_ITEMS[index].1.to_string()))
+                }
+                _ => None,
+            },
             Mode::Typing { join } => match vkey {
                 vk::ESCAPE => {
                     self.mode = if join { Mode::Menu { index: 1 } } else { Mode::Closed };
@@ -331,6 +361,7 @@ impl Ui {
                         Item::Host => (if s.hosting { "Stop hosting" } else { "Host a server" }, String::new()),
                         Item::Join => ("Join", if self.join_text.is_empty() { "ip:port or code".into() } else { self.join_text.clone() }),
                         Item::Players => ("Players", s.players.len().to_string()),
+                        Item::Coop => ("Co-op", String::new()),
                         Item::Disconnect => ("Disconnect", String::new()),
                         Item::Close => ("Close", String::new()),
                     };
@@ -344,6 +375,15 @@ impl Ui {
                 p.row('S', &[(1, "t", &format!("{}_", self.input))]);
                 p.row('P', &[(1, "d", "ip:port, address code or room code")]);
                 p.row('P', &[(1, "d", "Enter joins, Esc goes back")]);
+            }
+            Mode::Coop { index } => {
+                p.row('T', &[(1, "#5db6e5", "CO-OP"), (30, "t", &format!("{} / {}", index + 1, COOP_ITEMS.len()))]);
+                for (i, (label, cmd)) in COOP_ITEMS.iter().enumerate() {
+                    let band = if i == *index { 'S' } else { 'P' };
+                    p.row(band, &[(1, "t", label), (22, "v", &format!("/{cmd}"))]);
+                }
+                p.rule();
+                p.row('P', &[(1, "d", "Up/Down, Enter, Esc")]);
             }
             Mode::Players => {
                 p.row('T', &[(1, "#5db6e5", "PLAYERS"), (30, "t", &s.players.len().to_string())]);

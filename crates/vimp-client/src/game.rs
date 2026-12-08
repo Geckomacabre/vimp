@@ -219,6 +219,10 @@ pub trait Game {
     fn vehicle_driver(&mut self, _vehicle: GameRef) -> Option<GameRef> {
         None
     }
+    /// A free passenger seat (0 the first after the driver's) of a vehicle, if any.
+    fn free_seat(&mut self, _vehicle: GameRef) -> Option<i8> {
+        None
+    }
     // ---- time and weather (`world_sync = 1`). The defaults know nothing and do nothing.
 
     /// The game clock: hours, minutes, seconds.
