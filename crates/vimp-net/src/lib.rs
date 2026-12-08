@@ -35,6 +35,43 @@ pub const MAX_MESSAGE: usize = 1 << 20;
 /// Largest message on the unreliable channels (one packet).
 pub const MAX_UNRELIABLE: usize = MTU - 64;
 const FRAGMENT: usize = 1024;
+
+/// Encodes `items` as messages that each fit one unreliable packet: as many items a message as fit
+/// ([`MAX_UNRELIABLE`]), measured by `encode`. A message over the limit is refused by `send` without a word:
+/// twenty entity states (1202 bytes) were, and every car in a full batch stopped updating for the others
+/// (2026-12-08). An item too big on its own is still returned alone (its send fails).
+pub fn fit_unreliable<T>(items: &[T], encode: impl Fn(&[T]) -> Vec<u8>) -> Vec<Vec<u8>> {
+    unreliable_runs(items, encode).into_iter().map(|(_, b)| b).collect()
+}
+
+/// As [`fit_unreliable`], with the items each message holds (a range of `items`).
+pub fn unreliable_runs<T>(items: &[T], encode: impl Fn(&[T]) -> Vec<u8>) -> Vec<(std::ops::Range<usize>, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    let mut rest = items;
+    while !rest.is_empty() {
+        let mut n = rest.len().min(64);
+        let mut bytes = encode(&rest[..n]);
+        while bytes.len() > MAX_UNRELIABLE && n > 1 {
+            // Shrink in proportion, then by one, so the run is as long as fits.
+            let guess = (n * MAX_UNRELIABLE / bytes.len()).clamp(1, n - 1);
+            n = guess;
+            bytes = encode(&rest[..n]);
+            while bytes.len() <= MAX_UNRELIABLE && n < rest.len().min(64) {
+                let more = encode(&rest[..n + 1]);
+                if more.len() > MAX_UNRELIABLE {
+                    break;
+                }
+                n += 1;
+                bytes = more;
+            }
+        }
+        out.push((at..at + n, bytes));
+        at += n;
+        rest = &rest[n..];
+    }
+    out
+}
 /// Reliable messages in flight at once.
 const WINDOW: usize = 512;
 /// Bytes queued for one peer before it is dropped (a peer that never acks).
@@ -849,6 +886,13 @@ mod tests {
         assert!(!got.is_empty());
         assert!(got.windows(2).all(|w| w[0] < w[1]), "only ever newer: {got:?}");
         assert!(!c.send(cid, Channel::Unreliable, &vec![0; MTU * 2]), "too large for one packet");
+        // Runs as long as fit, none over the limit, all items kept.
+        let items: Vec<u32> = (0..100).collect();
+        let enc = |r: &[u32]| vec![0u8; 2 + r.len() * 60];
+        let msgs = fit_unreliable(&items, enc);
+        assert!(msgs.iter().all(|m| m.len() <= MAX_UNRELIABLE));
+        assert_eq!(msgs.iter().map(|m| (m.len() - 2) / 60).sum::<usize>(), 100);
+        assert_eq!((msgs[0].len() - 2) / 60, (MAX_UNRELIABLE - 2) / 60, "as many as fit");
     }
 
     #[test]

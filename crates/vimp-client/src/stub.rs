@@ -367,6 +367,16 @@ impl Game for StubGame {
         let near = |p: [f32; 3]| centres.iter().any(|c| ((p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2) + (p[2] - c[2]).powi(2)).sqrt() <= radius);
         Some(self.entities.iter().filter(|(_, e)| e.ambient && e.kind == kind && e.health > 0 && near(e.pos)).map(|(r, _)| *r).collect())
     }
+    fn list_entities(&mut self, kind: EntityKind) -> Option<Vec<GameRef>> {
+        if !self.lists {
+            return None;
+        }
+        Some(self.entities.iter().filter(|(_, e)| e.kind == kind).map(|(r, _)| *r).collect())
+    }
+    fn is_ambient_near(&mut self, e: GameRef, _kind: EntityKind, centres: &[[f32; 3]], radius: f32) -> bool {
+        let near = |p: [f32; 3]| centres.iter().any(|c| ((p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2) + (p[2] - c[2]).powi(2)).sqrt() <= radius);
+        self.entities.get(&e).is_some_and(|x| x.ambient && x.health > 0 && near(x.pos))
+    }
     fn steer_wheels(&mut self, vehicle: GameRef, bias: f32) {
         if let Some(e) = self.entities.get_mut(&vehicle) {
             e.steer = Some(bias);

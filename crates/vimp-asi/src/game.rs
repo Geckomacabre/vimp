@@ -92,6 +92,8 @@ pub struct LarpGame {
     last_local: Option<([f32; 3], Instant)>,
     last_vel: [f32; 3],
     last_pos: HashMap<GameRef, ([f32; 3], Instant)>,
+    /// `exists` probes logged (see there).
+    gone_told: u32,
     menu_shown: bool,
     hud_shown: bool,
     holding: bool,
@@ -146,6 +148,7 @@ impl LarpGame {
             last_local: None,
             last_vel: [0.0; 3],
             last_pos: HashMap::new(),
+            gone_told: 0,
             menu_shown: false,
             hud_shown: false,
             holding: false,
@@ -722,7 +725,28 @@ impl Game for LarpGame {
     }
 
     fn exists(&mut self, entity: GameRef) -> bool {
-        entity != [0, 0] && self.flag("DOES_ENTITY_EXIST", entity)
+        let yes = entity != [0, 0] && self.flag("DOES_ENTITY_EXIST", entity);
+        if !yes && entity != [0, 0] && self.gone_told < 40 {
+            // Why a replica reads as gone (2026-12-08: only when plugins ran on other OS threads): whether other
+            // natives still see it here, and on which OS thread this ran.
+            self.gone_told += 1;
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn GetCurrentThreadId() -> u32;
+            }
+            // SAFETY: a plain query.
+            let tid = unsafe { GetCurrentThreadId() };
+            let model = self.model(entity);
+            let pos = self.coords(entity);
+            let dead = self.flag("IS_ENTITY_DEAD", entity);
+            let player = self.n.call("PLAYER_PED_ID", &[]).map(|r| [r[0], r[1]]);
+            let player_ok = player.is_some_and(|p| self.flag("DOES_ENTITY_EXIST", p));
+            ffi::log(&format!(
+                "vimp: probe: ref {:x}:{:x} reads as gone on OS thread {tid}; its model {model:#x}, coords {pos:?}, dead {dead}; our own ped {player:x?} exists {player_ok}",
+                entity[0], entity[1]
+            ));
+        }
+        yes
     }
 
     fn entity_pos(&mut self, entity: GameRef) -> Option<[f32; 3]> {
@@ -775,6 +799,33 @@ impl Game for LarpGame {
 
     fn entity_rot(&mut self, entity: GameRef) -> Option<[f32; 3]> {
         self.rotation(entity)
+    }
+
+    /// From its positions since the last tick (world axes). Not GET_ENTITY_SPEED_VECTOR: what its
+    /// second argument means is not known on this build, and a replica car blended from it rocked back
+    /// and forth facing the wrong way (2026-12-08, release s; the ghost's car kept -274..693 % of the
+    /// velocity set). None the first time (no earlier position).
+    fn entity_velocity(&mut self, entity: GameRef) -> Option<[f32; 3]> {
+        let p = self.coords(entity)?;
+        let first = !self.last_pos.contains_key(&entity);
+        let v = self.velocity_of(entity, p);
+        (!first && v.iter().all(|c| c.is_finite())).then_some(v)
+    }
+
+    /// The rotation first: whether setting it costs the car its speed shows in the `kept` stat.
+    fn move_entity(&mut self, entity: GameRef, vel: Option<[f32; 3]>, rot: Option<[f32; 3]>, _target: &EntityState) {
+        if let Some(r) = rot {
+            self.set_rotation(entity, r);
+        }
+        if let Some(v) = vel {
+            self.set_velocity(entity, v);
+        }
+    }
+
+    /// SET_ENTITY_ANGULAR_VELOCITY(entity, Vector3): handler 0x3C12E90 reads the same cells as
+    /// SET_ENTITY_VELOCITY's and hands the vector straight to the physical (world axes, rad/s).
+    fn spin_entity(&mut self, entity: GameRef, w: [f32; 3]) {
+        self.n.call("SET_ENTITY_ANGULAR_VELOCITY", &[entity[0], entity[1], pack_xy(w[0], w[1]), f2c(w[2])]);
     }
 
     fn steer_entity(&mut self, entity: GameRef, vel: [f32; 3], rot: [f32; 3], _target: &EntityState) {
@@ -964,6 +1015,44 @@ impl Game for LarpGame {
             out.push(e);
         }
         Some(out)
+    }
+
+    fn list_entities(&mut self, kind: EntityKind) -> Option<Vec<GameRef>> {
+        let k = match kind {
+            EntityKind::Ped => ffi::SHVI_ENTITY_PED,
+            EntityKind::Vehicle => ffi::SHVI_ENTITY_VEHICLE,
+            EntityKind::Object => return None,
+        };
+        if !self.lists {
+            return None;
+        }
+        let live = ffi::world_get_all(k, &mut []);
+        if live < 0 {
+            if live == ffi::SHVI_E_UNSUPPORTED {
+                self.lists = false;
+                ffi::log("vimp: this Larp cannot list entities (world_get_all): population is found by sampling");
+            }
+            return None;
+        }
+        let mut refs = vec![[0u64; 2]; live as usize + 16];
+        let n = ffi::world_get_all(k, &mut refs);
+        if n < 0 {
+            return None;
+        }
+        refs.truncate((n as usize).min(refs.len()));
+        refs.retain(|e| *e != [0, 0]);
+        Some(refs)
+    }
+
+    fn is_ambient_near(&mut self, e: GameRef, kind: EntityKind, centres: &[[f32; 3]], radius: f32) -> bool {
+        let near = |p: [f32; 3]| centres.iter().any(|c| ((p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2) + (p[2] - c[2]).powi(2)).sqrt() <= radius);
+        if !self.flag("DOES_ENTITY_EXIST", e) || !self.coords(e).is_some_and(near) {
+            return false;
+        }
+        if self.flag("IS_ENTITY_A_MISSION_ENTITY", e) || self.flag("IS_ENTITY_DEAD", e) {
+            return false;
+        }
+        !(kind == EntityKind::Ped && self.flag("IS_PED_A_PLAYER", e))
     }
 
     /// The density multipliers at 0 for this frame, as the title's scripts do:

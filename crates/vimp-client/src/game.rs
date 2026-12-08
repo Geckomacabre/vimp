@@ -84,6 +84,18 @@ pub trait Game {
     fn steer_entity(&mut self, entity: GameRef, _vel: [f32; 3], _rot: [f32; 3], target: &EntityState) {
         self.drive_entity(entity, target, false);
     }
+    /// An entity's velocity (m/s, world), if known.
+    fn entity_velocity(&mut self, _entity: GameRef) -> Option<[f32; 3]> {
+        None
+    }
+    /// Moves a replica vehicle by physics: sets its velocity and its rotation, each only if given.
+    fn move_entity(&mut self, entity: GameRef, vel: Option<[f32; 3]>, rot: Option<[f32; 3]>, target: &EntityState) {
+        if vel.is_some() || rot.is_some() {
+            self.steer_entity(entity, vel.unwrap_or(target.vel), rot.unwrap_or(target.rot), target);
+        }
+    }
+    /// Sets a replica's angular velocity (rad/s, world axes), as GTA V's blender gives a clone its owner's.
+    fn spin_entity(&mut self, _entity: GameRef, _w: [f32; 3]) {}
     // ---- combat (`combat = 1`, `friendly_fire = 1`). The defaults do nothing.
 
     /// An entity's health (None if unknown).
@@ -149,6 +161,16 @@ pub trait Game {
     /// when it cannot now, and population is found by sampling `closest_ambient` instead.
     fn ambient_near(&mut self, _kind: EntityKind, _centres: &[[f32; 3]], _radius: f32) -> Option<Vec<GameRef>> {
         None
+    }
+    /// Every ped or vehicle the game has, unchecked (Script Hook VI's `world_get_all`), for a
+    /// listing checked a few a tick with [`Game::is_ambient_near`]; `None` when it cannot list now.
+    fn list_entities(&mut self, _kind: EntityKind) -> Option<Vec<GameRef>> {
+        None
+    }
+    /// One listed entity is ambient (not a mission entity, not a player, alive) and within `radius`
+    /// m of any of `centres`.
+    fn is_ambient_near(&mut self, _e: GameRef, _kind: EntityKind, _centres: &[[f32; 3]], _radius: f32) -> bool {
+        false
     }
     /// Keeps the game from making ambient peds and traffic this frame (said every frame).
     fn suppress_population(&mut self) {}

@@ -168,6 +168,14 @@ impl<S: Sample> Buffer<S> {
         }
     }
 
+    /// The newest sample and how long ago (ms, sender time) it was sent, at most `max_ms`: for a
+    /// blender that predicts from the newest state rather than showing a delayed one.
+    pub fn newest_age(&self, now_ms: u64, max_ms: i64) -> Option<(S, i64)> {
+        let off = self.offset?;
+        let s = *self.samples.back()?;
+        Some((s, (now_ms as i64 - off - i64::from(s.time())).clamp(0, max_ms)))
+    }
+
     /// The state to show at local time `now_ms`.
     pub fn sample(&mut self, now_ms: u64) -> Option<S> {
         let off = self.offset?;

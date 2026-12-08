@@ -254,6 +254,7 @@ impl App {
     }
 
     fn frame(&mut self) {
+        let frame_start = std::time::Instant::now();
         let keys = KEYS.lock().map(|mut k| std::mem::take(&mut *k)).unwrap_or_default();
         for (vk, down) in keys {
             if matches!(vk, VK_SHIFT | VK_LSHIFT | VK_RSHIFT) {
@@ -271,7 +272,9 @@ impl App {
         for e in shared {
             self.client.network_entity(e, vimp_proto::EntityKind::Vehicle);
         }
+        let tick_start = std::time::Instant::now();
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.client.tick()));
+        let tick_took = tick_start.elapsed();
         PLAYING.store(self.client.player_id().is_some(), Ordering::Release);
         if r.is_err() {
             self.panics += 1;
@@ -292,6 +295,9 @@ impl App {
                 self.client.join_code = Some(code.clone());
             }
         }
+        // The plugin's own work around the tick (spawns, keys, the listen server's log).
+        let outside = frame_start.elapsed().saturating_sub(tick_took);
+        self.client.tick_times.outside_us.push(outside.as_micros().min(u128::from(u32::MAX)) as u32);
     }
 }
 
@@ -362,8 +368,10 @@ fn motion_config(ini: &Ini) -> MotionConfig {
         ped_snap: ini.num("ped_snap", d.ped_snap).clamp(0.5, 100.0),
         jumps: on("jumps", d.jumps),
         jump_vz: ini.num("jump_vz", d.jump_vz).clamp(0.5, 20.0),
-        // vehicle_motion = place (default) | steer. The older vehicle_smoothing key is no longer read:
-        // its template wrote 1 (steer), which left cars teleporting every few metres under Larp.
+        // vehicle_motion = blend (default) | place | steer. The older vehicle_smoothing key is no
+        // longer read: its template wrote 1 (steer), which left cars teleporting every few metres
+        // under Larp when plugins ran ~5 times a second.
+        vehicle_blend: !matches!(ini.get("vehicle_motion").trim().to_ascii_lowercase().as_str(), "place" | "steer"),
         vehicle_smoothing: ini.get("vehicle_motion").trim().eq_ignore_ascii_case("steer"),
         vehicle_snap: ini.num("vehicle_snap", d.vehicle_snap).clamp(0.5, 100.0),
         vehicle_tilt: on("vehicle_tilt", d.vehicle_tilt),

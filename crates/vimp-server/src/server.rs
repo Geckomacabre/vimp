@@ -128,6 +128,8 @@ pub struct Server {
     pub cfg: ServerConfig,
     scripts: Box<dyn Scripts>,
     conn_player: HashMap<ConnId, u16>,
+    /// Entity states dropped because their sender does not own them, by entity (for the log).
+    dropped_states: HashMap<u32, u32>,
     next_player: u16,
     started: Instant,
     last_snapshot: Instant,
@@ -170,6 +172,7 @@ impl Server {
             cfg,
             scripts,
             conn_player: HashMap::new(),
+            dropped_states: HashMap::new(),
             next_player: 1,
             started: now,
             last_snapshot: now,
@@ -425,10 +428,9 @@ impl Server {
         drop(w);
         for (id, conn) in conns {
             let others: Vec<_> = states.iter().filter(|(o, _)| *o != id).copied().collect();
-            // Twelve players a message keeps it inside one packet.
-            for chunk in others.chunks(12) {
-                let m = ServerMsg::Snapshot { time_ms, players: chunk.to_vec() };
-                self.net.send(conn, Channel::Unreliable, &m.encode());
+            // As many players a message as fit one packet.
+            for p in vimp_net::fit_unreliable(&others, |c| ServerMsg::Snapshot { time_ms, players: c.to_vec() }.encode()) {
+                self.net.send(conn, Channel::Unreliable, &p);
             }
         }
     }
@@ -566,21 +568,36 @@ impl Server {
             ClientMsg::EntityStates(states) => {
                 let mut w = self.world.borrow_mut();
                 let mut relay = Vec::new();
+                let mut said = Vec::new();
                 for (net_id, st) in states {
-                    if let Some(e) = w.entities.get_mut(&net_id)
-                        && e.owner == id
-                    {
-                        e.state = st;
-                        e.heading = st.rot[2];
-                        relay.push((net_id, st));
+                    match w.entities.get_mut(&net_id) {
+                        Some(e) if e.owner == id => {
+                            e.state = st;
+                            e.heading = st.rot[2];
+                            relay.push((net_id, st));
+                        }
+                        // Not theirs: dropped. Said now and then, to see a car whose owner and sender disagree.
+                        other => {
+                            let owner = other.map(|e| e.owner);
+                            let n = self.dropped_states.entry(net_id).or_insert(0);
+                            *n += 1;
+                            if *n == 1 || *n % 200 == 0 {
+                                said.push(format!("states for {net_id} from player {id} dropped ({n} so far): its owner here is {owner:?}"));
+                            }
+                        }
                     }
                 }
-                for chunk in relay.chunks(20) {
+                // As many a message as fit one packet (a bigger one is refused and lost).
+                for (run, _) in vimp_net::unreliable_runs(&relay, |c| ServerMsg::EntityStates(c.to_vec()).encode()) {
                     w.out.push(crate::world::Outgoing {
                         to: Target::AllExcept(id),
                         lane: Lane::Unreliable,
-                        msg: ServerMsg::EntityStates(chunk.to_vec()),
+                        msg: ServerMsg::EntityStates(relay[run].to_vec()),
                     });
+                }
+                drop(w);
+                for line in said {
+                    self.print(line);
                 }
             }
             ClientMsg::VehicleDetails(details) => {
@@ -599,11 +616,12 @@ impl Server {
                         relay.push((net_id, d));
                     }
                 }
-                for chunk in relay.chunks(16) {
+                // As many a message as fit one packet (a bigger one is refused and lost).
+                for (run, _) in vimp_net::unreliable_runs(&relay, |c| ServerMsg::VehicleDetails(c.to_vec()).encode()) {
                     w.out.push(crate::world::Outgoing {
                         to: Target::AllExcept(id),
                         lane: Lane::Unreliable,
-                        msg: ServerMsg::VehicleDetails(chunk.to_vec()),
+                        msg: ServerMsg::VehicleDetails(relay[run].to_vec()),
                     });
                 }
             }

@@ -189,7 +189,22 @@ fn main() {
                         .then(|| w.entities.get(&state.vehicle))
                         .flatten()
                         .filter(|e| e.kind == EntityKind::Vehicle)
-                        .map(|e| (e.model, e.game.and_then(|r| game.borrow().entities.get(&r).map(|x| x.rot)).unwrap_or([0.0, 0.0, state.heading])));
+                        .map(|e| (e.model, c.entity_latest(state.vehicle).map(|s| s.rot).unwrap_or([0.0, 0.0, state.heading])));
+                    if seen.back().is_none_or(|m| m.state.time_ms != state.time_ms)
+                        && state.vehicle != 0
+                        && let Some(path) = std::env::var_os("VIMP_GHOST_CAR_TRACE")
+                    {
+                        // Their car as received: its rotation against the direction it moves (to tell a stuck
+                        // heading sent from one relayed wrong).
+                        use std::io::Write;
+                        if let Some(es) = c.entity_latest(state.vehicle)
+                            && let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path)
+                        {
+                            let sp = es.vel[0].hypot(es.vel[1]);
+                            let mv = if sp > 0.5 { (-es.vel[0]).atan2(es.vel[1]).to_degrees() } else { f32::NAN };
+                            let _ = writeln!(f, "{},{},{},{:.1},{:.1},{:.2},{:.1}", state.time_ms, state.vehicle, es.time_ms, es.rot[2].to_degrees(), mv, sp, state.heading.to_degrees());
+                        }
+                    }
                     if seen.back().is_none_or(|m| m.state.time_ms != state.time_ms) {
                         seen.push_back(Moment { at: now, state, car });
                         received += 1;
@@ -218,6 +233,17 @@ fn main() {
                 (Some(m0), _) if m0.at <= due => Some(m0),
                 _ => None,
             };
+            // It wears what the followed player wears (their look, sent on as its own), so a ghost test shows
+            // clothes sync too; it was sent nothing and its replica was bare (2026-12-08).
+            if let Some((_, items)) = target.and_then(|t| c.look_of(t)) {
+                let mut g = game.borrow_mut();
+                if let Some(me) = g.player
+                    && let Some(e) = g.entities.get_mut(&me)
+                    && e.look != items
+                {
+                    e.look = items.to_vec();
+                }
+            }
             if let Some(m) = blended {
                 let mut g = game.borrow_mut();
                 let mut s = m.state;

@@ -197,7 +197,7 @@ fn remote_motion_modes_and_jumps() {
     let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
     let a = rig.add("Ann", [100.0, 200.0, 30.0], "");
     let b = rig.add("Bob", [110.0, 200.0, 30.0], "");
-    let place = MotionConfig { remote_motion: RemoteMotion::Place, vehicle_smoothing: false, ..Default::default() };
+    let place = MotionConfig { remote_motion: RemoteMotion::Place, vehicle_blend: false, vehicle_smoothing: false, ..Default::default() };
     let c = rig.add_with(ClientConfig { name: "Cid".into(), motion: place, ..Default::default() }, [120.0, 200.0, 30.0]);
     rig.until("all joined", |r| [a, b, c].iter().all(|&i| r.c(i).phase == Phase::Ready));
     let ida = rig.c(a).me();

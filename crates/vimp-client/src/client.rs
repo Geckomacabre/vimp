@@ -164,7 +164,16 @@ struct Remote {
     next_seat_check_ms: u64,
     /// What the player wears, and the replica dressed in it.
     look: RemoteLook,
+    /// Its replica seen gone: when, the last few times (a guard against making it again and again).
+    lost_ms: std::collections::VecDeque<u64>,
 }
+
+/// A replica ped seen gone this many times within [`LOST_WINDOW_MS`] is not made again for [`LOST_PAUSE_MS`]:
+/// a game whose references go bad (2026-12-08: under another script thread every check said gone) would
+/// otherwise stack copy after copy of the player.
+const LOST_MAX: usize = 3;
+const LOST_WINDOW_MS: u64 = 10_000;
+const LOST_PAUSE_MS: u64 = 30_000;
 
 impl Remote {
     fn new(buf: Buffer<PlayerState>) -> Self {
@@ -178,6 +187,7 @@ impl Remote {
             health: HealthTrack::default(),
             next_seat_check_ms: 0,
             look: RemoteLook::default(),
+            lost_ms: std::collections::VecDeque::new(),
         }
     }
 }
@@ -218,6 +228,12 @@ struct NetEnt {
     guarded: bool,
     /// A placed replica vehicle left alone because it stands where its owner's does.
     resting: bool,
+    /// A blended replica vehicle: its blender ([`motion::LinBlend`]) and the velocity set on it last tick.
+    lin: motion::LinBlend,
+    last_set_vel: Option<[f32; 3]>,
+    /// The share of a set velocity a blended car still has a tick later (its own brakes and drag; GTA V's
+    /// clones are driven by their owner's synced inputs, ours are not), averaged.
+    kept_avg: f32,
 }
 
 struct Partial {
@@ -240,6 +256,11 @@ pub struct Client {
     server: Option<SocketAddr>,
     started: Instant,
     remotes: BTreeMap<u16, Remote>,
+    /// When the next "your vehicle is not sent" line may be logged.
+    next_vehicle_warn_ms: u64,
+    /// States of the vehicle we sit in sent since the last report, and when the next report is.
+    my_vehicle_sent: u32,
+    next_vehicle_report_ms: u64,
     ents: BTreeMap<u32, NetEnt>,
     /// EntityCreate sent: local id -> the game entity it is for.
     pending_creates: HashMap<u32, GameRef>,
@@ -277,12 +298,19 @@ pub struct Client {
     pop_listed: bool,
     /// A follower's own ambient entities listed near it, deleted a few a frame.
     pop_doomed: Vec<(GameRef, EntityKind)>,
+    /// A listing under way: the game's entities still to check, and those found near so far
+    /// (checking all ~600 in one tick held the script thread up to 178 ms, 2026-12-08).
+    pop_scan: Vec<(GameRef, EntityKind)>,
+    pop_scan_found: Vec<(GameRef, EntityKind)>,
+    pop_scanning: bool,
     /// Population status for the log every 15 s: own ambient entities deleted (follower), and when
     /// the next line is due.
     pop_deleted: u32,
     next_pop_report_ms: u64,
     /// Arrivals and copy errors per player and entity, for the `vimp: net:` lines.
     pub net_stats: crate::netstats::NetStats,
+    /// How often the tick runs and what its parts take (`vimp: tick:` lines).
+    pub tick_times: crate::netstats::TickTimes,
     next_net_report_ms: u64,
     /// Time and weather: the server's, applied here (or ours, reported).
     pub sync: WorldClient,
@@ -304,6 +332,9 @@ impl Client {
             server: None,
             started: Instant::now(),
             remotes: BTreeMap::new(),
+            next_vehicle_warn_ms: 0,
+            my_vehicle_sent: 0,
+            next_vehicle_report_ms: 0,
             ents: BTreeMap::new(),
             pending_creates: HashMap::new(),
             resources: Vec::new(),
@@ -329,9 +360,13 @@ impl Client {
             next_pop_pass_ms: 0,
             pop_listed: true,
             pop_doomed: Vec::new(),
+            pop_scan: Vec::new(),
+            pop_scan_found: Vec::new(),
+            pop_scanning: false,
             pop_deleted: 0,
             next_pop_report_ms: 0,
             net_stats: Default::default(),
+            tick_times: Default::default(),
             next_net_report_ms: 0,
             sync: WorldClient::new(),
             looks: LookSender::default(),
@@ -395,6 +430,7 @@ impl Client {
                 lines.push(format!("vimp: net: {kind:?} {id} of player {owner}: {}", a.report(secs)));
             }
         }
+        lines.push(format!("vimp: tick: {}", self.tick_times.report(secs)));
         self.net_stats.players.retain(|id, _| self.remotes.contains_key(id));
         self.net_stats.entities.retain(|id, _| self.ents.contains_key(id));
         for l in lines {
@@ -570,18 +606,26 @@ impl Client {
 
     /// One client frame (call once per game tick).
     pub fn tick(&mut self) {
+        let started = self.tick_times.start();
         let now_ms = self.now_ms();
         self.world.borrow_mut().now_ms = now_ms;
         self.pump(now_ms);
+        let mut t = self.tick_times.part("receive", started);
         if self.phase == Phase::Ready {
             self.local(now_ms);
+            t = self.tick_times.part("local", t);
             self.world_sync(now_ms);
             self.externals();
+            t = self.tick_times.part("world", t);
             self.scripts.tick(&self.world, now_ms);
             self.requests();
+            t = self.tick_times.part("scripts", t);
             self.remote_players(now_ms);
+            t = self.tick_times.part("players", t);
             self.net_entities(now_ms);
+            t = self.tick_times.part("entities", t);
             self.population(now_ms);
+            t = self.tick_times.part("population", t);
             self.net_report(now_ms);
             let out = std::mem::take(&mut self.world.borrow_mut().out);
             for m in out {
@@ -591,7 +635,9 @@ impl Client {
                 };
                 self.send(ch, &m);
             }
+            t = self.tick_times.part("send", t);
         }
+        let _ = t;
         let chat = std::mem::take(&mut self.world.borrow_mut().chat);
         for (a, t, rgb) in chat {
             self.ui.add_chat(&a, &t, rgb, now_ms);
@@ -600,10 +646,14 @@ impl Client {
         for l in log {
             self.log(&l);
         }
+        let t = Instant::now();
         self.draw(now_ms);
+        let t = self.tick_times.part("draw", t);
         if let Some(h) = self.net.as_mut() {
             h.flush(Instant::now());
         }
+        self.tick_times.part("flush", t);
+        self.tick_times.end(started);
     }
 
     fn pump(&mut self, now_ms: u64) {
@@ -799,6 +849,9 @@ impl Client {
                         next_detail_ms: 0,
                         guarded: false,
                         resting: false,
+                        lin: motion::LinBlend::default(),
+                        last_set_vel: None,
+                        kept_avg: 1.0,
                     },
                 );
                 let game = if let Slot::Live { entity, .. } = slot { Some(entity) } else { None };
@@ -823,6 +876,14 @@ impl Client {
                 self.world.borrow_mut().bags.remove(&BagId::Entity(net_id));
             }
             ServerMsg::EntityOwner { net_id, owner } => {
+                {
+                    let w = self.world.borrow();
+                    if let Some(e) = w.entities.get(&net_id) {
+                        let msg = format!("vimp: {:?} {net_id} (model {:#x}) passes from player {} to player {owner}", e.kind, e.model, e.owner);
+                        drop(w);
+                        self.log(&msg);
+                    }
+                }
                 if owner != self.world.borrow().me {
                     // Someone else drives our ambient car now: no longer ours to share.
                     self.pop_live.remove(&net_id);
@@ -1066,6 +1127,32 @@ impl Client {
             let known = self.world.borrow().net_id_of(v.entity);
             match known {
                 Some(net) => {
+                    // The vehicle we sit in must be sent: its record here live on this very car. A record that
+                    // was not (a replica never placed, a slot still spawning, another car's) left the car we
+                    // drove unsent for minutes while our state said we drove it: frozen, sliding replicas
+                    // for everyone else (2026-12-08, vehicle 696).
+                    let me = self.world.borrow().me;
+                    if v.seat == -1
+                        && let Some(e) = self.ents.get_mut(&net)
+                        && !matches!(e.slot, Slot::Live { entity, .. } if entity == v.entity)
+                    {
+                        let was = format!("{:?}", e.slot);
+                        e.slot = Slot::Live { entity: v.entity, model: v.model, ours: false };
+                        e.buf = Buffer::new(self.cfg.interp_delay_ms);
+                        e.buf.adaptive = self.cfg.motion.adaptive_delay;
+                        let owner = e.owner;
+                        self.log(&format!("vimp: your vehicle {net} was not live here ({was}, owner {owner}, you {me}): put back on your car so it is sent"));
+                    } else if v.seat == -1
+                        && let Some(e) = self.ents.get(&net)
+                        && e.owner != me
+                        && now_ms >= self.next_vehicle_warn_ms
+                    {
+                        self.next_vehicle_warn_ms = now_ms + 10_000;
+                        self.log(&format!("vimp: your vehicle {net} is player {}'s here, not yours: not sent until the server hands it to you", e.owner));
+                    } else if v.seat == -1 && !self.ents.contains_key(&net) && now_ms >= self.next_vehicle_warn_ms {
+                        self.next_vehicle_warn_ms = now_ms + 10_000;
+                        self.log(&format!("vimp: your vehicle {net} has no record here: it is not sent"));
+                    }
                     state.vehicle = net;
                     state.seat = v.seat;
                     state.flags |= flags::IN_VEHICLE;
@@ -1102,6 +1189,8 @@ impl Client {
         let vc = self.cfg.vehicles;
         let mut detail_budget = vc.per_frame;
         let mut gone = Vec::new();
+        let mut unread: Vec<u32> = Vec::new();
+        let mut my_sent = 0u32;
         {
             // Others' positions: entities far from everyone are sent less often.
             let others: Vec<[f32; 3]> = {
@@ -1120,7 +1209,12 @@ impl Client {
                     gone.push((*id, entity));
                     continue;
                 }
-                let Some(mut s) = g.entity_state(entity) else { continue };
+                let Some(mut s) = g.entity_state(entity) else {
+                    if Some(entity) == my_vehicle {
+                        unread.push(*id);
+                    }
+                    continue;
+                };
                 // Angular velocity from the rotation since the last sample sent.
                 if let Some((r0, t0)) = e.last_rot {
                     let dt = now_ms.saturating_sub(t0) as f32 / 1000.0;
@@ -1159,8 +1253,29 @@ impl Client {
                     }
                 }
                 s.time_ms = now_ms as u32;
+                if Some(entity) == my_vehicle {
+                    my_sent += 1;
+                }
                 states.push((*id, s));
             }
+        }
+        self.my_vehicle_sent += my_sent;
+        if let Some(v) = local.vehicle
+            && now_ms >= self.next_vehicle_report_ms
+        {
+            if self.next_vehicle_report_ms != 0 {
+                let net = self.world.borrow().net_id_of(v.entity);
+                let slot = net.and_then(|n| self.ents.get(&n)).map(|e| format!("{:?} owner {}", e.slot, e.owner));
+                self.log(&format!("vimp: your vehicle {net:?} (seat {}): {} states sent in 10 s; record {slot:?}", v.seat, self.my_vehicle_sent));
+            }
+            self.my_vehicle_sent = 0;
+            self.next_vehicle_report_ms = now_ms + 10_000;
+        }
+        if let Some(net) = unread.first()
+            && now_ms >= self.next_vehicle_warn_ms
+        {
+            self.next_vehicle_warn_ms = now_ms + 10_000;
+            self.log(&format!("vimp: your vehicle {net} could not be read (no position): not sent"));
         }
         for (net_id, entity) in gone {
             self.send(Channel::Reliable, &ClientMsg::EntityDelete { net_id });
@@ -1170,12 +1285,14 @@ impl Client {
             w.entities.remove(&net_id);
             w.handles.forget(entity);
         }
-        for chunk in states.chunks(20) {
-            self.send(Channel::Unreliable, &ClientMsg::EntityStates(chunk.to_vec()));
-        }
+        // As many a message as fit one packet (a bigger one is refused and lost).
+        let mut packets = vimp_net::fit_unreliable(&states, |c| ClientMsg::EntityStates(c.to_vec()).encode());
         // Sent again every interval: a lost one is made good by the next.
-        for chunk in details.chunks(16) {
-            self.send(Channel::Unreliable, &ClientMsg::VehicleDetails(chunk.to_vec()));
+        packets.extend(vimp_net::fit_unreliable(&details, |c| ClientMsg::VehicleDetails(c.to_vec()).encode()));
+        if let Some(h) = self.net.as_mut() {
+            for p in packets {
+                h.send(self.conn, Channel::Unreliable, &p);
+            }
         }
     }
 
@@ -1303,11 +1420,28 @@ impl Client {
                     }
                 },
                 Slot::Live { entity, model, .. } => {
-                    if model != target.model && target.model != 0 || !g.exists(entity) {
+                    let gone = !g.exists(entity);
+                    if model != target.model && target.model != 0 || gone {
                         g.delete(entity);
                         r.ped = Slot::None;
                         r.seated = None;
                         r.weapon = 0;
+                        if gone {
+                            r.lost_ms.push_back(now_ms);
+                            while r.lost_ms.front().is_some_and(|&t| now_ms.saturating_sub(t) > LOST_WINDOW_MS) {
+                                r.lost_ms.pop_front();
+                            }
+                            if r.lost_ms.len() >= LOST_MAX {
+                                r.lost_ms.clear();
+                                r.ped = Slot::Retry { at_ms: now_ms + LOST_PAUSE_MS };
+                                drop(g);
+                                self.log(&format!(
+                                    "vimp: player {id}'s ped was gone {LOST_MAX} times in {} s: not made again for {} s (the game may not know the ones made)",
+                                    LOST_WINDOW_MS / 1000,
+                                    LOST_PAUSE_MS / 1000
+                                ));
+                            }
+                        }
                         continue;
                     }
                     r.look.dress(&mut *g, &self.cfg.appearance, entity, model);
@@ -1626,6 +1760,16 @@ impl Client {
                     }
                     let cur = g.entity_pos(entity);
                     let err = cur.map_or(f32::MAX, |p| dist(p, target.pos));
+                    if mc.vehicle_blend && e.kind == EntityKind::Vehicle {
+                        // From its owner's newest state, not the delayed one.
+                        let (newest, age_ms) = e.buf.newest_age(now_ms, (motion::lin::PREDICT_MAX_S * 1000.0) as i64).unwrap_or((target, 0));
+                        let (err, warped, behind, kept, yaw_off) = blend_vehicle(&mut *g, &mc, e, entity, &newest, age_ms, cur, now_ms);
+                        let st = self.net_stats.entities.entry(id).or_default();
+                        st.placed(err, warped);
+                        st.probe(behind, kept, yaw_off);
+                        e.placed = true;
+                        continue;
+                    }
                     if e.kind == EntityKind::Vehicle {
                         let snapped = !e.placed || err > mc.vehicle_snap;
                         self.net_stats.entities.entry(id).or_default().placed(err, snapped);
@@ -1703,14 +1847,12 @@ impl Client {
                 if pc.cleanup && self.pop_listed {
                     // The game lists its entities: those near us are listed each pass and go a few
                     // a frame.
-                    if now_ms >= self.next_pop_pass_ms {
-                        self.next_pop_pass_ms = now_ms + 250;
-                        match self.list_ambient(&[local.state.pos], pc.radius) {
-                            Some(found) => self.pop_doomed = found,
-                            None => {
-                                self.pop_listed = false;
-                                self.pop_doomed.clear();
-                            }
+                    match self.scan_ambient(now_ms, &[local.state.pos], pc.radius) {
+                        Ok(Some(found)) => self.pop_doomed = found,
+                        Ok(None) => {}
+                        Err(()) => {
+                            self.pop_listed = false;
+                            self.pop_doomed.clear();
                         }
                     }
                     let mine: HashSet<GameRef> = self.game_refs();
@@ -1785,35 +1927,80 @@ impl Client {
                         self.pop_known.insert(e, kind);
                     }
                 }
-                if now_ms < self.next_pop_pass_ms {
-                    return;
-                }
-                self.next_pop_pass_ms = now_ms + 250;
-                match self.list_ambient(&centres, pc.radius) {
-                    Some(found) => {
-                        self.pop_listed = true;
-                        for (e, kind) in found {
-                            if !mine.contains(&e) && e != local.ped && local.vehicle.is_none_or(|v| v.entity != e) {
-                                self.pop_known.insert(e, kind);
+                if self.pop_listed {
+                    match self.scan_ambient(now_ms, &centres, pc.radius) {
+                        Ok(Some(found)) => {
+                            for (e, kind) in found {
+                                if !mine.contains(&e) && e != local.ped && local.vehicle.is_none_or(|v| v.entity != e) {
+                                    self.pop_known.insert(e, kind);
+                                }
                             }
                         }
+                        Ok(None) => return,
+                        Err(()) => {
+                            self.pop_listed = false;
+                            return;
+                        }
                     }
-                    None => self.pop_listed = false,
+                } else {
+                    if now_ms < self.next_pop_pass_ms {
+                        return;
+                    }
+                    self.next_pop_pass_ms = now_ms + 250;
+                    // Listing is tried again from the next tick (a failed one may have been passing).
+                    self.pop_listed = true;
                 }
+                let t = Instant::now();
                 self.select_population(&centres, &local);
+                self.tick_times.part("pop-select", t);
             }
         }
     }
 
-    /// The game's ambient peds and vehicles within `radius` m of `centres`, when it can list them
-    /// (`None`: it cannot now; population is sampled instead).
-    fn list_ambient(&mut self, centres: &[[f32; 3]], radius: f32) -> Option<Vec<(GameRef, EntityKind)>> {
-        let mut g = self.game.borrow_mut();
-        let mut found: Vec<(GameRef, EntityKind)> = Vec::new();
-        for kind in [EntityKind::Vehicle, EntityKind::Ped] {
-            found.extend(g.ambient_near(kind, centres, radius)?.into_iter().map(|e| (e, kind)));
+    /// A listing of the game's ambient peds and vehicles near `centres`, spread over ticks: started
+    /// at most every second with one `list_entities` per kind, then checked for ~1.5 ms a tick.
+    /// `Ok(Some(found))` when a listing completes, `Ok(None)` while one is under way or none is
+    /// due, `Err(())` when the game cannot list (population is sampled instead).
+    fn scan_ambient(&mut self, now_ms: u64, centres: &[[f32; 3]], radius: f32) -> Result<Option<Vec<(GameRef, EntityKind)>>, ()> {
+        if !self.pop_scanning {
+            if now_ms < self.next_pop_pass_ms {
+                return Ok(None);
+            }
+            // A listing at most every second: one took 65-70 ms of the script thread (larp's
+            // world_get_all, 2026-12-08), and traffic a second old is fresh enough to share.
+            self.next_pop_pass_ms = now_ms + 1000;
+            let t = Instant::now();
+            let mut all = Vec::new();
+            {
+                let mut g = self.game.borrow_mut();
+                for kind in [EntityKind::Ped, EntityKind::Vehicle] {
+                    all.extend(g.list_entities(kind).ok_or(())?.into_iter().map(|e| (e, kind)));
+                }
+            }
+            self.pop_scan = all;
+            self.pop_scan_found.clear();
+            self.pop_scanning = true;
+            self.tick_times.part("pop-list", t);
+            return Ok(None);
         }
-        Some(found)
+        let started = Instant::now();
+        {
+            let mut g = self.game.borrow_mut();
+            let mut checked = 0;
+            while checked < 8 || started.elapsed() < std::time::Duration::from_micros(1500) {
+                let Some((e, kind)) = self.pop_scan.pop() else { break };
+                checked += 1;
+                if g.is_ambient_near(e, kind, centres, radius) {
+                    self.pop_scan_found.push((e, kind));
+                }
+            }
+        }
+        self.tick_times.part("pop-check", started);
+        if !self.pop_scan.is_empty() {
+            return Ok(None);
+        }
+        self.pop_scanning = false;
+        Ok(Some(std::mem::take(&mut self.pop_scan_found)))
     }
 
     /// Game entities vimp already knows (replicas, owned, remote players' peds).
@@ -1983,6 +2170,16 @@ impl Client {
         self.server
     }
 
+    /// The newest state received for a networked entity (as its owner sent it).
+    pub fn entity_latest(&self, id: u32) -> Option<EntityState> {
+        self.ents.get(&id).and_then(|e| e.buf.latest().copied())
+    }
+
+    /// Another player's look as last received (model, worn items), if any.
+    pub fn look_of(&self, player: u16) -> Option<(u64, &[u64])> {
+        self.remotes.get(&player).filter(|r| r.look.generation != 0).map(|r| (r.look.model, r.look.items.as_slice()))
+    }
+
     pub fn me(&self) -> u16 {
         if self.phase == Phase::Ready { self.world.borrow().me } else { SERVER_ID }
     }
@@ -2081,6 +2278,136 @@ fn place_vehicle(g: &mut dyn Game, mc: &MotionConfig, e: &mut NetEnt, entity: Ga
         g.steer_entity(entity, t.vel, t.rot, t);
     }
 }
+
+/// `vehicle_motion = blend` (default): GTA V's blender ([`motion::LinBlend`]) on the owner's newest
+/// state. Returns the error (m), whether it was put in place at once, how far it is behind its
+/// target along its owner's motion (m, negative ahead), and the share of the velocity set last tick
+/// it still had (its brakes, drag or the rotation set slowing it between ticks).
+#[allow(clippy::too_many_arguments)]
+fn blend_vehicle(g: &mut dyn Game, mc: &MotionConfig, e: &mut NetEnt, entity: GameRef, t: &EntityState, age_ms: i64, cur: Option<[f32; 3]>, now_ms: u64) -> (f32, bool, f32, Option<f32>, Option<f32>) {
+    let dt = e.last_drive_ms.map_or(1.0 / 30.0, |l| now_ms.saturating_sub(l).clamp(1, 250) as f32 / 1000.0);
+    e.last_drive_ms = Some(now_ms);
+    if !e.engine && t.vehicle_known & vehicle_flags::ENGINE == 0 && motion::horizontal_speed(t.vel) > 1.0 {
+        g.engine_on(entity);
+        e.engine = true;
+    }
+    if mc.vehicle_steer {
+        g.steer_wheels(entity, motion::steer_bias(t));
+    }
+    let rot = g.entity_rot(entity);
+    let Some(c) = cur else {
+        g.drive_entity(entity, t, true);
+        e.lin = motion::LinBlend::default();
+        e.last_set_vel = None;
+        return (f32::MAX, true, 0.0, None, None);
+    };
+    // Its velocity here: measured, unless far from anything plausible (then what was set last, or its owner's).
+    let fallback = e.last_set_vel.unwrap_or(t.vel);
+    let cur_vel = match g.entity_velocity(entity) {
+        Some(v) if (0..3).map(|i| (v[i] - fallback[i]).powi(2)).sum::<f32>() < 15.0 * 15.0 => v,
+        _ => fallback,
+    };
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let kept = e.last_set_vel.and_then(|s| {
+        let l2 = dot(s, s);
+        (l2 > 4.0).then(|| dot(cur_vel, s) / l2)
+    });
+    // The rotation wanted: its owner's, carried along its turn a little; pitch and roll its own unless tilt.
+    let age = age_ms as f32 / 1000.0;
+    let age_rot = age.clamp(0.0, PREDICT_ROT_MAX_S);
+    let mut want = [0, 1, 2].map(|i| crate::interp::lerp_angle(t.rot[i], t.rot[i] + t.ang_vel[i] * age_rot, 1.0));
+    if !mc.vehicle_tilt
+        && let Some(r) = rot
+    {
+        want[0] = r[0];
+        want[1] = r[1];
+    }
+    let yaw_off = rot.map(|r| crate::interp::lerp_angle(0.0, t.rot[2] + t.ang_vel[2] * age.clamp(0.0, PREDICT_ROT_MAX_S) - r[2], 1.0));
+    let rot_err = rot.map_or(f32::MAX, |r| (0..3).map(|i| crate::interp::lerp_angle(0.0, want[i] - r[i], 1.0).abs()).fold(0.0, f32::max));
+    e.lin.update(t.time_ms, t.pos, t.vel, rot_err, cur_vel, now_ms);
+    let step = e.lin.step(age, c, cur_vel, dt, now_ms);
+    let speed = dot(t.vel, t.vel).sqrt();
+    let behind = if speed > 1.0 { dot([step.target[0] - c[0], step.target[1] - c[1], step.target[2] - c[2]], t.vel) / speed } else { 0.0 };
+    if !e.placed || step.warp.is_some() || motion::overturned(t, rot) {
+        let (p, v) = step.warp.unwrap_or((step.target, t.vel));
+        g.drive_entity(entity, &EntityState { pos: p, rot: want, vel: v, ..*t }, true);
+        g.move_entity(entity, Some(v), Some(want), t);
+        spin(g, mc, entity, t, age_ms);
+        e.last_set_vel = Some(v);
+        e.lin.blending_rot = false;
+        return (step.err, true, behind, kept, yaw_off);
+    }
+    let r = rot.and_then(|r| e.lin.rotation(want, r, t.ang_vel[2], dot(cur_vel, cur_vel).sqrt(), dt, now_ms));
+    car_trace(now_ms, t, want, rot, cur_vel, r, step.target, c);
+    // Made up for what it loses by the next tick, so it averages what the blender asked for.
+    if let Some(k) = kept.filter(|k| (0.3..=1.3).contains(k)) {
+        e.kept_avg = e.kept_avg * 0.8 + k * 0.2;
+    }
+    let vel = step.vel.map(|v| if dot(v, v) > KEEP_UP_MIN_SPEED * KEEP_UP_MIN_SPEED { v.map(|c| c / e.kept_avg.clamp(KEEP_UP_LEAST, 1.0)) } else { v });
+    if vel.is_some() || r.is_some() {
+        g.move_entity(entity, vel, r, t);
+    }
+    spin(g, mc, entity, t, age_ms);
+    e.last_set_vel = vel;
+    (step.err, false, behind, kept, yaw_off)
+}
+
+/// `VIMP_CAR_TRACE=path`: one line per blended-car tick (ms, owner's yaw and yaw rate, wanted yaw, its yaw here,
+/// the direction it moves here, the yaw set, speed, distance to target), to see how a replica turns.
+#[allow(clippy::too_many_arguments)]
+fn car_trace(now_ms: u64, t: &EntityState, want: [f32; 3], rot: Option<[f32; 3]>, vel: [f32; 3], set: Option<[f32; 3]>, target: [f32; 3], cur: [f32; 3]) {
+    use std::io::Write;
+    static OUT: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> = std::sync::OnceLock::new();
+    let out = OUT.get_or_init(|| {
+        let p = std::env::var("VIMP_CAR_TRACE").ok().filter(|p| !p.is_empty())?;
+        let mut f = std::fs::File::create(p).ok()?;
+        let _ = writeln!(f, "ms,owner_yaw,owner_rate,want_yaw,here_yaw,move_yaw,set_yaw,speed,dist");
+        Some(std::sync::Mutex::new(f))
+    });
+    let Some(m) = out else { return };
+    let d = |a: f32| a.to_degrees();
+    let move_yaw = if vel[0].hypot(vel[1]) > 0.5 { d((-vel[0]).atan2(vel[1])) } else { f32::NAN };
+    let dist = ((target[0] - cur[0]).powi(2) + (target[1] - cur[1]).powi(2) + (target[2] - cur[2]).powi(2)).sqrt();
+    if let Ok(mut f) = m.lock() {
+        let _ = writeln!(
+            f,
+            "{now_ms},{:.1},{:.1},{:.1},{:.1},{:.1},{:.1},{:.2},{:.2}",
+            d(t.rot[2]),
+            d(t.ang_vel[2]),
+            d(want[2]),
+            rot.map_or(f32::NAN, |r| d(r[2])),
+            move_yaw,
+            set.map_or(f32::NAN, |r| d(r[2])),
+            vel[0].hypot(vel[1]),
+            dist
+        );
+    }
+}
+
+/// Below this speed (m/s) a blended car's velocity is set as asked: nothing to make up when parking.
+const KEEP_UP_MIN_SPEED: f32 = 2.0;
+/// The most a set velocity is raised for what a car loses between ticks (1 / this: +33%).
+const KEEP_UP_LEAST: f32 = 0.75;
+
+/// How long after its owner's newest update a replica car is given its owner's turn rate (ms). GTA V's
+/// blender applies the clone's angular velocity for 100 ms after each update; ours come every 50 ms
+/// and a little late, so a little longer.
+const SPIN_MS: i64 = 150;
+
+/// Gives a blended car its owner's turn rate, as GTA V's blender does every frame (CNetBlenderPhysical::
+/// UpdateAngularVelocity): the physics then turns it along the curve and the heading ease only corrects
+/// what is left. Without it the car kept its heading and slid along its path (2026-12-08). Only the yaw
+/// rate unless tilt is synced (pitch and roll are its own suspension's).
+fn spin(g: &mut dyn Game, mc: &MotionConfig, entity: GameRef, t: &EntityState, age_ms: i64) {
+    if age_ms > SPIN_MS {
+        return;
+    }
+    let w = if mc.vehicle_tilt { t.ang_vel } else { [0.0, 0.0, t.ang_vel[2]] };
+    g.spin_entity(entity, w);
+}
+
+/// How far ahead a blended car's rotation is carried along its owner's turn (s).
+const PREDICT_ROT_MAX_S: f32 = 0.25;
 
 /// `vehicle_motion = steer`: a vehicle someone else drives keeps its physics (gravity, collision,
 /// suspension); it gets the sender's velocity plus a capped correction toward where it should

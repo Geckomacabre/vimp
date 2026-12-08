@@ -42,8 +42,11 @@ pub struct MotionConfig {
     pub jumps: bool,
     /// Upward speed (m/s, on foot) that counts as a jump on the sender.
     pub jump_vz: f32,
-    /// Vehicles driven by someone else: velocity + correction (true, `vehicle_motion = steer`) or
-    /// placed every frame along the buffer (false, the default).
+    /// Vehicles driven by someone else: blended by velocity from their newest state (true, the
+    /// default, `vehicle_motion = blend`, see [`vehicle_blend`]); else as `vehicle_smoothing` says.
+    pub vehicle_blend: bool,
+    /// Without `vehicle_blend`: velocity + correction toward the delayed state (true, `vehicle_motion
+    /// = steer`) or placed every frame along the buffer (false, `vehicle_motion = place`).
     pub vehicle_smoothing: bool,
     /// Correction gain (1/s) toward the interpolated position, and its cap (m/s).
     pub vehicle_gain: f32,
@@ -72,6 +75,7 @@ impl Default for MotionConfig {
             run_max: 6.0,
             jumps: true,
             jump_vz: 2.5,
+            vehicle_blend: true,
             vehicle_smoothing: false,
             vehicle_gain: 2.0,
             vehicle_max_correction: 6.0,
@@ -196,6 +200,356 @@ pub fn steer_bias(t: &EntityState) -> f32 {
     (angle / 0.6).clamp(-1.0, 1.0)
 }
 
+/// `vehicle_motion = blend` (default): GTA V's network blender for physical objects
+/// (`rage::netBlenderLinInterp` with `CNetBlenderPhysical` / `CNetBlenderVehicle`), ported. The car
+/// keeps its physics (suspension, collisions, wheels on this game's road) and is steered by
+/// velocity alone: each tick its own velocity is read back and moved a limited step toward the one
+/// that puts it where its owner's car will be [`lin::SMOOTH_S`] from now (their newest state carried
+/// along its velocity). The step grows while it is off and shrinks once it is close; it is put in
+/// place at once only when [`VelocityModeData::pos_max`] off. Its rotation closes a share of its error
+/// a frame (more turning fast), within [`lin::ROT_STOP_MS`] of the last update.
+///
+/// The game runs its blender every frame; vimp's tick may come at 10-30 a second, so everything the
+/// game applies per frame is scaled by the tick's length in [`lin::FRAME_S`] frames.
+pub mod lin {
+    /// The frame the game's per-frame steps are for (s).
+    pub const FRAME_S: f32 = 1.0 / 30.0;
+    /// Errors under this are left alone (m).
+    pub const POS_MIN: f32 = 0.05;
+    /// How far ahead of the newest state the target is carried (s).
+    pub const PREDICT_MAX_S: f32 = 1.5;
+    /// The velocity aimed for reaches where the target will be this far ahead (s).
+    pub const SMOOTH_S: f32 = 0.15;
+    /// After an update: the time the position is blended toward it, and the time after which the
+    /// car is only checked (put in place when [`POP_AFTER`] off) (ms).
+    pub const RAMP_MS: u64 = 1500;
+    pub const STOP_MS: u64 = 2000;
+    pub const POP_AFTER: f32 = 0.5;
+    /// The mode's speed limits, squared (m/s): low under, high over; back to normal from high
+    /// within [`NORMAL_AGAIN`] m.
+    pub const LOW_SPEED_SQ: f32 = 1.0;
+    pub const HIGH_SPEED_SQ: f32 = 900.0;
+    pub const NORMAL_AGAIN: f32 = 1.0;
+    /// Updates that moved less than their velocity says by this share mean a sender dropping frames:
+    /// high-speed mode (bigger corrections). Counted only beyond [`FRAME_ERROR_MIN_SQ`].
+    pub const FRAME_ERROR: f32 = 0.2;
+    pub const FRAME_ERROR_MIN_SQ: f32 = 5.0;
+    /// The sender's acceleration is taken from two velocities at most this far apart (ms).
+    pub const ACCEL_MAX_GAP_MS: u32 = 200;
+    /// Kept from blending backwards: within this error (m) and under this speed squared (m/s).
+    pub const NO_BACK_POS: f32 = 0.5;
+    pub const NO_BACK_SPEED_SQ: f32 = 1.0;
+    /// Rotation: left alone under, set at once over (rad); the share closed per frame, and turning
+    /// fast (over [`ROT_FAST_SPEED`] m/s, turning at least [`ROT_FAST_TURN`] rad/s); blended for
+    /// [`ROT_STOP_MS`] after an update, then set when more than [`ROT_POP_AFTER`] off.
+    pub const ROT_MIN: f32 = 0.01;
+    pub const ROT_MAX: f32 = 0.785;
+    pub const ROT_SHARE: f32 = 0.1;
+    pub const ROT_SHARE_FAST: f32 = 0.25;
+    pub const ROT_FAST_SPEED: f32 = 15.0;
+    pub const ROT_FAST_TURN: f32 = 0.35;
+    pub const ROT_STOP_MS: u64 = 2000;
+    pub const ROT_POP_AFTER: f32 = 0.15;
+    /// A new update starts an orientation blend when this far off (rad) or the car moves this fast (m/s).
+    pub const ROT_START: f32 = 0.05;
+    pub const ROT_START_SPEED: f32 = 5.0;
+}
+
+/// One mode's velocity limits (the game's `VelocityChangeData`), per game frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VelocityModeData {
+    pub min_change: f32,
+    pub max_change: f32,
+    /// The step grows by this a frame while off by more than `error_increase`, shrinks under `error_decrease`.
+    pub change_rate: f32,
+    pub error_increase: f32,
+    pub error_decrease: f32,
+    /// Velocity differences under this (squared) are not corrected.
+    pub small_sq: f32,
+    /// The most the aimed velocity may differ from the owner's.
+    pub max_diff_from_target: f32,
+    /// On target: the step toward the owner's velocity.
+    pub max_change_to_target: f32,
+    /// Put in place when this far off (m).
+    pub pos_max: f32,
+}
+
+pub const LOW_SPEED: VelocityModeData = VelocityModeData {
+    min_change: 0.1,
+    max_change: 1.5,
+    change_rate: 0.1,
+    error_increase: 0.3,
+    error_decrease: 0.2,
+    small_sq: 0.1,
+    max_diff_from_target: 0.5,
+    max_change_to_target: 0.5,
+    pos_max: 5.0,
+};
+pub const NORMAL_SPEED: VelocityModeData = VelocityModeData { small_sq: 1.0, max_diff_from_target: 3.0, ..LOW_SPEED };
+pub const HIGH_SPEED: VelocityModeData = VelocityModeData { max_diff_from_target: 20.0, max_change_to_target: 4.0, ..NORMAL_SPEED };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BlendMode {
+    Low,
+    #[default]
+    Normal,
+    High,
+}
+
+impl BlendMode {
+    pub fn data(self) -> &'static VelocityModeData {
+        match self {
+            BlendMode::Low => &LOW_SPEED,
+            BlendMode::Normal => &NORMAL_SPEED,
+            BlendMode::High => &HIGH_SPEED,
+        }
+    }
+}
+
+/// A replica car's blender state, kept between ticks.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct LinBlend {
+    /// The newest update blended toward: sender time (ms), position, velocity; and the one before.
+    pub time: Option<u32>,
+    pub pos: [f32; 3],
+    pub vel: [f32; 3],
+    pub prev_time: Option<u32>,
+    pub prev_pos: [f32; 3],
+    pub prev_vel: [f32; 3],
+    /// Local time (ms) the newest update came in (blend start).
+    pub since_ms: u64,
+    pub blending_pos: bool,
+    pub popped_after: bool,
+    pub vel_change: f32,
+    pub mode: BlendMode,
+    /// Blending orientation, since (local ms).
+    pub blending_rot: bool,
+    pub rot_since_ms: u64,
+}
+
+/// What [`LinBlend::step`] decided for one tick.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LinStep {
+    /// Where the car should be now (the newest update carried forward), and the distance from it.
+    pub target: [f32; 3],
+    pub err: f32,
+    /// Put it here at once (position and velocity).
+    pub warp: Option<([f32; 3], [f32; 3])>,
+    /// The velocity to set (None: left as it is).
+    pub vel: Option<[f32; 3]>,
+    /// The rotation to set (None: left as it is).
+    pub rot: Option<[f32; 3]>,
+}
+
+fn v_sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+fn v_add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+fn v_scale(a: [f32; 3], k: f32) -> [f32; 3] {
+    [a[0] * k, a[1] * k, a[2] * k]
+}
+fn v_dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn v_len2(a: [f32; 3]) -> f32 {
+    v_dot(a, a)
+}
+fn v_norm(a: [f32; 3]) -> [f32; 3] {
+    let l = v_len2(a).sqrt();
+    if l > 0.0 { v_scale(a, 1.0 / l) } else { [0.0; 3] }
+}
+fn v_clamp(a: [f32; 3], most: f32) -> [f32; 3] {
+    let l2 = v_len2(a);
+    if l2 > most * most && l2 > 0.0 { v_scale(a, most / l2.sqrt()) } else { a }
+}
+fn is_zero(a: [f32; 3]) -> bool {
+    a == [0.0; 3]
+}
+
+impl LinBlend {
+    /// Takes the owner's newest state (sender time `time` ms) at local time `now_ms`; `cur_vel` is the
+    /// car's velocity here now (for whether to start an orientation blend). A repeat changes nothing.
+    pub fn update(&mut self, time: u32, pos: [f32; 3], vel: [f32; 3], rot_err: f32, cur_vel: [f32; 3], now_ms: u64) {
+        if self.time.is_some_and(|t| time <= t) {
+            return;
+        }
+        if let Some(t) = self.time {
+            // A sender dropping frames: it moved less than its velocity says (the game's UpdateVelocity).
+            let dt = time.wrapping_sub(t) as f32 / 1000.0;
+            if dt > 0.0 {
+                let moved = v_scale(v_sub(pos, self.pos), 1.0 / dt);
+                let least = if v_len2(self.vel) > v_len2(vel) { vel } else { self.vel };
+                if !is_zero(least) && v_len2(moved) < v_len2(least) && v_len2(v_sub(moved, least)) > lin::FRAME_ERROR_MIN_SQ {
+                    let error = 1.0 - (v_len2(moved).sqrt() / v_len2(least).sqrt()).abs();
+                    if error >= lin::FRAME_ERROR {
+                        self.mode = BlendMode::High;
+                    }
+                }
+            }
+        }
+        (self.prev_time, self.prev_pos, self.prev_vel) = (self.time, self.pos, self.vel);
+        (self.time, self.pos, self.vel) = (Some(time), pos, vel);
+        self.since_ms = now_ms;
+        self.blending_pos = true;
+        self.popped_after = false;
+        if self.vel_change == 0.0 {
+            self.vel_change = self.mode.data().min_change;
+        }
+        if rot_err >= lin::ROT_START || v_len2(cur_vel) >= lin::ROT_START_SPEED * lin::ROT_START_SPEED {
+            self.blending_rot = true;
+            self.rot_since_ms = now_ms;
+        }
+    }
+
+    /// The newest state carried `age_s` seconds forward (at most [`lin::PREDICT_MAX_S`]).
+    pub fn predicted(&self, age_s: f32) -> [f32; 3] {
+        v_add(self.pos, v_scale(self.vel, age_s.clamp(0.0, lin::PREDICT_MAX_S)))
+    }
+
+    /// The sender's acceleration from its last two velocities (zero when standing or too far apart).
+    fn accel(&self) -> [f32; 3] {
+        match (self.time, self.prev_time) {
+            (Some(t), Some(p)) if !is_zero(self.vel) && t > p && t - p < lin::ACCEL_MAX_GAP_MS => {
+                v_scale(v_sub(self.vel, self.prev_vel), 1000.0 / (t - p) as f32)
+            }
+            _ => [0.0; 3],
+        }
+    }
+
+    fn update_mode(&mut self, dist: f32) {
+        let s2 = v_len2(self.vel);
+        self.mode = if s2 > lin::HIGH_SPEED_SQ {
+            BlendMode::High
+        } else if s2 <= lin::LOW_SPEED_SQ {
+            BlendMode::Low
+        } else if self.mode == BlendMode::High && dist > lin::NORMAL_AGAIN {
+            BlendMode::High
+        } else {
+            BlendMode::Normal
+        };
+    }
+
+    /// One tick: `age_s` how old the newest update is (sender time), `cur`/`cur_vel` the car here,
+    /// `dt` this tick's length (s), `now_ms` local time. Position and velocity only; see [`Self::rotation`].
+    pub fn step(&mut self, age_s: f32, cur: [f32; 3], cur_vel: [f32; 3], dt: f32, now_ms: u64) -> LinStep {
+        let frames = (dt / lin::FRAME_S).clamp(0.25, 8.0);
+        let target = self.predicted(age_s);
+        let mut dist = v_len2(v_sub(target, cur)).sqrt();
+        let mut out = LinStep { target, err: dist, warp: None, vel: None, rot: None };
+        let blending_ms = now_ms.saturating_sub(self.since_ms);
+        let m = *self.mode.data();
+        if blending_ms > lin::RAMP_MS || !self.blending_pos {
+            // Past the blend: keep its velocity at the owner's, or put it in place if off.
+            if is_zero(self.vel) {
+                if dist <= lin::POS_MIN && !is_zero(cur_vel) {
+                    out.vel = Some(self.vel);
+                }
+                self.vel_change = m.min_change;
+            }
+            if blending_ms < lin::STOP_MS {
+                let diff = v_clamp(v_sub(self.vel, cur_vel), m.min_change * frames);
+                if v_len2(diff) > m.small_sq {
+                    out.vel = Some(v_add(cur_vel, diff));
+                }
+            } else if dist > lin::POP_AFTER {
+                let flat = (v_sub(target, cur)[0].powi(2) + v_sub(target, cur)[1].powi(2)).sqrt();
+                if !self.popped_after || flat > lin::POP_AFTER || dist >= m.pos_max {
+                    out.warp = Some((target, self.vel));
+                    self.blending_pos = false;
+                    self.popped_after = true;
+                }
+            } else {
+                out.vel = Some(self.vel);
+            }
+            if dist >= m.pos_max && is_zero(self.vel) {
+                out.warp = Some((self.pos, self.vel));
+                self.blending_pos = false;
+            }
+            return out;
+        }
+        if dist >= m.pos_max {
+            out.warp = Some((target, self.vel));
+            self.blending_pos = false;
+            self.update_mode(dist);
+            return out;
+        }
+        if dist > lin::POS_MIN {
+            let future = self.predicted(age_s + lin::SMOOTH_S);
+            let aimed = v_scale(v_sub(future, cur), 1.0 / lin::SMOOTH_S);
+            let aimed = v_add(self.vel, v_clamp(v_sub(aimed, self.vel), m.max_diff_from_target));
+            let diff = v_sub(aimed, cur_vel);
+            if v_len2(diff) > m.small_sq {
+                let mut most = self.vel_change;
+                if dist > m.error_increase {
+                    self.vel_change = (self.vel_change + m.change_rate * frames).min(m.max_change);
+                } else if dist < m.error_decrease {
+                    self.vel_change = (self.vel_change - m.change_rate * frames).max(m.min_change);
+                }
+                if most > m.max_change {
+                    most = m.max_change;
+                    self.vel_change = most;
+                }
+                // Follow the owner's own acceleration where it is more than the step.
+                let from_updates = v_len2(self.accel()).sqrt() * lin::FRAME_S;
+                if from_updates > most {
+                    most = from_updates;
+                    self.vel_change = most;
+                }
+                let mut set = v_add(cur_vel, v_clamp(diff, most * frames));
+                // Not blended backwards when slow and only slightly off (CNetBlenderVehicle).
+                if dist <= lin::NO_BACK_POS && v_len2(cur_vel) <= lin::NO_BACK_SPEED_SQ {
+                    let (cn, tn, bn) = (v_norm(cur_vel), v_norm(self.vel), v_norm(set));
+                    if v_dot(cn, tn) > 0.0
+                        && ((v_len2(self.vel) > 0.01 && v_dot(bn, tn) < 0.0) || (v_len2(cur_vel) > 0.01 && v_dot(bn, cn) < 0.0))
+                    {
+                        set = [0.0; 3];
+                    }
+                }
+                out.vel = Some(set);
+            }
+        } else {
+            let diff = v_clamp(v_sub(self.vel, cur_vel), m.max_change_to_target * frames);
+            if v_len2(diff) > m.small_sq {
+                out.vel = Some(v_add(cur_vel, diff));
+            }
+            self.blending_pos = false;
+        }
+        dist = dist.max(0.0);
+        self.update_mode(dist);
+        out
+    }
+
+    /// The rotation to set this tick (None: left alone): `want` the owner's (pitch, roll, yaw),
+    /// `cur` the car's, `turn` its owner's turn rate (rad/s), `speed` its speed here (m/s).
+    pub fn rotation(&mut self, want: [f32; 3], cur: [f32; 3], turn: f32, speed: f32, dt: f32, now_ms: u64) -> Option<[f32; 3]> {
+        let diffs = [0, 1, 2].map(|i| crate::interp::lerp_angle(0.0, want[i] - cur[i], 1.0).abs());
+        let off = diffs.iter().cloned().fold(0.0f32, f32::max);
+        if off >= lin::ROT_MAX {
+            self.blending_rot = false;
+            return Some(want);
+        }
+        if !self.blending_rot {
+            return None;
+        }
+        if off <= lin::ROT_MIN {
+            self.blending_rot = false;
+            return None;
+        }
+        if now_ms.saturating_sub(self.rot_since_ms) > lin::ROT_STOP_MS {
+            if off > lin::ROT_POP_AFTER {
+                self.blending_rot = false;
+                return Some(want);
+            }
+            return None;
+        }
+        let share = if speed > lin::ROT_FAST_SPEED && turn.abs() >= lin::ROT_FAST_TURN { lin::ROT_SHARE_FAST } else { lin::ROT_SHARE };
+        let k = 1.0 - (1.0 - share).powf((dt / lin::FRAME_S).clamp(0.25, 8.0));
+        Some([0, 1, 2].map(|i| crate::interp::lerp_angle(cur[i], want[i], k)))
+    }
+}
+
 /// Upside down or on its side (roll or pitch past ~70 degrees) while the sender's is not.
 pub fn overturned(target: &EntityState, current: Option<[f32; 3]>) -> bool {
     let tipped = |r: [f32; 3]| r[0].abs() > 1.2 || r[1].abs() > 1.2;
@@ -263,6 +617,76 @@ mod tests {
         assert!((v[2] + 1.0).abs() < 1e-4, "1 m high: down at half gain {v:?}");
         let v = vehicle_velocity(&c, &t, [90.0, 0.0, 10.0]);
         assert!((v[0] - 26.0).abs() < 1e-3, "capped at 6 m/s: {v:?}");
+    }
+
+    #[test]
+    fn lin_blend_follows_by_velocity_and_ramps_its_step() {
+        let mut b = LinBlend::default();
+        b.update(1000, [100.0, 0.0, 10.0], [20.0, 0.0, 0.0], 0.0, [20.0, 0.0, 0.0], 0);
+        // On track at its owner's speed (carried 0.1 s ahead): nothing to set.
+        let s = b.step(0.1, [102.0, 0.0, 10.0], [20.0, 0.0, 0.0], lin::FRAME_S, 10);
+        assert!(s.warp.is_none() && s.err < 1e-3 && s.vel.is_none(), "{s:?}");
+        // On target the blend ends until the next update.
+        assert!(!b.blending_pos);
+        b.update(1050, [101.0, 0.0, 10.0], [20.0, 0.0, 0.0], 0.0, [20.0, 0.0, 0.0], 15);
+        // Moved 1 m in 50 ms at 20 m/s (a sender keeping up: normal mode). 2 m behind: aims 3 m/s over its owner's speed, reached by a step that starts at 0.1 a frame.
+        let s = b.step(0.0, [99.0, 0.0, 10.0], [20.0, 0.0, 0.0], lin::FRAME_S, 20);
+        let v = s.vel.unwrap();
+        assert!((v[0] - 20.1).abs() < 1e-4, "{s:?}");
+        // The step grows 0.1 a frame up to 1.5 while off by more than 0.3 m.
+        for i in 0..30 {
+            b.step(0.0, [99.0, 0.0, 10.0], [20.0, 0.0, 0.0], lin::FRAME_S, 30 + i);
+        }
+        assert!((b.vel_change - 1.5).abs() < 1e-4, "{}", b.vel_change);
+        let v = b.step(0.0, [99.0, 0.0, 10.0], [20.0, 0.0, 0.0], lin::FRAME_S, 70).vel.unwrap();
+        assert!((v[0] - 21.5).abs() < 1e-4, "{v:?}");
+        // A tick three frames long moves three frames' worth (capped by what is aimed for).
+        let v = b.step(0.0, [99.0, 0.0, 10.0], [20.0, 0.0, 0.0], 3.0 * lin::FRAME_S, 80).vel.unwrap();
+        assert!((v[0] - 23.0).abs() < 1e-3, "{v:?}");
+        // Its own velocity read back is what is stepped from: slowed by its brakes, pushed back up.
+        let v = b.step(0.0, [99.0, 0.0, 10.0], [15.0, 0.0, 0.0], lin::FRAME_S, 90).vel.unwrap();
+        assert!((v[0] - 16.5).abs() < 1e-3, "{v:?}");
+        // 5 m off or more: put in place.
+        let s = b.step(0.0, [90.0, 0.0, 10.0], [20.0, 0.0, 0.0], lin::FRAME_S, 100);
+        assert_eq!(s.warp, Some(([101.0, 0.0, 10.0], [20.0, 0.0, 0.0])));
+        // Predicted at most 1.5 s ahead.
+        assert!((b.predicted(10.0)[0] - 131.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn lin_blend_settles_a_parked_car_and_modes() {
+        let mut b = LinBlend::default();
+        b.update(1000, [0.0; 3], [0.0; 3], 0.0, [0.0; 3], 0);
+        // 1 m off a standing owner: low-speed mode, moved toward it (aimed 0.5 m/s at most).
+        let v = b.step(0.0, [-1.0, 0.0, 0.0], [0.0; 3], lin::FRAME_S, 10).vel.unwrap();
+        assert!(v[0] > 0.0 && v[0] <= 0.5 + 1e-4, "{v:?}");
+        assert_eq!(b.mode, BlendMode::Low);
+        // Fast owners: high-speed mode, back to normal only within 1 m.
+        let mut f = LinBlend::default();
+        f.update(1000, [0.0; 3], [40.0, 0.0, 0.0], 0.0, [40.0, 0.0, 0.0], 0);
+        f.step(0.0, [-2.0, 0.0, 0.0], [40.0, 0.0, 0.0], lin::FRAME_S, 10);
+        assert_eq!(f.mode, BlendMode::High);
+        f.update(1050, [2.0, 0.0, 0.0], [20.0, 0.0, 0.0], 0.0, [20.0, 0.0, 0.0], 50);
+        f.step(0.0, [0.0, 0.0, 0.0], [20.0, 0.0, 0.0], lin::FRAME_S, 60);
+        assert_eq!(f.mode, BlendMode::High, "2 m off: stays high");
+        f.step(0.0, [1.5, 0.0, 0.0], [20.0, 0.0, 0.0], lin::FRAME_S, 70);
+        assert_eq!(f.mode, BlendMode::Normal);
+    }
+
+    #[test]
+    fn lin_rotation_eases_snaps_and_rests() {
+        let mut b = LinBlend::default();
+        b.update(1000, [0.0; 3], [0.0; 3], 0.2, [0.0; 3], 0);
+        let want = [0.0, 0.0, 0.5];
+        let k = b.rotation(want, [0.0, 0.0, 0.3], 0.0, 0.0, lin::FRAME_S, 10).unwrap()[2];
+        assert!((k - 0.32).abs() < 1e-4, "a tenth of the error a frame: {k}");
+        assert_eq!(b.rotation(want, [0.0, 0.0, 0.495], 0.0, 0.0, lin::FRAME_S, 20), None, "under ROT_MIN: left alone");
+        assert_eq!(b.rotation(want, [0.0, 0.0, 0.3], 0.0, 0.0, lin::FRAME_S, 30), None, "blend over until the next update");
+        assert_eq!(b.rotation(want, [0.0, 0.0, -1.0], 0.0, 0.0, lin::FRAME_S, 40), Some(want), "over ROT_MAX: set");
+        // Turning fast: a quarter a frame.
+        b.update(1100, [0.0; 3], [20.0, 0.0, 0.0], 0.2, [20.0, 0.0, 0.0], 100);
+        let k = b.rotation(want, [0.0, 0.0, 0.3], 0.5, 20.0, lin::FRAME_S, 110).unwrap()[2];
+        assert!((k - 0.35).abs() < 1e-4, "{k}");
     }
 
     #[test]
