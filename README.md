@@ -146,6 +146,46 @@ itself; passwords are not saved.
 - `VIMP_LAUNCHER_BIND` (e.g. `127.0.0.1:0` or one adapter's address) sets the address the
   launcher's query socket binds.
 
+#### Pack updates
+
+The launcher keeps the pack up to date from this repository's GitHub Releases, at start and
+with **Check for updates** (Pack panel).
+
+- **Where.** Only in a pack install: a folder with the stamp `vimp-pack.json` (the manifest of
+  the installed release) whose `larp\` and `shvi\` are real folders. Anywhere else (a developer's
+  folder with `larp\` as a junction to a build) it shows "updates off (not a pack install)" and
+  touches nothing. The folder updated is the pack folder in Settings (empty: the launcher's own).
+- **What.** Each release carries `manifest.json` (version, the protocol `vimp.asi` speaks, every
+  file's path, size and sha256) and one zip per component: `launcher`, `pack-scripts`, `larp`,
+  `larp-nvidia`, `larp-fsr`, `larp-d3d12`, `shvi-base`, `vimp`, `vimenu`, `source`. The launcher
+  compares the files on disk with the manifest (content, not version numbers) and downloads only
+  the components with a changed or missing file. Files the new release no longer has are
+  removed if they are still as the last update installed them.
+- **How.** Downloads go to `.vimp-update\` in the pack; each zip and each file is checked
+  against its sha256 before anything in the pack changes. Then, with larp not running from that
+  pack, each old file is moved aside and the new one moved in; a failure moves everything back.
+  The stamp is written last. When the launcher itself was replaced (Windows lets a running exe
+  be renamed) it starts the new one with `--after-update <old version>` and closes; the new one
+  deletes the old exe once it is free.
+- **Player files are never written:** `game-dir.txt`, `vimp-launcher.ini`, `home\`,
+  `shvi\scripts\vimp.ini`, `vimenu.ini`, `VIMenu-World.ini` and `vimp-cache\`, nor anything the
+  manifest does not list. A default settings file a release ships is written only when it is
+  missing. `shvi\scripts\vimp-server\server.cfg` takes updates only while it is unedited.
+- **Protocol.** After an update the Pack panel shows the new `vimp.asi`'s protocol. A server on
+  another protocol says whether this pack or the host's is behind the newest release.
+- **Token.** The repository is private: the launcher carries a fine-grained token that can only
+  read it (Contents: read-only). It is built in from `VIMP_UPDATE_TOKEN`
+  (`option_env!`), or set as `update_token = ...` in `vimp-launcher.ini`, which wins. It is
+  sent only to `api.github.com` (asset downloads are redirected elsewhere, without it) and is
+  never shown or logged. A launcher built without one shows "updates off (no update token in
+  this launcher build)". Never commit it.
+- **Publishing.** `tools\publish-pack.ps1 -Pack <pack folder> -Version <version>
+  [-TokenFile <file>] [-Set 'path=file']` runs `vimp-pack` (the privacy audit: player files,
+  logs, saves, the DLSS 5 / ReShade kit, IP addresses and personal paths in text files and in
+  source zips), writes the component zips, `manifest.json` and `VIMP-<version>.zip` (the whole
+  pack with its stamp, for new players) to `dist\release-<version>`, then creates the release
+  `v<version>` on `main` with `gh`. `-NoUpload` stops before the upload.
+
 ### vimp.ini
 
 | key | default | |

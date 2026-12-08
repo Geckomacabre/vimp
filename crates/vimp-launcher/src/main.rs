@@ -1,8 +1,10 @@
 //! vimp launcher: the window. Server list (LAN, favourites, recent), direct connect, Host, the
-//! pack check and settings; the game is started through the pack's play.ps1 (see launch.rs).
+//! pack check, pack updates and settings; the game is started through the pack's play.ps1 (see
+//! launch.rs), the pack is kept up to date from GitHub Releases (see update.rs).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText};
@@ -11,11 +13,76 @@ use vimp_launcher::query::TIMEOUT;
 use vimp_launcher::launch::{Console, KEEP_RAM_MAX, LaunchSpec, Mode, Outcome, Running, newest_log};
 use vimp_launcher::pack::{self, PackReport};
 use vimp_launcher::settings::{self, Settings};
+use vimp_launcher::update::{self, Applied, Feed, Token};
 
 const REFRESH_EVERY: Duration = Duration::from_secs(20);
 const RED: Color32 = Color32::from_rgb(235, 90, 80);
 const GREEN: Color32 = Color32::from_rgb(110, 200, 120);
 const AMBER: Color32 = Color32::from_rgb(230, 180, 70);
+
+/// What the update thread tells the window.
+enum UpdMsg {
+    Off(String),
+    Progress(String, f32),
+    /// The newest release: its version, its protocol and the size of what it changes here.
+    Latest { version: String, protocol: Option<u16>, changes: Vec<String> },
+    UpToDate,
+    Done(Result<Applied, String>),
+}
+
+/// Where the pack's update stands.
+#[derive(Clone)]
+enum Upd {
+    Off(String),
+    Checking(String, f32),
+    UpToDate,
+    Updated(Applied),
+    Failed(String),
+}
+
+impl Upd {
+    fn busy(&self) -> bool {
+        matches!(self, Upd::Checking(..))
+    }
+}
+
+/// Checks the pack against the newest release and installs what changed, on its own thread.
+fn spawn_update(pack: PathBuf, token: Option<Token>, self_exe: Option<PathBuf>, after_update: bool) -> mpsc::Receiver<UpdMsg> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let send = |m: UpdMsg| {
+            let _ = tx.send(m);
+        };
+        if let Err(off) = update::eligible(&pack) {
+            return send(UpdMsg::Off(off));
+        }
+        // What an earlier update left (the old launcher, once it has exited).
+        if after_update {
+            update::clean_up_after_update(&pack, Duration::from_secs(10));
+        } else {
+            update::clean_up(&pack);
+        }
+        if token.is_none() {
+            return send(UpdMsg::Off("updates off (no update token in this launcher build)".into()));
+        }
+        send(UpdMsg::Progress("checking for updates".into(), 0.0));
+        let feed = Feed::github(token);
+        let checked = match update::check(&pack, &feed) {
+            Ok(c) => c,
+            Err(e) => return send(UpdMsg::Done(Err(e))),
+        };
+        send(UpdMsg::Latest { version: checked.latest.version.clone(), protocol: checked.latest.protocol, changes: checked.plan.lines() });
+        if checked.plan.is_empty() {
+            return send(UpdMsg::UpToDate);
+        }
+        let mut progress = |line: String, f: f32| {
+            let _ = tx.send(UpdMsg::Progress(line, f));
+        };
+        let r = update::apply(&pack, &feed, &checked, self_exe.as_deref(), &mut progress);
+        send(UpdMsg::Done(r));
+    });
+    rx
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -45,6 +112,16 @@ struct App {
     show_output: bool,
     /// A Connect waiting for the server's status: (target, since).
     pending: Option<(String, Instant)>,
+    upd: Upd,
+    upd_rx: Option<mpsc::Receiver<UpdMsg>>,
+    /// The newest release: version and protocol (once a check has read it).
+    latest: Option<(String, Option<u16>)>,
+    /// What the newest release changes here (shown while it installs).
+    upd_changes: Vec<String>,
+    /// The launcher as it was started (its path still holds the newest launcher after an update).
+    self_exe: Option<PathBuf>,
+    /// Restart into the new launcher at the next frame.
+    restart_from: Option<String>,
 }
 
 fn exe_dir() -> PathBuf {
@@ -84,10 +161,79 @@ impl App {
             message: None,
             show_output: false,
             pending: None,
+            upd: Upd::Checking("starting".into(), 0.0),
+            upd_rx: None,
+            latest: None,
+            upd_changes: Vec::new(),
+            self_exe: std::env::current_exe().ok(),
+            restart_from: None,
         };
         app.recheck_pack();
         app.message = app.browser.error.clone().map(|e| (e, RED));
+        let mut args = std::env::args().skip(1);
+        let after = args.next().filter(|a| a == update::AFTER_UPDATE).map(|_| args.next().unwrap_or_default());
+        if let Some(from) = &after {
+            app.message = Some((format!("the launcher was updated (from {})", if from.is_empty() { "an older one" } else { from }), GREEN));
+        }
+        app.check_updates(after.is_some());
         app
+    }
+
+    fn check_updates(&mut self, after_update: bool) {
+        if self.upd_rx.is_some() || self.game.is_some() {
+            return;
+        }
+        self.upd = Upd::Checking("checking for updates".into(), 0.0);
+        self.upd_changes.clear();
+        let token = update::token(&self.settings.update_token);
+        self.upd_rx = Some(spawn_update(self.pack_dir(), token, self.self_exe.clone(), after_update));
+    }
+
+    fn poll_updates(&mut self) {
+        let Some(rx) = &self.upd_rx else { return };
+        let mut finished = false;
+        loop {
+            match rx.try_recv() {
+                Ok(UpdMsg::Off(why)) => {
+                    self.upd = Upd::Off(why);
+                    finished = true;
+                }
+                Ok(UpdMsg::Progress(line, f)) => self.upd = Upd::Checking(line, f),
+                Ok(UpdMsg::Latest { version, protocol, changes }) => {
+                    self.latest = Some((version, protocol));
+                    self.upd_changes = changes;
+                }
+                Ok(UpdMsg::UpToDate) => {
+                    self.upd = Upd::UpToDate;
+                    finished = true;
+                }
+                Ok(UpdMsg::Done(r)) => {
+                    match r {
+                        Ok(a) => {
+                            self.message = Some((format!("pack updated to {}", a.to), GREEN));
+                            if a.self_replaced {
+                                self.restart_from = Some(a.from.clone().unwrap_or_default());
+                            }
+                            self.upd = Upd::Updated(a);
+                        }
+                        Err(e) => self.upd = Upd::Failed(e),
+                    }
+                    finished = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    if self.upd.busy() {
+                        self.upd = Upd::Failed("the update check stopped unexpectedly".into());
+                    }
+                    finished = true;
+                    break;
+                }
+            }
+        }
+        if finished {
+            self.upd_rx = None;
+            self.recheck_pack();
+        }
     }
 
     fn pack_dir(&self) -> PathBuf {
@@ -148,6 +294,12 @@ impl App {
         if self.pending.is_some() {
             return Some("asking the server first".into());
         }
+        if self.upd.busy() {
+            return Some("updating the pack: wait a moment".into());
+        }
+        if self.restart_from.is_some() {
+            return Some("restarting the updated launcher".into());
+        }
         self.pack.problems().into_iter().next()
     }
 
@@ -200,7 +352,11 @@ impl App {
         self.pending = None;
         let note = match decision {
             JoinDecision::Refuse(why) => {
-                self.message = Some((why, RED));
+                let advice = match verdict(&status, self.pack.protocol()) {
+                    Verdict::Mismatch { server, ours } => format!(" {}", update::mismatch_advice(server, ours, self.latest_protocol())),
+                    _ => String::new(),
+                };
+                self.message = Some((format!("{why}{advice}"), RED));
                 return;
             }
             JoinDecision::Go(note) => note,
@@ -221,7 +377,12 @@ impl App {
         }
     }
 
+    fn latest_protocol(&self) -> Option<u16> {
+        self.latest.as_ref().and_then(|(_, p)| *p)
+    }
+
     fn tick(&mut self) {
+        self.poll_updates();
         let now = Instant::now();
         if let Some(g) = self.game.as_mut()
             && let Some(mut o) = g.poll()
@@ -409,7 +570,7 @@ impl App {
                 }
                 let v = verdict(&e.status, self.pack.protocol());
                 if let Verdict::Mismatch { server, ours } = v {
-                    ui.label(RichText::new(format!("Protocol {server}: your pack speaks {ours}. You need the same pack as the host.")).color(RED));
+                    ui.label(RichText::new(update::mismatch_advice(server, ours, self.latest_protocol())).color(RED));
                 }
                 ui.horizontal(|ui| {
                     let blocked = self.blocked();
@@ -449,6 +610,7 @@ impl App {
         for n in self.pack.notes() {
             ui.small(RichText::new(n).color(AMBER));
         }
+        self.updates_ui(ui);
         ui.separator();
         ui.heading("Game");
         if let Some(g) = &self.game {
@@ -485,6 +647,61 @@ impl App {
                     ui.small(RichText::new(l).monospace());
                 }
             });
+        }
+    }
+
+    fn updates_ui(&mut self, ui: &mut egui::Ui) {
+        let installed = vimp_launcher::manifest::Manifest::read_stamp(&self.pack.dir).and_then(Result::ok).map(|m| m.version);
+        if let Some(v) = &installed {
+            ui.small(format!("pack version {v}"));
+        }
+        match self.upd.clone() {
+            Upd::Off(why) => {
+                ui.small(RichText::new(why).weak());
+            }
+            Upd::Checking(line, f) => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.small(line);
+                });
+                if f > 0.0 {
+                    ui.add(egui::ProgressBar::new(f).desired_width(220.0).show_percentage());
+                }
+                if let Some((v, _)) = &self.latest
+                    && !self.upd_changes.is_empty()
+                {
+                    ui.small(format!("updating to {v}:"));
+                    for l in &self.upd_changes {
+                        ui.small(format!("  {l}"));
+                    }
+                }
+            }
+            Upd::UpToDate => {
+                ui.small(RichText::new("up to date").color(GREEN));
+            }
+            Upd::Updated(a) => {
+                ui.label(RichText::new(format!("updated {} -> {}", a.from.as_deref().unwrap_or("?"), a.to)).color(GREEN));
+                for l in &a.lines {
+                    ui.small(format!("  {l}"));
+                }
+                ui.small(format!("downloaded {}{}", vimp_launcher::manifest::size_text(a.downloaded), a.protocol.map_or(String::new(), |p| format!(", protocol {p}"))));
+            }
+            Upd::Failed(e) => {
+                ui.small(RichText::new(format!("update failed: {e}")).color(RED));
+                ui.small("The pack was left as it was.");
+            }
+        }
+        if let Some((v, Some(p))) = &self.latest
+            && *p != self.pack.protocol()
+            && !self.upd.busy()
+        {
+            ui.small(RichText::new(format!("the newest pack ({v}) speaks protocol {p}; this one speaks {}", self.pack.protocol())).color(AMBER));
+        }
+        let can = !self.upd.busy() && self.game.is_none() && self.restart_from.is_none();
+        let r = ui.add_enabled(can, egui::Button::new("Check for updates"));
+        let r = if self.game.is_some() { r.on_disabled_hover_text("close the game first") } else { r };
+        if r.clicked() {
+            self.check_updates(false);
         }
     }
 
@@ -606,7 +823,18 @@ impl eframe::App for App {
             Tab::Settings => self.settings_tab(ui),
             _ => self.server_list(ui),
         });
-        let busy = self.game.is_some() || self.browser.waiting() || self.pending.is_some();
+        if let Some(from) = self.restart_from.take() {
+            // The launcher was replaced: start the new one (same path) and close this one.
+            if self.dirty.is_some() {
+                self.save_now();
+            }
+            match self.self_exe.as_deref().map(|exe| update::restart(exe, &from)) {
+                Some(Ok(_)) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
+                Some(Err(e)) => self.message = Some((format!("the launcher was updated; start it again ({e})"), AMBER)),
+                None => self.message = Some(("the launcher was updated; start it again".into(), AMBER)),
+            }
+        }
+        let busy = self.game.is_some() || self.browser.waiting() || self.pending.is_some() || self.upd.busy();
         ui.ctx().request_repaint_after(if busy { Duration::from_millis(100) } else { Duration::from_millis(500) });
         if ui.input(|i| i.viewport().close_requested()) && self.dirty.is_some() {
             self.save_now();

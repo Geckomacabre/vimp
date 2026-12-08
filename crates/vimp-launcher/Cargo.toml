@@ -10,6 +10,14 @@ publish.workspace = true
 vimp-proto.workspace = true
 vimp-net.workspace = true
 eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow"] }
+sha2.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json.workspace = true
+# Pack updates from GitHub Releases: https with rustls; redirects are followed by hand (see update.rs).
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+# ring, not aws-lc (aws-lc needs a C/asm toolchain on the player's build machine).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 vimp-server.workspace = true
@@ -17,3 +25,8 @@ vimp-server.workspace = true
 [[bin]]
 name = "vimp-launcher"
 path = "src/main.rs"
+
+# Builds a release's component zips and manifest from a pack folder (tools/publish-pack.ps1).
+[[bin]]
+name = "vimp-pack"
+path = "src/bin/vimp-pack.rs"

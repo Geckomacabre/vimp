@@ -4,6 +4,7 @@
 use std::path::Path;
 
 use crate::launch::{Console, KEEP_RAM_MAX};
+use crate::update::Token;
 
 pub const FILE: &str = "vimp-launcher.ini";
 pub const MAX_RECENT: usize = 12;
@@ -37,6 +38,9 @@ pub struct Settings {
     pub tab: String,
     pub favourites: Vec<Saved>,
     pub recent: Vec<Saved>,
+    /// `update_token`: overrides the update token built into the launcher. Kept as it is,
+    /// never shown.
+    pub update_token: Token,
 }
 
 impl Default for Settings {
@@ -55,6 +59,7 @@ impl Default for Settings {
             tab: "lan".into(),
             favourites: Vec::new(),
             recent: Vec::new(),
+            update_token: Token::default(),
         }
     }
 }
@@ -98,6 +103,7 @@ impl Settings {
                 "tab" => s.tab = v.to_ascii_lowercase(),
                 "favourite" => s.favourites.extend(parse_saved(v)),
                 "recent" => s.recent.extend(parse_saved(v)),
+                "update_token" => s.update_token = Token::new(v),
                 _ => {}
             }
         }
@@ -119,6 +125,9 @@ impl Settings {
         t += &one("show_public", if self.show_public { "1" } else { "0" });
         t += &one("list_my_server", if self.list_my_server { "1" } else { "0" });
         t += &one("tab", &self.tab);
+        if !self.update_token.is_empty() {
+            t += &one("update_token", self.update_token.expose());
+        }
         t += "\n[servers]\n";
         for f in &self.favourites {
             t += &format!("favourite = {}\n", saved_line(f));
@@ -190,6 +199,16 @@ mod tests {
         assert_eq!(back, s);
         assert_eq!(back.favourites[0].name, "Bob's  box");
         assert_eq!(back.recent[0].target, "10.0.0.2:30120");
+    }
+
+    #[test]
+    fn update_token_survives_a_save_and_is_not_shown() {
+        let s = Settings::parse("[launcher]\nname = Ann\nupdate_token = SENTINEL-token\n");
+        assert_eq!(s.update_token.expose(), "SENTINEL-token");
+        assert!(!format!("{s:?}").contains("SENTINEL"));
+        let back = Settings::parse(&s.to_text());
+        assert_eq!(back.update_token.expose(), "SENTINEL-token", "the launcher's own save keeps it");
+        assert!(!Settings::default().to_text().contains("update_token"), "no empty key is written");
     }
 
     #[test]
