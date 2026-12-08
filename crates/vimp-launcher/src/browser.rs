@@ -39,6 +39,33 @@ pub fn verdict(status: &Status, ours: u16) -> Verdict {
     }
 }
 
+/// What pressing Connect on a server does now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JoinDecision {
+    /// Its status is being asked: decide when the answer (or the timeout) is in.
+    Wait,
+    Refuse(String),
+    /// Start the game; with a note when the server's status is not known.
+    Go(Option<String>),
+}
+
+/// The join rule: a protocol mismatch is refused, a password server needs a password, a server
+/// still being asked is waited for, and one that did not answer may be tried.
+pub fn join_decision(status: &Status, ours: u16, have_password: bool) -> JoinDecision {
+    match (status, verdict(status, ours)) {
+        (Status::Asking, _) => JoinDecision::Wait,
+        (_, Verdict::Mismatch { server, ours }) => {
+            JoinDecision::Refuse(format!("refused: this server runs protocol {server}, your pack's vimp.asi speaks {ours}. Both need the same pack."))
+        }
+        (Status::Up { info, .. }, _) if info.password == Some(true) && !have_password => {
+            JoinDecision::Refuse("this server needs a password: type it beside Connect".into())
+        }
+        (Status::Up { .. }, Verdict::Ok) => JoinDecision::Go(None),
+        (Status::NotAsked, _) => JoinDecision::Go(Some("its status could not be asked".into())),
+        _ => JoinDecision::Go(Some("the server did not answer the status query; trying to join anyway".into())),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     /// What is joined (`ip:port` or a room code); also the entry's key.
@@ -128,10 +155,21 @@ impl Browser {
         e.asked = Some(now);
     }
 
-    /// Asks every entry, and the LAN (and the public list if `public`). LAN and public servers
-    /// that are not found again go away.
-    pub fn refresh(&mut self, rendezvous: Option<SocketAddr>, public: bool, now: Instant) {
-        self.entries.retain(|e| !e.lan && !e.public);
+    /// Asks every saved or typed server (`keep`: favourites, recent, the direct connect box),
+    /// and the LAN (and the public list if `public`). Servers only found on the LAN or the public
+    /// list go away until they are found again; saved ones stay, as "no answer" if they are gone.
+    pub fn refresh(&mut self, rendezvous: Option<SocketAddr>, public: bool, keep: &[String], now: Instant) {
+        self.entries.retain(|e| keep.contains(&e.target));
+        for e in &mut self.entries {
+            e.lan = false;
+            e.public = false;
+            if e.room.is_some() {
+                e.addr = None; // looked up again: the host may have moved
+            }
+        }
+        for k in keep {
+            self.ensure(k);
+        }
         if let (true, Some(rv), Some(p)) = (public, rendezvous, self.prober.as_mut()) {
             p.list_public(rv, now);
         }
@@ -146,11 +184,6 @@ impl Browser {
         if let Some(p) = self.prober.as_mut() {
             p.search_lan(&ports, now);
         }
-    }
-
-    /// Drops entries no longer saved, typed or found on the LAN.
-    pub fn keep_only(&mut self, keep: &[String]) {
-        self.entries.retain(|e| e.lan || e.public || keep.contains(&e.target));
     }
 
     /// Takes answers in; returns (target, server name) for each answer (to rename saved ones).
@@ -251,6 +284,57 @@ mod tests {
     }
 
     #[test]
+    fn join_rule() {
+        let up = |p: u16, pw: Option<bool>| Status::Up { info: ServerInfo { protocol: Some(p), password: pw, ..Default::default() }, ping_ms: 1 };
+        assert_eq!(join_decision(&up(6, Some(false)), 6, false), JoinDecision::Go(None));
+        assert!(matches!(join_decision(&up(5, Some(false)), 6, true), JoinDecision::Refuse(m) if m.contains("protocol 5")));
+        assert!(matches!(join_decision(&up(6, Some(true)), 6, false), JoinDecision::Refuse(m) if m.contains("password")));
+        assert_eq!(join_decision(&up(6, Some(true)), 6, true), JoinDecision::Go(None));
+        assert_eq!(join_decision(&up(6, None), 6, false), JoinDecision::Go(None), "an old server's lock is unknown");
+        // Being asked again (every refresh): wait, never slip through as unknown.
+        assert_eq!(join_decision(&Status::Asking, 6, true), JoinDecision::Wait);
+        assert!(matches!(join_decision(&Status::NoAnswer("x".into()), 6, false), JoinDecision::Go(Some(_))));
+        assert!(matches!(join_decision(&Status::NotAsked, 6, false), JoinDecision::Go(Some(_))));
+    }
+
+    /// A favourite also seen on the LAN stays a favourite when it goes away.
+    #[test]
+    fn saved_servers_survive_refreshes() {
+        use std::time::Duration;
+        let mut server = vimp_server::Server::new(
+            vimp_server::ServerConfig { endpoint: "127.0.0.1:0".parse().unwrap(), hostname: "fav".into(), ..Default::default() },
+            Box::new(vimp_server::NoScripts),
+        )
+        .unwrap();
+        let addr = server.local_addr();
+        // The LAN search asks 127.0.0.1 on the default port: this server is found there too.
+        let mut b = Browser::with_prober(Prober::bind("127.0.0.1:0".parse().unwrap()).unwrap(), addr.port());
+        let key = addr.to_string();
+        let keep = vec![key.clone()];
+        let wait_up = |b: &mut Browser, server: &mut vimp_server::Server| {
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_secs(3) && !b.get(&key).is_some_and(|e| e.lan && matches!(e.status, Status::Up { .. })) {
+                server.tick(Instant::now());
+                std::thread::sleep(Duration::from_millis(5));
+                b.poll(Instant::now());
+            }
+        };
+        b.refresh(None, false, &keep, Instant::now());
+        wait_up(&mut b, &mut server);
+        assert!(b.get(&key).is_some_and(|e| e.lan), "found by the LAN search as well");
+        b.refresh(None, false, &keep, Instant::now());
+        wait_up(&mut b, &mut server);
+        assert_eq!(b.entries.len(), 1, "one entry, not two");
+        drop(server);
+        let t = Instant::now();
+        b.refresh(None, false, &keep, t);
+        b.poll(t + TIMEOUT);
+        let e = b.get(&key).expect("still listed after the server went away");
+        assert_eq!(e.status, Status::NoAnswer("no answer".into()));
+        assert!(!e.lan);
+    }
+
+    #[test]
     fn keys() {
         assert_eq!(key_of("10.0.0.1", 30120).as_deref(), Some("10.0.0.1:30120"));
         assert_eq!(key_of("abc12o", 30120).as_deref(), Some("ABC120"));
@@ -295,7 +379,7 @@ mod tests {
         }
         let code = listed.room_code.clone().expect("registered");
         let mut b = Browser::with_prober(Prober::bind("127.0.0.1:0".parse().unwrap()).unwrap(), 30120);
-        b.refresh(Some(rv_addr), true, Instant::now());
+        b.refresh(Some(rv_addr), true, &[], Instant::now());
         let t = Instant::now();
         while t.elapsed() < Duration::from_secs(5) && !b.get(&code).is_some_and(|e| matches!(e.status, Status::Up { .. })) {
             pump(&mut listed, &mut private);
@@ -306,7 +390,7 @@ mod tests {
         assert_eq!(e.info().map(|i| i.hostname.as_str()), Some("listed"));
         assert_eq!(b.entries.iter().filter(|e| e.public).count(), 1, "the private server is not listed");
         // Off: the list is not read, and listed entries go at the next refresh.
-        b.refresh(Some(rv_addr), false, Instant::now());
+        b.refresh(Some(rv_addr), false, &[], Instant::now());
         assert!(b.get(&code).is_none());
     }
 
@@ -323,7 +407,8 @@ mod tests {
         b.ensure("203.0.113.1:9"); // nothing there (TEST-NET-3)
         b.ensure("QQQQQQ"); // a room with no rendezvous: not asked
         let t0 = Instant::now();
-        b.refresh(None, false, t0);
+        let keep = vec![key.clone(), "203.0.113.1:9".into(), "QQQQQQ".into()];
+        b.refresh(None, false, &keep, t0);
         let mut named = Vec::new();
         let t = Instant::now();
         while t.elapsed() < std::time::Duration::from_secs(3) && !matches!(b.get(&key).unwrap().status, Status::Up { .. }) {
@@ -340,7 +425,7 @@ mod tests {
         assert_eq!(b.get("203.0.113.1:9").unwrap().status, Status::Asking);
         b.poll(t0 + TIMEOUT);
         assert_eq!(b.get("203.0.113.1:9").unwrap().status, Status::NoAnswer("no answer".into()));
-        b.keep_only(std::slice::from_ref(&key));
-        assert_eq!(b.entries.iter().filter(|e| !e.lan).count(), 1);
+        b.refresh(None, false, std::slice::from_ref(&key), Instant::now());
+        assert_eq!(b.entries.iter().filter(|e| !e.lan).count(), 1, "no longer saved: gone");
     }
 }

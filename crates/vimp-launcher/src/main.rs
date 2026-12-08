@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText};
-use vimp_launcher::browser::{Browser, Status, Verdict, key_of, resolve, verdict};
+use vimp_launcher::browser::{Browser, JoinDecision, Status, Verdict, join_decision, key_of, resolve, verdict};
+use vimp_launcher::query::TIMEOUT;
 use vimp_launcher::launch::{Console, KEEP_RAM_MAX, LaunchSpec, Mode, Outcome, Running, newest_log};
 use vimp_launcher::pack::{self, PackReport};
 use vimp_launcher::settings::{self, Settings};
@@ -42,6 +43,8 @@ struct App {
     outcome: Option<Outcome>,
     message: Option<(String, Color32)>,
     show_output: bool,
+    /// A Connect waiting for the server's status: (target, since).
+    pending: Option<(String, Instant)>,
 }
 
 fn exe_dir() -> PathBuf {
@@ -80,6 +83,7 @@ impl App {
             outcome: None,
             message: None,
             show_output: false,
+            pending: None,
         };
         app.recheck_pack();
         app.message = app.browser.error.clone().map(|e| (e, RED));
@@ -116,9 +120,8 @@ impl App {
             .filter_map(|s| key_of(&s.target, self.settings.port))
             .chain(key_of(&self.direct, self.settings.port))
             .collect();
-        self.browser.keep_only(&keep);
         self.browser.default_port = self.settings.port;
-        self.browser.refresh(rv, self.settings.show_public, Instant::now());
+        self.browser.refresh(rv, self.settings.show_public, &keep, Instant::now());
         self.refreshed = Some(Instant::now());
     }
 
@@ -141,6 +144,9 @@ impl App {
     fn blocked(&self) -> Option<String> {
         if self.game.is_some() {
             return Some("the game is running".into());
+        }
+        if self.pending.is_some() {
+            return Some("asking the server first".into());
         }
         self.pack.problems().into_iter().next()
     }
@@ -165,32 +171,44 @@ impl App {
         }
     }
 
+    /// Connect: the server is asked first if its status is not in (a refresh may be under way),
+    /// then the join rule decides (see `join_decision`).
     fn join(&mut self, target: &str) {
         let Some(key) = key_of(target, self.settings.port) else {
             self.message = Some((format!("not an address or code: {}", target.trim()), RED));
             return;
         };
-        let entry = self.browser.get(&key).cloned();
-        let ours = self.pack.protocol();
-        let mut note = None;
-        if let Some(e) = &entry {
-            match verdict(&e.status, ours) {
-                Verdict::Mismatch { server, ours } => {
-                    self.message = Some((format!("refused: this server runs protocol {server}, your pack's vimp.asi speaks {ours}. Both need the same pack."), RED));
-                    return;
-                }
-                Verdict::Unknown => note = Some("the server did not answer the status query; trying to join anyway"),
-                Verdict::Ok => {}
-            }
-            if e.info().and_then(|i| i.password) == Some(true) && self.password.is_empty() {
-                self.message = Some(("this server needs a password: type it beside Connect".into(), AMBER));
+        if self.browser.get(&key).is_none_or(|e| e.status == Status::NotAsked) {
+            self.browser.ensure(&key);
+            self.browser.ask(&key, resolve(&self.settings.rendezvous), Instant::now());
+        }
+        self.pending = Some((key, Instant::now()));
+        self.try_pending();
+    }
+
+    fn try_pending(&mut self) {
+        let Some((key, since)) = self.pending.clone() else { return };
+        let status = self.browser.get(&key).map_or(Status::NotAsked, |e| e.status.clone());
+        let mut decision = join_decision(&status, self.pack.protocol(), !self.password.is_empty());
+        if decision == JoinDecision::Wait {
+            if since.elapsed() < TIMEOUT + Duration::from_millis(500) {
+                self.message = Some((format!("asking {key} first..."), AMBER));
                 return;
             }
+            decision = JoinDecision::Go(Some("the server did not answer the status query; trying to join anyway".into()));
         }
-        let name = entry.as_ref().and_then(|e| e.info()).map(|i| i.hostname.clone()).unwrap_or_default();
+        self.pending = None;
+        let note = match decision {
+            JoinDecision::Refuse(why) => {
+                self.message = Some((why, RED));
+                return;
+            }
+            JoinDecision::Go(note) => note,
+            JoinDecision::Wait => None,
+        };
+        let name = self.browser.get(&key).and_then(|e| e.info()).map(|i| i.hostname.clone()).unwrap_or_default();
         if self.start(Mode::Join { target: key.clone(), password: self.password.clone() }) {
             self.settings.add_recent(&key, &name);
-            self.browser.ensure(&key);
             self.changed();
             let msg = format!("starting the game, joining {}{}", if name.is_empty() { key.clone() } else { format!("{name} ({key})") }, note.map(|n| format!(" ({n})")).unwrap_or_default());
             self.message = Some((msg, GREEN));
@@ -219,6 +237,9 @@ impl App {
             if self.settings.rename(&target, &name) {
                 self.changed();
             }
+        }
+        if self.pending.is_some() {
+            self.try_pending();
         }
         if self.refreshed.is_none_or(|t| now.saturating_duration_since(t) >= REFRESH_EVERY) && self.tab != Tab::Settings {
             self.refresh();
@@ -585,7 +606,7 @@ impl eframe::App for App {
             Tab::Settings => self.settings_tab(ui),
             _ => self.server_list(ui),
         });
-        let busy = self.game.is_some() || self.browser.waiting();
+        let busy = self.game.is_some() || self.browser.waiting() || self.pending.is_some();
         ui.ctx().request_repaint_after(if busy { Duration::from_millis(100) } else { Duration::from_millis(500) });
         if ui.input(|i| i.viewport().close_requested()) && self.dirty.is_some() {
             self.save_now();
