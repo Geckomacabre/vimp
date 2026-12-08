@@ -581,7 +581,10 @@ impl Server {
                             let owner = other.map(|e| e.owner);
                             let n = self.dropped_states.entry(net_id).or_insert(0);
                             *n += 1;
-                            if *n == 1 || *n % 200 == 0 {
+                            // An entity just deleted here gets a last state or two in flight (population let
+                            // go: ~900 lines a session): said only if they keep coming.
+                            let first = if owner.is_some() { 1 } else { 10 };
+                            if *n == first || *n % 200 == 0 {
                                 said.push(format!("states for {net_id} from player {id} dropped ({n} so far): its owner here is {owner:?}"));
                             }
                         }
