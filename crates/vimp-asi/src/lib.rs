@@ -19,6 +19,7 @@ pub mod game;
 pub mod host;
 pub mod ini;
 pub mod look;
+mod vehctl;
 
 use std::cell::RefCell;
 use std::ffi::c_void;

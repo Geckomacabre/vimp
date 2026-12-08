@@ -913,18 +913,18 @@ fn vehicle_details_reach_replicas_and_late_joiners() {
     rig.until("Cat's copy shows the car as it is", |r| r.c(c).phase == Phase::Ready && shows(r, c, &now));
 }
 
-/// A client of another protocol (an old vimp.asi saying 6) gets the clear refusal, never a
+/// A client of another protocol (an old vimp.asi saying 7) gets the clear refusal, never a
 /// half-joined session: Hello's layout is the same in every protocol, so the server reads it and
 /// answers with a Reject that names both protocols.
 #[test]
 fn old_protocol_is_refused_clearly() {
     use vimp_net::{Channel, Event};
     use vimp_proto::{ClientMsg, PROTOCOL_VERSION, ServerMsg};
-    assert_eq!(PROTOCOL_VERSION, 7);
+    assert_eq!(PROTOCOL_VERSION, 8);
     let mut rig = Rig::new(Box::new(OneResource { data: Vec::new(), lie: false }), ServerConfig::default());
     let mut old = vimp_net::Host::client("127.0.0.1:0".parse().unwrap()).unwrap();
     let conn = old.connect(rig.server.local_addr(), Instant::now());
-    let hello = ClientMsg::Hello { proto: 6, name: "Old".into(), build: "b99f876b74d4a77f".into(), password: String::new() };
+    let hello = ClientMsg::Hello { proto: 7, name: "Old".into(), build: "b99f876b74d4a77f".into(), password: String::new() };
     let mut said = false;
     let mut answers = Vec::new();
     let t = Instant::now();
@@ -946,7 +946,7 @@ fn old_protocol_is_refused_clearly() {
     }
     assert!(said, "connected");
     match answers.first() {
-        Some(Ok(ServerMsg::Reject { reason })) => assert!(reason.contains("protocol 6") && reason.contains("(7)"), "{reason}"),
+        Some(Ok(ServerMsg::Reject { reason })) => assert!(reason.contains("protocol 7") && reason.contains("(8)"), "{reason}"),
         other => panic!("expected a Reject, got {other:?}"),
     }
     assert!(rig.server.take_log().iter().all(|l| !l.contains("joined: Old")));

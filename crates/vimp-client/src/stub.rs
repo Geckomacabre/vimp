@@ -288,6 +288,7 @@ impl Game for StubGame {
             ang_vel: [0.0; 3],
             vehicle_flags: 0,
             vehicle_known: 0,
+            steer: 0,
         })
     }
     fn drive_entity(&mut self, entity: GameRef, target: &EntityState, snap: bool) {

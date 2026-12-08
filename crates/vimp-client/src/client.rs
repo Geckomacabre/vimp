@@ -1244,6 +1244,10 @@ impl Client {
                     // Its switches with every update; its detail about twice a second (at once
                     // the first time), a few vehicles a frame.
                     (s.vehicle_flags, s.vehicle_known) = g.vehicle_switches(entity);
+                    if let Some(v) = g.steering(entity) {
+                        s.steer = (v.clamp(-1.0, 1.0) * 127.0).round() as i8;
+                        s.vehicle_known |= vehicle_flags::STEER;
+                    }
                     if now_ms >= e.next_detail_ms && detail_budget > 0 {
                         detail_budget -= 1;
                         e.next_detail_ms = now_ms + vc.interval_ms.max(100);
@@ -2262,7 +2266,7 @@ fn place_vehicle(g: &mut dyn Game, mc: &MotionConfig, e: &mut NetEnt, entity: Ga
     }
     e.resting = false;
     if mc.vehicle_steer {
-        g.steer_wheels(entity, motion::steer_bias(t));
+        steer(g, entity, t);
     }
     // Moving: the height is its own (suspension on this game's ground) while near its owner's, so
     // it does not bob between the two.
@@ -2292,7 +2296,7 @@ fn blend_vehicle(g: &mut dyn Game, mc: &MotionConfig, e: &mut NetEnt, entity: Ga
         e.engine = true;
     }
     if mc.vehicle_steer {
-        g.steer_wheels(entity, motion::steer_bias(t));
+        steer(g, entity, t);
     }
     let rot = g.entity_rot(entity);
     let Some(c) = cur else {
@@ -2398,6 +2402,15 @@ const SPIN_MS: i64 = 150;
 /// UpdateAngularVelocity): the physics then turns it along the curve and the heading ease only corrects
 /// what is left. Without it the car kept its heading and slid along its path (2026-12-08). Only the yaw
 /// rate unless tilt is synced (pitch and roll are its own suspension's).
+/// A replica's front wheels: its owner's steering when the state carries it (written into the
+/// game's own steering control), else the steering its turn rate implies (`motion::steer_bias`).
+fn steer(g: &mut dyn Game, entity: GameRef, t: &EntityState) {
+    if t.vehicle_known & vehicle_flags::STEER != 0 && g.set_steering(entity, f32::from(t.steer) / 127.0) {
+        return;
+    }
+    g.steer_wheels(entity, motion::steer_bias(t));
+}
+
 fn spin(g: &mut dyn Game, mc: &MotionConfig, entity: GameRef, t: &EntityState, age_ms: i64) {
     if age_ms > SPIN_MS {
         return;
@@ -2431,7 +2444,7 @@ fn steer_vehicle(g: &mut dyn Game, mc: &MotionConfig, e: &mut NetEnt, entity: Ga
         e.engine = true;
     }
     if mc.vehicle_steer {
-        g.steer_wheels(entity, motion::steer_bias(t));
+        steer(g, entity, t);
     }
     let stuck = e.off_since.is_some_and(|s| now_ms.saturating_sub(s) > 1500);
     if !e.placed || cur.is_none() || err > mc.vehicle_snap || stuck || motion::overturned(t, rot) {

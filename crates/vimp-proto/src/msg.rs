@@ -13,7 +13,7 @@ use crate::vehicle::{VehicleDetail, read_details, write_details};
 
 macro_rules! protocol_version {
     () => {
-        7
+        8
     };
 }
 /// Bumped on every incompatible change; Hello carries it and the server refuses others.
@@ -210,6 +210,9 @@ pub struct EntityState {
     /// them its owner's game could read (the others are not applied).
     pub vehicle_flags: u16,
     pub vehicle_known: u16,
+    /// A vehicle's steering as its owner's game holds it, -127 (right) .. 127 (left) of full lock;
+    /// valid when `vehicle_known` has [`crate::vehicle_flags::STEER`].
+    pub steer: i8,
 }
 
 impl EntityState {
@@ -220,6 +223,7 @@ impl EntityState {
         w.u32(self.time_ms).vec3(self.pos).vec3(self.rot).vec3(self.vel).vec3(self.ang_vel).u16(self.health).u8(self.flags);
         w.var(u64::from(self.vehicle)).u8(self.seat as u8);
         w.var(u64::from(self.vehicle_flags)).var(u64::from(self.vehicle_known));
+        w.u8(self.steer as u8);
     }
     fn read(r: &mut Reader) -> Result<Self> {
         Ok(Self {
@@ -234,6 +238,7 @@ impl EntityState {
             seat: r.u8()? as i8,
             vehicle_flags: r.var()? as u16,
             vehicle_known: r.var()? as u16,
+            steer: r.u8()? as i8,
         })
     }
 }

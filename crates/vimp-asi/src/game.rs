@@ -828,6 +828,16 @@ impl Game for LarpGame {
         self.n.call("SET_ENTITY_ANGULAR_VELOCITY", &[entity[0], entity[1], pack_xy(w[0], w[1]), f2c(w[2])]);
     }
 
+    /// The title's own steering value (`crate::vehctl`).
+    fn steering(&mut self, vehicle: GameRef) -> Option<f32> {
+        crate::vehctl::get(vehicle)
+    }
+
+    /// Written into the title's steering control each frame (`crate::vehctl`), as its driver tasks do.
+    fn set_steering(&mut self, vehicle: GameRef, v: f32) -> bool {
+        crate::vehctl::set(vehicle, v, false)
+    }
+
     fn steer_entity(&mut self, entity: GameRef, vel: [f32; 3], rot: [f32; 3], _target: &EntityState) {
         self.set_velocity(entity, vel);
         self.set_rotation(entity, rot);

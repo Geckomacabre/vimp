@@ -96,6 +96,15 @@ pub trait Game {
     }
     /// Sets a replica's angular velocity (rad/s, world axes), as GTA V's blender gives a clone its owner's.
     fn spin_entity(&mut self, _entity: GameRef, _w: [f32; 3]) {}
+    /// A vehicle's steering as the game holds it (-1 right .. 1 left of full lock), if readable.
+    fn steering(&mut self, _vehicle: GameRef) -> Option<f32> {
+        None
+    }
+    /// Writes a replica vehicle's steering (-1 .. 1) for this frame, as the game's own driver
+    /// tasks do. Whether it was written.
+    fn set_steering(&mut self, _vehicle: GameRef, _v: f32) -> bool {
+        false
+    }
     // ---- combat (`combat = 1`, `friendly_fire = 1`). The defaults do nothing.
 
     /// An entity's health (None if unknown).
