@@ -48,6 +48,12 @@ impl Rig {
         self.add_with(ClientConfig { name: name.into(), password: password.into(), ..Default::default() }, pos)
     }
 
+    /// A player with shared population on (it is off by default).
+    fn add_sharing(&mut self, name: &str, pos: [f32; 3]) -> usize {
+        let population = vimp_client::PopulationConfig { enabled: true, ..Default::default() };
+        self.add_with(ClientConfig { name: name.into(), population, ..Default::default() }, pos)
+    }
+
     fn add_with(&mut self, cfg: ClientConfig, pos: [f32; 3]) -> usize {
         let game = Rc::new(RefCell::new(StubGame::new(PLAYER_MODEL, pos)));
         let mut c = Client::new(cfg, game.clone(), Box::new(NoClientScripts));
@@ -187,6 +193,156 @@ fn two_players_meet_drive_and_leave() {
     assert!(!rig.g(b).entities.contains_key(&ped), "the ped was deleted");
     rig.until("the car is Bob's now", |r| r.c(b).entity_refs().iter().any(|(id, o, _)| *id == net && *o == idb));
     assert!(rig.g(a).of_kind(EntityKind::Object).is_empty(), "Ann's copies were removed when she left");
+}
+
+/// Ann gets into a parked car Bob's game has too (its model, where she got in): Bob's game uses
+/// that car for hers, with her ped at the wheel, instead of making a second one on top of it. She
+/// gets out and Bob gets in: it passes to him and is still one car in each game.
+#[test]
+fn a_car_both_games_have_is_used_not_copied() {
+    let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
+    let a = rig.add("Ann", [100.0, 200.0, 30.0], "");
+    let b = rig.add("Bob", [110.0, 200.0, 30.0], "");
+    rig.until("both joined", |r| r.c(a).phase == Phase::Ready && r.c(b).phase == Phase::Ready);
+    let idb = rig.c(b).me();
+    rig.until("Ann's ped at Bob's", |r| !r.c(b).remote_peds().is_empty());
+    let spot = [105.0, 205.0, 30.0];
+    let twin = rig.g(b).make_ambient(EntityKind::Vehicle, CAR, [106.0, 206.0, 30.0]);
+    let car = {
+        let mut g = rig.g(a);
+        let c = g.make(EntityKind::Vehicle, CAR, spot, 0.0);
+        g.local_vehicle = Some(c);
+        g.walk(spot, 0.0, [0.0; 3]);
+        c
+    };
+    rig.until("the car is networked", |r| r.c(a).entity_refs().iter().any(|(_, _, g)| *g == Some(car)));
+    let net = rig.c(a).entity_refs().iter().find(|(_, _, g)| *g == Some(car)).unwrap().0;
+    let at_bobs = |r: &Rig| r.c(b).entity_refs().iter().find(|(id, _, _)| *id == net).and_then(|e| e.2);
+    let ped = rig.c(b).remote_peds()[0].1;
+    rig.until("Bob's game shows it, with Ann at the wheel", |r| at_bobs(r).is_some_and(|c| r.g(b).entities[&ped].vehicle == Some((c, -1))));
+    assert_eq!(at_bobs(&rig), Some(twin), "Bob's own car stands for Ann's");
+    assert_eq!(rig.g(b).of_kind(EntityKind::Vehicle).len(), 1, "no copy made on top of it");
+    assert_eq!(rig.g(b).adopted, vec![twin]);
+    for i in 0..30 {
+        rig.g(a).walk([105.0 + i as f32 * 0.5, 205.0, 30.0], 0.0, [10.0, 0.0, 0.0]);
+        rig.run_for(10);
+    }
+    rig.until("the twin follows Ann's car", |r| dist(r.g(b).entities[&twin].pos, [119.5, 205.0, 30.0]) < 1.0);
+
+    // Ann gets out, Bob gets in: the car passes to him, one car in each game still.
+    rig.g(a).local_vehicle = None;
+    rig.g(b).local_vehicle = Some(twin);
+    rig.until("the car is Bob's", |r| r.c(a).entity_refs().iter().any(|(id, o, _)| *id == net && *o == idb));
+    rig.run_for(200);
+    assert_eq!(rig.g(a).of_kind(EntityKind::Vehicle).len(), 1);
+    assert_eq!(rig.g(b).of_kind(EntityKind::Vehicle).len(), 1);
+    assert_eq!(rig.c(a).entity_refs().len(), 1, "one networked car, not a second for Bob's twin");
+    assert_eq!(rig.c(b).entity_refs().len(), 1);
+}
+
+/// A car of Bob's game that stood for Ann's is the game's own: when the server drops Ann's record
+/// of it, and when Bob leaves, it stays in Bob's game and can be damaged again (it is not deleted
+/// as a copy would be).
+#[test]
+fn a_car_that_stood_for_anothers_is_kept_when_let_go() {
+    let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
+    let a = rig.add("Ann", [100.0, 200.0, 30.0], "");
+    let b = rig.add("Bob", [110.0, 200.0, 30.0], "");
+    rig.until("both joined", |r| r.c(a).phase == Phase::Ready && r.c(b).phase == Phase::Ready);
+    let spot = [105.0, 205.0, 30.0];
+    let twin = rig.g(b).make_ambient(EntityKind::Vehicle, CAR, [106.0, 205.0, 30.0]);
+    let car = {
+        let mut g = rig.g(a);
+        let c = g.make(EntityKind::Vehicle, CAR, spot, 0.0);
+        g.local_vehicle = Some(c);
+        g.walk(spot, 0.0, [0.0; 3]);
+        c
+    };
+    rig.until("the car is networked", |r| r.c(a).entity_refs().iter().any(|(_, _, g)| *g == Some(car)));
+    let net = rig.c(a).entity_refs().iter().find(|(_, _, g)| *g == Some(car)).unwrap().0;
+    rig.until("Bob's twin stands for it", |r| r.c(b).entity_refs().iter().any(|(id, _, g)| *id == net && *g == Some(twin)));
+    assert!(rig.g(b).guarded.contains(&twin), "guarded like a copy");
+    // The server drops the record: Bob's car stays, damageable again.
+    rig.server.world.borrow_mut().delete_entity(net);
+    rig.until("Bob's record is gone", |r| !r.c(b).entity_refs().iter().any(|(id, _, _)| *id == net));
+    assert!(rig.g(b).entities.contains_key(&twin), "not deleted");
+    assert!(!rig.g(b).guarded.contains(&twin));
+    // Ann's car is networked again (she still drives it): the same twin stands for it again.
+    rig.until("the twin stands for Ann's car again", |r| r.c(b).entity_refs().iter().any(|(id, _, g)| *id != net && *g == Some(twin)));
+    assert_eq!(rig.g(b).of_kind(EntityKind::Vehicle).len(), 1);
+    // Bob leaves: his car stays, damageable again.
+    rig.clients[b].0.disconnect("bye");
+    rig.run_for(100);
+    assert!(rig.g(b).entities.contains_key(&twin), "not deleted on leaving");
+    assert!(!rig.g(b).guarded.contains(&twin));
+}
+
+/// Bob hosts the shared population and shares a parked car of his game. Ann gets into her own car
+/// of that model where it stands: Bob's shared car becomes the one that stands for Ann's (no longer
+/// shared), so each game has one car there and one record of it.
+#[test]
+fn a_shared_ambient_car_can_stand_for_anothers() {
+    let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
+    let b = rig.add_sharing("Bob", [110.0, 200.0, 30.0]);
+    rig.until("Bob joined", |r| r.c(b).phase == Phase::Ready);
+    let a = rig.add_sharing("Ann", [100.0, 200.0, 30.0]);
+    rig.until("Ann joined", |r| r.c(a).phase == Phase::Ready);
+    let idb = rig.c(b).me();
+    rig.until("Bob hosts Ann", |r| r.c(a).role == vimp_client::Role::Follower(idb));
+    let spot = [105.0, 205.0, 30.0];
+    let parked = rig.g(b).make_ambient(EntityKind::Vehicle, CAR, spot);
+    let copy_at_anns = |r: &Rig| r.g(a).entities.iter().any(|(_, e)| e.model == CAR && !e.ambient);
+    rig.until("Ann sees Bob's parked car", |r| copy_at_anns(r));
+    let shared_net = rig.c(b).entity_refs().iter().find(|(_, _, g)| *g == Some(parked)).unwrap().0;
+    let car = {
+        let mut g = rig.g(a);
+        let c = g.make(EntityKind::Vehicle, CAR, [105.5, 205.0, 30.0], 0.0);
+        g.local_vehicle = Some(c);
+        g.walk([105.5, 205.0, 30.0], 0.0, [0.0; 3]);
+        c
+    };
+    rig.until("Ann's car is networked", |r| r.c(a).entity_refs().iter().any(|(_, _, g)| *g == Some(car)));
+    let net = rig.c(a).entity_refs().iter().find(|(_, _, g)| *g == Some(car)).unwrap().0;
+    rig.until("Bob's parked car stands for Ann's", |r| r.c(b).entity_refs().iter().any(|(id, _, g)| *id == net && *g == Some(parked)));
+    rig.until("the shared record is gone at Ann's", |r| !r.c(a).entity_refs().iter().any(|(id, _, _)| *id == shared_net));
+    rig.run_for(300);
+    assert!(!rig.c(b).entity_refs().iter().any(|(id, _, _)| *id == shared_net), "no longer shared");
+    assert_eq!(rig.g(b).of_kind(EntityKind::Vehicle).len(), 1, "Bob: one car");
+    assert_eq!(rig.g(a).of_kind(EntityKind::Vehicle).len(), 1, "Ann: her own, the copy of Bob's gone");
+}
+
+/// Bob's game has a car of the model where Ann gets into hers, but someone of Bob's game sits at
+/// its wheel; another empty car there is of another model: neither stands for Ann's, a copy is made.
+#[test]
+fn a_driven_or_other_model_car_is_not_taken_for_anothers() {
+    const OTHER: u64 = 0x5151;
+    let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
+    let a = rig.add("Ann", [100.0, 200.0, 30.0], "");
+    let b = rig.add("Bob", [110.0, 200.0, 30.0], "");
+    rig.until("both joined", |r| r.c(a).phase == Phase::Ready && r.c(b).phase == Phase::Ready);
+    let spot = [105.0, 205.0, 30.0];
+    let (driven, other) = {
+        let mut g = rig.g(b);
+        let driven = g.make_ambient(EntityKind::Vehicle, CAR, [105.5, 205.0, 30.0]);
+        let driver = g.make_ambient(EntityKind::Ped, 0x6161, [105.5, 205.0, 30.0]);
+        g.entities.get_mut(&driver).unwrap().vehicle = Some((driven, -1));
+        let other = g.make_ambient(EntityKind::Vehicle, OTHER, [105.0, 205.5, 30.0]);
+        (driven, other)
+    };
+    let car = {
+        let mut g = rig.g(a);
+        let c = g.make(EntityKind::Vehicle, CAR, spot, 0.0);
+        g.local_vehicle = Some(c);
+        g.walk(spot, 0.0, [0.0; 3]);
+        c
+    };
+    rig.until("the car is networked", |r| r.c(a).entity_refs().iter().any(|(_, _, g)| *g == Some(car)));
+    let net = rig.c(a).entity_refs().iter().find(|(_, _, g)| *g == Some(car)).unwrap().0;
+    rig.until("Bob has a copy", |r| r.c(b).entity_refs().iter().any(|(id, _, g)| *id == net && g.is_some()));
+    let copy = rig.c(b).entity_refs().iter().find(|(id, _, _)| *id == net).and_then(|e| e.2).unwrap();
+    assert!(copy != driven && copy != other, "a copy, not one of Bob's cars");
+    assert!(rig.g(b).adopted.is_empty());
+    assert_eq!(rig.g(b).of_kind(EntityKind::Vehicle).len(), 3);
 }
 
 /// Remote motion: tasks mode replays a jump detected from the sender's upward speed and stands
@@ -542,9 +698,9 @@ fn population_is_shared_by_the_nearest_host() {
     const FAR: u64 = 0x3333;
     const BOBS: u64 = 0x4444;
     let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
-    let a = rig.add("Ann", [100.0, 200.0, 30.0], "");
+    let a = rig.add_sharing("Ann", [100.0, 200.0, 30.0]);
     rig.until("Ann joined", |r| r.c(a).phase == Phase::Ready);
-    let b = rig.add("Bob", [150.0, 200.0, 30.0], "");
+    let b = rig.add_sharing("Bob", [150.0, 200.0, 30.0]);
     rig.until("Bob joined", |r| r.c(b).phase == Phase::Ready);
     let ida = rig.c(a).me();
     let (p1, car, driver) = {
@@ -588,6 +744,29 @@ fn population_is_shared_by_the_nearest_host() {
     rig.until("Bob's car and driver clones are gone", |r| clone_of(r, CAR).is_none() && clone_of(r, DRIVER).is_none());
 }
 
+/// Shared population is off by default, and takes both: Ann has it on, Bob does not. Ann's game
+/// shares nothing (nobody to share with), Bob's keeps its own ambient ped and makes its population.
+#[test]
+fn population_takes_both_players_to_share() {
+    const PED: u64 = 0x1111;
+    const BOBS: u64 = 0x4444;
+    let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
+    let a = rig.add_sharing("Ann", [100.0, 200.0, 30.0]);
+    rig.until("Ann joined", |r| r.c(a).phase == Phase::Ready);
+    let b = rig.add("Bob", [150.0, 200.0, 30.0], "");
+    rig.until("Bob joined", |r| r.c(b).phase == Phase::Ready);
+    rig.g(a).make_ambient(EntityKind::Ped, PED, [155.0, 205.0, 30.0]);
+    let bobs = rig.g(b).make_ambient(EntityKind::Ped, BOBS, [152.0, 202.0, 30.0]);
+    rig.until("each sees the other", |r| !r.c(a).remote_peds().is_empty() && !r.c(b).remote_peds().is_empty());
+    rig.run_for(1500);
+    assert_eq!(rig.c(a).role, vimp_client::Role::Solo);
+    assert_eq!(rig.c(b).role, vimp_client::Role::Solo);
+    assert!(rig.g(b).entities.values().all(|e| e.model != PED), "no copy of Ann's ambient ped");
+    assert!(rig.g(b).entities.contains_key(&bobs), "Bob keeps his own");
+    assert_eq!(rig.g(b).suppressed, 0, "Bob's game makes its population");
+    assert!(rig.c(a).entity_refs().is_empty() && rig.c(b).entity_refs().is_empty(), "nothing networked");
+}
+
 /// Population found by listing (Larp's `world_get_all`), not by sampling: both games list their
 /// entities, so neither probes; Bob still gets Ann's ped, car and driver, the far ped stays Ann's
 /// alone, and Bob's own ambient ped goes.
@@ -598,10 +777,10 @@ fn population_is_found_by_listing_when_the_game_lists() {
     const FAR: u64 = 0x3333;
     const BOBS: u64 = 0x4444;
     let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
-    let a = rig.add("Ann", [100.0, 200.0, 30.0], "");
+    let a = rig.add_sharing("Ann", [100.0, 200.0, 30.0]);
     rig.g(a).lists = true;
     rig.until("Ann joined", |r| r.c(a).phase == Phase::Ready);
-    let b = rig.add("Bob", [150.0, 200.0, 30.0], "");
+    let b = rig.add_sharing("Bob", [150.0, 200.0, 30.0]);
     rig.g(b).lists = true;
     rig.until("Bob joined", |r| r.c(b).phase == Phase::Ready);
     {

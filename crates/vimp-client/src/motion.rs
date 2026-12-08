@@ -309,6 +309,14 @@ pub mod lin {
     pub const TRAIL_SLACK_S: f32 = 0.25;
     /// The most a car may trail along its motion before it is put in place (m).
     pub const TRAIL_MAX: f32 = 15.0;
+    /// The owner's car stands (under this speed squared, m/s) and this one is more than
+    /// [`REST_POP`] m off for [`REST_POP_MS`]: put in place. The game pops a car still off once its
+    /// blend is over, but here every update (the owner keeps sending while it stands) starts a new
+    /// blend, so a parked replica only crept back at the low-speed step: 3.3 m to 0.3 m over two
+    /// minutes (2026-12-08).
+    pub const REST_SPEED_SQ: f32 = 0.25;
+    pub const REST_POP: f32 = 1.0;
+    pub const REST_POP_MS: u64 = 1000;
 }
 
 /// One mode's velocity limits (the game's `VelocityChangeData`), per game frame.
@@ -381,6 +389,8 @@ pub struct LinBlend {
     /// Blending orientation, since (local ms).
     pub blending_rot: bool,
     pub rot_since_ms: u64,
+    /// Off by more than [`lin::REST_POP`] while its owner's stands, since (local ms).
+    pub rest_off_since: Option<u64>,
 }
 
 /// What [`LinBlend::step`] decided for one tick.
@@ -494,6 +504,17 @@ impl LinBlend {
         let target = self.predicted(age_s);
         let mut dist = v_len2(v_sub(target, cur)).sqrt();
         let mut out = LinStep { target, err: dist, warp: None, vel: None, rot: None };
+        if v_len2(self.vel) <= lin::REST_SPEED_SQ && dist > lin::REST_POP {
+            let since = *self.rest_off_since.get_or_insert(now_ms);
+            if now_ms.saturating_sub(since) >= lin::REST_POP_MS {
+                self.rest_off_since = None;
+                out.warp = Some((target, self.vel));
+                self.blending_pos = false;
+                return out;
+            }
+        } else {
+            self.rest_off_since = None;
+        }
         let blending_ms = now_ms.saturating_sub(self.since_ms);
         let m = *self.mode.data();
         if blending_ms > lin::RAMP_MS || !self.blending_pos {
@@ -635,6 +656,32 @@ pub fn overturned(target: &EntityState, current: Option<[f32; 3]>) -> bool {
 mod tests {
     use super::*;
     use vimp_proto::flags;
+
+    /// An owner's car standing at the origin, updates 10 a second, ticks 30 a second, the replica
+    /// standing `off` m away: when (ms) it is put in place, if within 3 s.
+    fn rest_pop_at(off: f32, owner_vel: [f32; 3]) -> Option<u64> {
+        let mut b = LinBlend::default();
+        for i in 0..90u64 {
+            let now = i * 33;
+            if i % 3 == 0 {
+                b.update(now as u32, [0.0; 3], owner_vel, 0.0, [0.0; 3], now);
+            }
+            if b.step(0.0, [off, 0.0, 0.0], [0.0; 3], 0.033, now).warp.is_some() {
+                return Some(now);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn a_replica_left_off_its_standing_owner_is_put_in_place() {
+        // 3 m off a parked car: placed after a second (it used to creep back for minutes).
+        assert!(rest_pop_at(3.0, [0.0; 3]).is_some_and(|t| (1000..1100).contains(&t)), "{:?}", rest_pop_at(3.0, [0.0; 3]));
+        // Close enough: left to the blend.
+        assert_eq!(rest_pop_at(0.6, [0.0; 3]), None);
+        // The owner's car moves: the trailing rules apply, not this one.
+        assert_eq!(rest_pop_at(3.0, [8.0, 0.0, 0.0]), None);
+    }
 
     fn ps(vel: [f32; 3]) -> PlayerState {
         PlayerState { pos: [10.0, 20.0, 30.0], vel, ..Default::default() }

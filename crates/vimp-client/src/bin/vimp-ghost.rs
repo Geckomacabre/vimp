@@ -124,9 +124,10 @@ fn main() {
         let _ = LOG.set(p.clone());
     }
     let game = Rc::new(RefCell::new(StubGame::new(0, [0.0; 3])));
-    // Priority 0: the ghost never runs the population (it has no game: a follower of it deleted its
-    // own NPCs and traffic and got none back, 2026-12-08); the real game shares its NPCs with it.
-    let population = PopulationConfig { priority: 0, ..Default::default() };
+    // Shares population when the real game does (shared_population = 1 there), always as the
+    // follower: it has no game (a follower of it deleted its own NPCs and traffic and got none back,
+    // 2026-12-08). The lowest priority, and the game hosting the server is player 1, first on ties.
+    let population = PopulationConfig { enabled: true, priority: 1, ..Default::default() };
     let cfg = ClientConfig { name: a.name.clone(), password: a.password.clone(), population, ..Default::default() };
     let mut c = Client::new(cfg, game.clone(), Box::new(NoClientScripts));
     c.connect(a.server);

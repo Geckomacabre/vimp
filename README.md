@@ -146,12 +146,18 @@ Two larp instances on one PC also work: start one with `VIMP_HOST=1`, the other 
   back two seconds later and logged.
 - **Entities.** Networked cars, peds and objects have server net ids and one owner who simulates
   and streams them. A car's driver owns it; an entity whose owner left goes to the nearest
-  player; a far owner hands it to a much nearer one.
-- **Shared NPCs and traffic** (OneSync's idea; **not working**, see Status). The design: of
-  players near each other, one game is the population host; it lists its ambient peds and cars
-  near the others (larp's `world_get_all`) and networks the nearest within budget, and the
-  others turn their own density to 0 and remove their ambient entities nearby. In the
-  2026-12-08 session each game still had its own traffic.
+  player; a far owner hands it to a much nearer one. When another player gets into a car your
+  game already has (a parked car, the protagonist's own: the same model within 5 m of where it
+  was networked, nobody at its wheel), your game uses that car for theirs instead of making a
+  copy on top of it.
+- **Shared NPCs and traffic** (**off by default**, `shared_population = 1` on both PCs; not yet
+  seen working, see Status). Of two players within 85 m who both have it on, one game is the
+  population host. Its sync area is 85 m around the point halfway between them, where its game
+  has its own population. Ten times a second it picks up to 12 cars and 12 peds there (a car's
+  driver comes with it and counts as one of the peds), keeping those already shared so the set does not churn, and streams them; the
+  other game shows them as copies, turns its own density to 0 and removes its ambient peds and
+  cars in the area. In the 2026-12-08 session (the earlier design, on by default) each game
+  still had its own traffic.
 - **Combat** (FiveM's model). The shooter's game decides hits on a copy and sends the damage to
   the owner, who applies it; copies follow their owner's health and death. Shots are replayed as
   visual bullets.
@@ -227,9 +233,9 @@ Every key can also be set by an environment variable `VIMP_<KEY>` (`VIMP_NAME`, 
 | `vehicle_turn`, `vehicle_steer` | 0.25, 1 | Rotation catch-up per 1/60 s; turn wheels when steering isn't sent |
 | `vehicle_details` | 1 | Show others' car looks, switches, damage, lock and health |
 | `combat`, `friendly_fire`, `max_shots_per_s` | 1, 1, 20 | Show others' weapons and shots; send your hits; most shots sent a second |
-| `population`, `population_priority` | 1, 1 | Share NPCs and traffic (not working yet); who runs them (highest near, then lowest id; 0 on a slow PC) |
-| `population_radius`, `population_peds`, `population_vehicles` | 110, 20, 12 | Shared within this distance of the others, at most this many |
-| `population_cleanup` | 1 | Remove your own ambient peds and cars near you while showing someone else's |
+| `shared_population`, `population_priority` | 0, 1 | Share NPCs and traffic (testing; both players need it on); who runs them (highest, then lowest id) |
+| `shared_population_radius`, `shared_population_vehicles`, `shared_population_peds` | 85, 12, 12 | The shared area around the point halfway between you; at most this many |
+| `population_cleanup` | 1 | Remove your own ambient peds and cars in the shared area while showing someone else's |
 | `cull_range` | 400 | Others' entities further than this (m) aren't made in your game (0: all) |
 | `appearance`, `appearance_interval_ms` | 1, 1000 | Sync clothes and hair; how often yours are read |
 | `world_sync` | 1 | Follow the server's time and weather |
@@ -239,7 +245,7 @@ Every key can also be set by an environment variable `VIMP_<KEY>` (`VIMP_NAME`, 
 FiveM's console syntax. vimp understands:
 
 - `endpoint_add_udp`, `sv_hostname`, `sv_maxclients`, `sv_password`, `rcon_password`
-- `sv_friendlyFire 0|1` (default 1), `sv_population 0|1` (1), `sv_populationRange <m>` (200)
+- `sv_friendlyFire 0|1` (default 1), `sv_population 0|1` (1), `sv_populationRange <m>` (85)
 - Time and weather: `sv_worldSync host|server|off` (host), `sv_weather <type>`,
   `sv_time <h>[:<m>]`, `sv_freezeTime 0|1`, `sv_clockMsPerMinute <ms>` (2000),
   `sv_weatherTransition <s>` (15)

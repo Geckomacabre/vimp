@@ -1,37 +1,48 @@
-//! Population sync, after FiveM's OneSync (reimplemented): players near each other see one
-//! game's ambient peds and traffic.
+//! Population sync: players near each other see one game's ambient peds and traffic.
 //!
-//! - The server picks a population host for each group of nearby players (`ServerMsg::
-//!   Population`): by `population_priority`, then the lowest id.
-//! - The host finds its game's ambient peds and vehicles near its followers (listed by
-//!   `ambient_near`, Larp's `world_get_all` pool walk, every pass; where the host cannot list, by
-//!   sampling `closest_ambient` around them), networks the nearest
-//!   (`EntityCreate { population: true }`, at most `max_peds` / `max_vehicles`), streams them at a
-//!   rate scaled by distance, and lets them go (EntityDelete; the game keeps its own) when they
-//!   leave the radius or the budget. A vehicle's driver is taken with it, so clones are driven.
-//! - A follower keeps its game from making population (`suppress_population`) and, with
-//!   `cleanup`, removes the ambient peds and cars its game already had near it: what it sees is
-//!   the host's, as clones (networked entities like any other).
+//! Off by default (`shared_population` in vimp.ini) until it is seen working in a two-player game.
+//!
+//! - The server pairs players who opted in and are within `sv_populationRange` (85 m) of each
+//!   other, and names one of them the population host (`ServerMsg::Population`): the highest
+//!   `population_priority`, then the lowest id (usually the one hosting).
+//! - The host's game makes the population. Its sync area is a circle of `radius` m around the
+//!   midpoint between the host and each follower: both players stand in it, and the host's game has
+//!   its own population there (a game only makes peds and traffic around its own player). Ambient
+//!   peds and vehicles in it are found by Larp's `world_get_all` pool walk (else by sampling
+//!   `closest_ambient`). Ten times a second the nearest are chosen, at most `max_vehicles` cars
+//!   and `max_peds` peds (a car's driver comes with it and counts as one of the peds); those already shared are kept while they stay
+//!   within [`KEEP`] x the radius and are not much further than a new one, so the set does not
+//!   churn. Each is networked (`EntityCreate { population: true }`) and streamed ten times a
+//!   second; one no longer chosen is let go (EntityDelete; the host's game keeps its own).
+//! - A follower shows them as replicas, keeps its game from making population
+//!   (`suppress_population`, every tick) and, with `cleanup`, removes the ambient peds and cars its
+//!   game already had in the sync area.
 //! - Deaths, damage and destruction travel as for any networked entity (see [`crate::combat`]).
 //!
-//! Clones further than `cull_range` are not made (and are removed when they get that far), and
+//! Replicas further than `cull_range` are not made (and are removed when they get that far), and
 //! only a few are made at once, nearest first: a slow PC is not flooded.
+
+use std::collections::HashSet;
+use std::hash::Hash;
 
 use vimp_proto::SERVER_ID;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PopulationConfig {
-    /// Share population with nearby players (host) and show theirs (follower).
+    /// Share population with a nearby player (host) and show theirs (follower).
     pub enabled: bool,
-    /// Ambient entities this near a follower are shared (m).
+    /// The sync area's radius around the midpoint of host and follower (m).
     pub radius: f32,
     pub max_peds: usize,
     pub max_vehicles: usize,
+    /// The host chooses and streams its shared entities this often (ms): 10 Hz.
+    pub rate_ms: u64,
     /// Probes (closest-entity searches) a frame.
     pub probes_per_frame: usize,
-    /// A follower deletes its own game's ambient peds and cars near it.
+    /// A follower deletes its own game's ambient peds and cars in the sync area.
     pub cleanup: bool,
-    /// Sent to the server (ClientMsg::Prefs): higher runs the population; 0 only if nobody else.
+    /// Sent to the server (ClientMsg::Prefs): higher runs the population (1..255; 0 is sent when
+    /// sharing is off, and the server leaves this player out).
     pub priority: u8,
     /// Replicas further than this are not made (m).
     pub cull_range: f32,
@@ -41,8 +52,42 @@ pub struct PopulationConfig {
 
 impl Default for PopulationConfig {
     fn default() -> Self {
-        Self { enabled: true, radius: 110.0, max_peds: 20, max_vehicles: 12, probes_per_frame: 4, cleanup: true, priority: 1, cull_range: 400.0, max_spawning: 3 }
+        Self {
+            enabled: false,
+            radius: 85.0,
+            max_peds: 12,
+            max_vehicles: 12,
+            rate_ms: 100,
+            probes_per_frame: 4,
+            cleanup: true,
+            priority: 1,
+            cull_range: 400.0,
+            max_spawning: 3,
+        }
     }
+}
+
+/// A shared entity is let go only beyond this times the radius (hysteresis).
+pub const KEEP: f32 = 1.15;
+/// A new entity takes the place of a shared one only when nearer by more than this (m).
+pub const SWAP_MARGIN: f32 = 10.0;
+
+/// Halfway between two players.
+pub fn midpoint(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5, (a[2] + b[2]) * 0.5]
+}
+
+/// The host's sync centres: the midpoint between it and each follower.
+pub fn centres(host: [f32; 3], followers: &[[f32; 3]]) -> Vec<[f32; 3]> {
+    followers.iter().map(|f| midpoint(host, *f)).collect()
+}
+
+/// The next time something done every `every` ms is due, on a fixed schedule: a tick that comes
+/// a little late does not push the rest back (`now + every` on a 25-40 ms tick gave ~8 a second,
+/// not 10); one far behind starts again from now.
+pub fn next_due(due: u64, now: u64, every: u64) -> u64 {
+    let every = every.max(1);
+    if now.saturating_sub(due) >= every { now + every } else { due + every }
 }
 
 /// This client's population role.
@@ -104,10 +149,14 @@ pub fn send_every(nearest_player_m: f32) -> u32 {
     }
 }
 
-/// Which candidates to share: the nearest `max` within `radius`, given (key, distance).
-pub fn choose<K: Copy>(mut c: Vec<(K, f32)>, radius: f32, max: usize) -> Vec<K> {
-    c.retain(|(_, d)| *d <= radius);
-    c.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+/// Which candidates to share, given (key, distance to the nearest centre): at most `max`, nearest
+/// first, new ones within `radius`; those in `live` (shared already) stay up to [`KEEP`] x the radius
+/// and count [`SWAP_MARGIN`] m nearer than they are, so a newcomer only a little nearer does not
+/// make the set flip (each flip deletes a replica and makes another in the follower's game).
+pub fn choose<K: Copy + Eq + Hash>(mut c: Vec<(K, f32)>, live: &HashSet<K>, radius: f32, max: usize) -> Vec<K> {
+    c.retain(|(k, d)| *d <= radius || (live.contains(k) && *d <= radius * KEEP));
+    let rank = |k: &K, d: f32| if live.contains(k) { d - SWAP_MARGIN } else { d };
+    c.sort_by(|a, b| rank(&a.0, a.1).partial_cmp(&rank(&b.0, b.1)).unwrap_or(std::cmp::Ordering::Equal));
     c.into_iter().take(max).map(|(k, _)| k).collect()
 }
 
@@ -133,10 +182,47 @@ mod tests {
 
     #[test]
     fn nearest_within_budget() {
+        let none = HashSet::new();
         let c = vec![(1, 50.0), (2, 10.0), (3, 300.0), (4, 30.0)];
-        assert_eq!(choose(c, 100.0, 2), vec![2, 4]);
+        assert_eq!(choose(c, &none, 100.0, 2), vec![2, 4]);
         assert_eq!(send_every(10.0), 1);
         assert_eq!(send_every(100.0), 2);
         assert_eq!(send_every(500.0), 4);
+    }
+
+    #[test]
+    fn shared_ones_are_kept_against_slightly_nearer_newcomers() {
+        // 1 is shared at 40 m; 2 is new at 35 m: 1 stays (budget 1).
+        let live: HashSet<u32> = [1].into_iter().collect();
+        assert_eq!(choose(vec![(1, 40.0), (2, 35.0)], &live, 85.0, 1), vec![1]);
+        // Much nearer (20 m): 2 takes its place.
+        assert_eq!(choose(vec![(1, 40.0), (2, 20.0)], &live, 85.0, 1), vec![2]);
+        // Just past the radius: kept; past KEEP x radius: let go. A new one just past: not taken.
+        assert_eq!(choose(vec![(1, 90.0)], &live, 85.0, 12), vec![1]);
+        assert!(choose(vec![(1, 85.0 * KEEP + 1.0)], &live, 85.0, 12).is_empty());
+        assert!(choose(vec![(2, 90.0)], &live, 85.0, 12).is_empty());
+    }
+
+    #[test]
+    fn ten_a_second_on_a_slow_tick() {
+        // Ticks every 35 ms: due times stay on the 100 ms grid, so 10 a second.
+        let (mut due, mut n) = (0u64, 0);
+        for now in (0..10_000u64).step_by(35) {
+            if now >= due {
+                due = next_due(due, now, 100);
+                n += 1;
+            }
+        }
+        assert!((99..=101).contains(&n), "{n}");
+        assert_eq!(next_due(100, 5000, 100), 5100, "far behind: from now");
+    }
+
+    #[test]
+    fn the_area_is_around_the_midpoints() {
+        assert_eq!(midpoint([0.0, 0.0, 10.0], [80.0, -20.0, 30.0]), [40.0, -10.0, 20.0]);
+        assert_eq!(centres([0.0; 3], &[[10.0, 0.0, 0.0], [0.0, 60.0, 0.0]]), vec![[5.0, 0.0, 0.0], [0.0, 30.0, 0.0]]);
+        let d = PopulationConfig::default();
+        assert!(!d.enabled, "off until seen working");
+        assert_eq!((d.radius, d.max_peds, d.max_vehicles, d.rate_ms), (85.0, 12, 12, 100));
     }
 }

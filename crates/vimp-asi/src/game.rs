@@ -22,6 +22,7 @@ use std::time::Instant;
 
 use vimp_client::{Game, GameRef, LocalPlayer, LocalVehicle, SpawnStatus, Ticket, VehicleOp};
 use vimp_client::combat;
+use vimp_client::vehicle::NearVehicle;
 use vimp_proto::{EntityKind, EntityState, PlayerState, VehicleDetail, detail, entity_flags, flags, vehicle_flags};
 use vimp_script::natives::{c2f, f2c, pack_xy, sdk_hash, vec_of};
 
@@ -183,6 +184,8 @@ pub struct LarpGame {
     /// The local ped standing on another player's vehicle (a boat's deck): ragdoll off meanwhile.
     steadied: bool,
     steady_told: bool,
+    /// The density natives found or not, logged once (`suppress_population`).
+    density_told: bool,
 }
 
 /// Natives for the dresser (a borrow of LarpGame's table).
@@ -256,6 +259,7 @@ impl LarpGame {
             give_off: false,
             steadied: false,
             steady_told: false,
+            density_told: false,
         }
     }
 
@@ -1309,6 +1313,20 @@ impl Game for LarpGame {
     /// SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME(0), SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_
     /// THIS_FRAME(0) (40, 42 and 12 calls with 0 in the scripts).
     fn suppress_population(&mut self) {
+        if !self.density_told {
+            // Which of them this build has (a missing one is skipped without a word): the first
+            // thing to read when a follower still sees its own traffic.
+            self.density_told = true;
+            let names = [
+                "_SET_AMBIENT_PED_DENSITY_MULTIPLIER_THIS_FRAME",
+                "SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME",
+                "SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME",
+                "SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME",
+                "SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME",
+            ];
+            let found: Vec<String> = names.iter().map(|&n| format!("{n} {}", if self.n.get(n).is_some() { "yes" } else { "MISSING" })).collect();
+            ffi::log(&format!("vimp: population: showing another game's; density natives: {}", found.join(", ")));
+        }
         let zero = f2c(0.0);
         self.n.call("_SET_AMBIENT_PED_DENSITY_MULTIPLIER_THIS_FRAME", &[zero]);
         self.n.call("SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME", &[zero]);
@@ -1338,6 +1356,41 @@ impl Game for LarpGame {
         let r = self.n.call("GET_PED_IN_VEHICLE_SEAT", &[vehicle[0], vehicle[1], (-1i64) as u64])?;
         let d = [r[0], r[1]];
         (d != [0, 0]).then_some(d)
+    }
+
+    /// Larp's `world_get_all` vehicle listing (references are the engine's own, one per entity
+    /// for its life), then near a centre (GET_ENTITY_COORDS), alive, its model, and the driver's
+    /// seat (GET_PED_IN_VEHICLE_SEAT(v, -1)). Scripts' cars are kept in: the protagonist's own car
+    /// parked at the same spot in both games is the likeliest twin. Rare (a car's first sight), so
+    /// one listing a call.
+    fn vehicles_near(&mut self, at: &[[f32; 3]], radius: f32) -> Vec<NearVehicle> {
+        let Some(all) = self.list_entities(EntityKind::Vehicle) else { return Vec::new() };
+        let mut out = Vec::new();
+        for e in all {
+            let Some(pos) = self.coords(e) else { continue };
+            if !at.iter().any(|c| dist3(*c, pos) <= radius) {
+                continue;
+            }
+            if !self.flag("DOES_ENTITY_EXIST", e) || self.flag("IS_ENTITY_DEAD", e) {
+                continue;
+            }
+            let model = self.model(e);
+            if model == 0 {
+                continue;
+            }
+            let driven = self.vehicle_driver(e).is_some();
+            out.push(NearVehicle { entity: e, model, pos, driven });
+        }
+        out
+    }
+
+    /// SET_ENTITY_AS_MISSION_ENTITY(v, 1, 1), as for vimp's own spawns, unless a script holds it
+    /// already (IS_ENTITY_A_MISSION_ENTITY: the protagonist's car stays its script's).
+    fn adopt_vehicle(&mut self, vehicle: GameRef) {
+        if !self.flag("IS_ENTITY_A_MISSION_ENTITY", vehicle) {
+            self.n.call("SET_ENTITY_AS_MISSION_ENTITY", &[vehicle[0], vehicle[1], 1, 1]);
+        }
+        self.kinds.insert(vehicle, EntityKind::Vehicle);
     }
 
     /// SET_ENTITY_INVINCIBLE(v, on): as `tame` sets it on peds.

@@ -3,7 +3,7 @@
 
 use vimp_proto::{EntityKind, EntityState, PlayerState, VehicleDetail};
 
-use crate::vehicle::VehicleOp;
+use crate::vehicle::{NearVehicle, VehicleOp};
 
 /// A game entity reference: GTA VI's 16-byte handle (two script cells). Never sent on the wire.
 pub type GameRef = [u64; 2];
@@ -176,6 +176,15 @@ pub trait Game {
     }
     /// Makes one change to a replica vehicle (one this game cannot make is skipped).
     fn vehicle_op(&mut self, _vehicle: GameRef, _op: &VehicleOp) {}
+    /// The vehicles this game has within `radius` m of any of `at` (parked, ambient, scripts'),
+    /// alive, with their model, position and whether someone is at the wheel: candidates to stand
+    /// for another player's car ([`crate::vehicle::pick_twin`]). Empty when the game cannot list.
+    fn vehicles_near(&mut self, _at: &[[f32; 3]], _radius: f32) -> Vec<NearVehicle> {
+        Vec::new()
+    }
+    /// A vehicle of this game now stands for another player's: kept from despawning (a mission
+    /// entity, unless a script already holds it) and no longer taken for ambient traffic.
+    fn adopt_vehicle(&mut self, _vehicle: GameRef) {}
 
     // ---- population (`population = 1`). The defaults find nothing and suppress nothing.
 

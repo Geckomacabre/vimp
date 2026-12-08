@@ -110,7 +110,7 @@ impl Default for ServerConfig {
             combat_range: 350.0,
             friendly_fire: true,
             population: true,
-            population_range: 200.0,
+            population_range: 85.0,
             max_population_per_player: 96,
             world_mode: crate::worldsync::WorldMode::Host,
             world_weather: 0,
@@ -757,7 +757,8 @@ impl Server {
                 joined_ms: now_ms,
                 last_state_ms: 0,
                 entities_made: 0,
-                pop_priority: 1,
+                // Not sharing population until its Prefs say it does.
+                pop_priority: 0,
                 pop_host: SERVER_ID,
                 pop_followers: Vec::new(),
                 world_sync: true,

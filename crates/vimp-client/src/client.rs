@@ -25,7 +25,7 @@ use crate::motion::{self, JumpDetector, MotionConfig, RemoteMotion};
 use crate::ui::{Status, Ui, UiAction};
 use crate::world::{ClientWorld, EntityInfo, PlayerInfo, ScriptRequest};
 use crate::look::{AppearanceConfig, LookSender, RemoteLook};
-use crate::vehicle::{RemoteVehicle, VehicleConfig};
+use crate::vehicle::{self as veh, RemoteVehicle, VehicleConfig};
 use crate::worldsync::{WorldClient, WorldConfig};
 
 pub type CShared = Rc<RefCell<ClientWorld>>;
@@ -259,6 +259,12 @@ struct NetEnt {
     /// The share of a set velocity a blended car still has a tick later (its own brakes and drag; GTA V's
     /// clones are driven by their owner's synced inputs, ours are not), averaged.
     kept_avg: f32,
+    /// Another player's vehicle: whether this game was searched for a twin (the same car, here
+    /// already) before a replica is made, and whether one was found and stands for it.
+    twin_checked: bool,
+    adopted: bool,
+    /// One of our shared ambient entities: when its state is next sent (population `rate_ms`).
+    next_pop_send_ms: u64,
 }
 
 struct Partial {
@@ -318,6 +324,10 @@ pub struct Client {
     pop_live: HashMap<u32, GameRef>,
     probe_cursor: usize,
     next_pop_pass_ms: u64,
+    /// The host's next choice of what to share (every `rate_ms`).
+    next_pop_select_ms: u64,
+    /// Replicas the game failed to make, logged (the first few).
+    spawn_fails_told: u32,
     /// The game lists its entities (`Game::ambient_near`): no probing. Tried first; off when it
     /// answers `None`.
     pop_listed: bool,
@@ -334,6 +344,10 @@ pub struct Client {
     /// the next line is due.
     pop_deleted: u32,
     next_pop_report_ms: u64,
+    /// Host churn since the last status line: entities shared, let go, and found despawned.
+    pop_shared_n: u32,
+    pop_dropped_n: u32,
+    pop_gone_n: u32,
     /// Arrivals and copy errors per player and entity, for the `vimp: net:` lines.
     pub net_stats: crate::netstats::NetStats,
     /// How often the tick runs and what its parts take (`vimp: tick:` lines).
@@ -385,6 +399,8 @@ impl Client {
             pop_live: HashMap::new(),
             probe_cursor: 0,
             next_pop_pass_ms: 0,
+            next_pop_select_ms: 0,
+            spawn_fails_told: 0,
             pop_listed: true,
             pop_doomed: Vec::new(),
             pop_scan: Vec::new(),
@@ -393,6 +409,9 @@ impl Client {
             pop_list_vehicles: false,
             pop_deleted: 0,
             next_pop_report_ms: 0,
+            pop_shared_n: 0,
+            pop_dropped_n: 0,
+            pop_gone_n: 0,
             net_stats: Default::default(),
             tick_times: Default::default(),
             next_net_report_ms: 0,
@@ -559,15 +578,22 @@ impl Client {
                 doomed.push(entity);
             }
         }
+        let mut released = Vec::new();
         for e in self.ents.values() {
-            if let Slot::Live { entity, ours: true, .. } = e.slot {
-                doomed.push(entity);
+            match e.slot {
+                Slot::Live { entity, ours: true, .. } => doomed.push(entity),
+                Slot::Live { entity, .. } if e.adopted => released.push(entity),
+                _ => {}
             }
         }
         {
             let mut g = self.game.borrow_mut();
             for d in &doomed {
                 g.delete(*d);
+            }
+            // Cars of this game that stood for others' stay, damageable again.
+            for r in &released {
+                g.guard_replica(*r, false);
             }
         }
         self.remotes.clear();
@@ -788,7 +814,8 @@ impl Client {
                 self.set_status(format!("playing on {name}"));
                 let loaded = self.loaded_resources();
                 self.downloads.clear();
-                let priority = if self.cfg.population.enabled { self.cfg.population.priority } else { 0 };
+                // 0: not sharing (the server leaves us out of population sync); else at least 1.
+                let priority = if self.cfg.population.enabled { self.cfg.population.priority.max(1) } else { 0 };
                 self.send(Channel::Reliable, &ClientMsg::Prefs { population_priority: priority, world_sync: self.cfg.world.enabled });
                 self.scripts.start(&self.world, loaded);
             }
@@ -880,6 +907,9 @@ impl Client {
                         lin: motion::LinBlend::default(),
                         last_set_vel: None,
                         kept_avg: 1.0,
+                        twin_checked: false,
+                        adopted: false,
+                        next_pop_send_ms: 0,
                     },
                 );
                 let game = if let Slot::Live { entity, .. } = slot { Some(entity) } else { None };
@@ -893,9 +923,12 @@ impl Client {
                 } else if let Some(e) = self.ents.remove(&net_id)
                     && let Slot::Live { entity, .. } = e.slot
                 {
-                    // Not the vehicle we sit in, even if the server lets it go.
+                    // Not the vehicle we sit in, even if the server lets it go; not a car of this
+                    // game that stood for another's (it is let go, as it was before).
                     let mine = self.world.borrow().local.and_then(|l| l.vehicle).is_some_and(|v| v.entity == entity);
-                    if !mine {
+                    if e.adopted {
+                        self.game.borrow_mut().guard_replica(entity, false);
+                    } else if !mine {
                         self.game.borrow_mut().delete(entity);
                     }
                     self.world.borrow_mut().handles.forget(entity);
@@ -1217,6 +1250,7 @@ impl Client {
         let vc = self.cfg.vehicles;
         let mut detail_budget = vc.per_frame;
         let mut gone = Vec::new();
+        let mut pop_gone: Vec<u32> = Vec::new();
         let mut unread: Vec<u32> = Vec::new();
         let mut my_sent = 0u32;
         {
@@ -1237,6 +1271,19 @@ impl Client {
                     gone.push((*id, entity));
                     continue;
                 }
+                let ambient = self.pop_live.contains_key(id);
+                if ambient {
+                    // Shared population: at the population rate, and let go once our game has
+                    // despawned it (a gone reference reads as a dead entity at the origin).
+                    if now_ms < e.next_pop_send_ms {
+                        continue;
+                    }
+                    e.next_pop_send_ms = population::next_due(e.next_pop_send_ms, now_ms, self.cfg.population.rate_ms.max(20));
+                    if !g.exists(entity) {
+                        pop_gone.push(*id);
+                        continue;
+                    }
+                }
                 let Some(mut s) = g.entity_state(entity) else {
                     if Some(entity) == my_vehicle {
                         unread.push(*id);
@@ -1254,7 +1301,7 @@ impl Client {
                 }
                 e.last_rot = Some((s.rot, now_ms));
                 e.ang_vel = s.ang_vel;
-                if self.cfg.population.enabled && Some(entity) != my_vehicle {
+                if self.cfg.population.enabled && !ambient && Some(entity) != my_vehicle {
                     let nearest = others.iter().map(|p| motion::dist(*p, s.pos)).fold(f32::MAX, f32::min);
                     e.sends = e.sends.wrapping_add(1);
                     if e.sends % crate::population::send_every(nearest) != 0 {
@@ -1314,6 +1361,10 @@ impl Client {
         {
             self.next_vehicle_warn_ms = now_ms + 10_000;
             self.log(&format!("vimp: your vehicle {net} could not be read (no position): not sent"));
+        }
+        for net_id in pop_gone {
+            self.pop_gone_n += 1;
+            self.drop_population(net_id);
         }
         for (net_id, entity) in gone {
             self.send(Channel::Reliable, &ClientMsg::EntityDelete { net_id });
@@ -1754,7 +1805,14 @@ impl Client {
                         }
                         continue;
                     }
-                    SpawnStatus::Failed(_) => e.slot = Slot::Retry { at_ms: now_ms + 3000 },
+                    SpawnStatus::Failed(why) => {
+                        e.slot = Slot::Retry { at_ms: now_ms + 3000 };
+                        if self.spawn_fails_told < 20 {
+                            self.spawn_fails_told += 1;
+                            let line = format!("vimp: {:?} {id} (model {:#x}) of player {} could not be made here: {why}; trying again in 3 s", e.kind, e.model, e.owner);
+                            g.log(&line);
+                        }
+                    }
                 },
                 Slot::Live { entity, ours, .. } => {
                     if e.owner == me {
@@ -1764,7 +1822,7 @@ impl Client {
                         }
                         continue;
                     }
-                    if !e.guarded && e.kind == EntityKind::Vehicle && ours {
+                    if !e.guarded && e.kind == EntityKind::Vehicle && (ours || e.adopted) {
                         g.guard_replica(entity, true);
                         e.guarded = true;
                     }
@@ -1791,7 +1849,14 @@ impl Client {
                             damage.push(ClientMsg::Damage { victim: Victim::Entity(id), amount: a, weapon: my_weapon });
                         }
                         if out.respawn && my_vehicle != Some(entity) {
-                            g.delete(entity);
+                            if e.adopted {
+                                // A car of this game: left as it is, and a copy made instead.
+                                g.guard_replica(entity, false);
+                                e.adopted = false;
+                                e.guarded = false;
+                            } else {
+                                g.delete(entity);
+                            }
                             e.slot = Slot::None;
                             e.placed = false;
                             e.foot = Foot::default();
@@ -1880,6 +1945,11 @@ impl Client {
             }
         }
         to_spawn.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        // Another player's car this game already has (a parked car both games show, the one they
+        // just got into): that car stands for it, not a second one made on top of it.
+        let ids: Vec<u32> = to_spawn.iter().map(|(id, _)| *id).collect();
+        let adopted = self.adopt_twins(&ids, me, my_vehicle);
+        to_spawn.retain(|(id, _)| !adopted.contains(id));
         let room = if pc.max_spawning == 0 { usize::MAX } else { pc.max_spawning.saturating_sub(spawning) };
         for (id, _) in to_spawn.into_iter().take(room) {
             let Some(e) = self.ents.get_mut(&id) else { continue };
@@ -1890,6 +1960,68 @@ impl Client {
         for m in damage {
             self.send(Channel::Reliable, &m);
         }
+    }
+
+    /// For other players' vehicles with no replica yet: a car of the model this game already has
+    /// where one was networked or is now (within [`veh::TWIN_RADIUS`], nobody at the wheel) is taken
+    /// to stand for it. One listing of the game's vehicles for all of them (a listing is a pool walk).
+    /// One of our own shared ambient cars may be a twin: it stops being shared (one car, not two
+    /// records of it). Each vehicle is searched for once. Returns the ids that took a twin.
+    fn adopt_twins(&mut self, ids: &[u32], me: u16, my_vehicle: Option<GameRef>) -> HashSet<u32> {
+        let mut want: Vec<(u32, u64, Vec<[f32; 3]>)> = Vec::new();
+        for &id in ids {
+            let Some(e) = self.ents.get_mut(&id) else { continue };
+            if e.kind != EntityKind::Vehicle || e.owner == me || e.twin_checked || !matches!(e.slot, Slot::None) {
+                continue;
+            }
+            e.twin_checked = true;
+            let mut at = vec![e.spawn_pos];
+            if let Some(s) = e.buf.latest()
+                && dist(s.pos, e.spawn_pos) > 0.5
+            {
+                at.push(s.pos);
+            }
+            want.push((id, e.model, at));
+        }
+        let mut done = HashSet::new();
+        if want.is_empty() {
+            return done;
+        }
+        let points: Vec<[f32; 3]> = want.iter().flat_map(|w| w.2.iter().copied()).collect();
+        let near = self.game.borrow_mut().vehicles_near(&points, veh::TWIN_RADIUS);
+        if near.is_empty() {
+            return done;
+        }
+        let shared: HashMap<GameRef, u32> = self.pop_live.iter().map(|(n, r)| (*r, *n)).collect();
+        let mut taken = self.game_refs();
+        taken.retain(|r| !shared.contains_key(r));
+        taken.extend(my_vehicle);
+        for (id, model, at) in want {
+            let Some(twin) = veh::pick_twin(model, &at, &near, &taken, veh::TWIN_RADIUS) else { continue };
+            taken.insert(twin);
+            if let Some(&n) = shared.get(&twin) {
+                self.drop_population(n);
+            }
+            self.pop_known.remove(&twin);
+            {
+                let mut g = self.game.borrow_mut();
+                g.adopt_vehicle(twin);
+                g.guard_replica(twin, true);
+            }
+            let Some(e) = self.ents.get_mut(&id) else { continue };
+            e.slot = Slot::Live { entity: twin, model, ours: false };
+            e.adopted = true;
+            e.guarded = true;
+            e.placed = false;
+            e.vehicle.forget_replica();
+            let owner = e.owner;
+            if let Some(info) = self.world.borrow_mut().entities.get_mut(&id) {
+                info.game = Some(twin);
+            }
+            self.log(&format!("vimp: player {owner}'s vehicle {id} (model {model:#x}) is a car this game already has: that car is used, no copy made"));
+            done.insert(id);
+        }
+        done
     }
 
     // ---- population
@@ -1905,6 +2037,7 @@ impl Client {
 
     fn drop_population(&mut self, net_id: u32) {
         if let Some(r) = self.pop_live.remove(&net_id) {
+            self.pop_dropped_n += 1;
             self.send(Channel::Reliable, &ClientMsg::EntityDelete { net_id });
             self.ents.remove(&net_id);
             let mut w = self.world.borrow_mut();
@@ -1924,23 +2057,31 @@ impl Client {
             self.next_pop_report_ms = now_ms + 15_000;
             let replicas = self.ents.values().filter(|e| e.owner != self.world.borrow().me && matches!(e.slot, Slot::Live { .. })).count();
             let line = format!(
-                "vimp: population status: {:?}, listing {}, networked here {}, others' copies shown {}, own ambient deleted {}",
+                "vimp: population status: {:?}, listing {}, networked here {} (in 15 s: {} shared, {} let go, {} despawned first), others' copies shown {}, own ambient deleted {}",
                 self.role,
                 if self.pop_listed { "yes" } else { "no (sampling)" },
                 self.pop_live.len(),
+                self.pop_shared_n,
+                self.pop_dropped_n,
+                self.pop_gone_n,
                 replicas,
                 self.pop_deleted
             );
+            (self.pop_shared_n, self.pop_dropped_n, self.pop_gone_n) = (0, 0, 0);
             self.log(&line);
         }
         match self.role.clone() {
             Role::Solo => {}
-            Role::Follower(_) => {
+            Role::Follower(host) => {
                 self.game.borrow_mut().suppress_population();
+                // The sync area: around the midpoint of the host and us (where the host's game has
+                // its population); our own position until the host's is known.
+                let host_pos = self.world.borrow().players.get(&host).and_then(|p| p.state).map(|s| s.pos);
+                let centre = host_pos.map_or(local.state.pos, |h| population::midpoint(h, local.state.pos));
                 if pc.cleanup && self.pop_listed {
-                    // The game lists its entities: those near us are listed each pass and go a few
-                    // a frame.
-                    match self.scan_ambient(now_ms, &[local.state.pos], pc.radius) {
+                    // The game lists its entities: those in the area are listed each pass and go a
+                    // few a frame.
+                    match self.scan_ambient(now_ms, &[centre], pc.radius) {
                         Ok(Some(found)) => self.pop_doomed = found,
                         Ok(None) => {}
                         Err(()) => {
@@ -1966,12 +2107,15 @@ impl Client {
                         self.pop_deleted += 1;
                     }
                 } else if pc.cleanup {
-                    // Our game's own ambient peds and cars near us go: what we see is the host's.
+                    // Our game's own ambient peds and cars in the area go: what we see is the host's.
                     let mine: HashSet<GameRef> = self.game_refs();
                     for _ in 0..pc.probes_per_frame {
                         let (off, r) = population::probe(self.probe_cursor);
                         self.probe_cursor = self.probe_cursor.wrapping_add(1);
-                        let at = [local.state.pos[0] + off[0], local.state.pos[1] + off[1], local.state.pos[2]];
+                        let at = [centre[0] + off[0], centre[1] + off[1], centre[2]];
+                        if dist(at, centre) > pc.radius {
+                            continue;
+                        }
                         let kind = if self.probe_cursor % 2 == 0 { EntityKind::Ped } else { EntityKind::Vehicle };
                         let mut g = self.game.borrow_mut();
                         if let Some(e) = g.closest_ambient(kind, at, r)
@@ -1995,13 +2139,15 @@ impl Client {
             Role::Host(followers) => {
                 let centres: Vec<[f32; 3]> = {
                     let w = self.world.borrow();
-                    followers.iter().filter_map(|f| w.players.get(f).and_then(|p| p.state).map(|s| s.pos)).collect()
+                    let others: Vec<[f32; 3]> = followers.iter().filter_map(|f| w.players.get(f).and_then(|p| p.state).map(|s| s.pos)).collect();
+                    population::centres(local.state.pos, &others)
                 };
                 if centres.is_empty() {
                     return;
                 }
-                // Find: a few probes a frame around the followers, unless the game lists its
-                // entities (then on the pass below).
+                // Found a little past the radius: those shared stay until KEEP x the radius.
+                let search = pc.radius * population::KEEP;
+                // Find: a few probes a frame in the area, unless the game lists its entities.
                 let mine: HashSet<GameRef> = self.game_refs();
                 let probes = if self.pop_listed { 0 } else { pc.probes_per_frame };
                 for _ in 0..probes {
@@ -2010,6 +2156,9 @@ impl Client {
                     let c = centres[(i / population::probe_count()) % centres.len()];
                     let (off, r) = population::probe(i);
                     let at = [c[0] + off[0], c[1] + off[1], c[2]];
+                    if dist(at, c) > search {
+                        continue;
+                    }
                     let kind = if i % 2 == 0 { EntityKind::Ped } else { EntityKind::Vehicle };
                     let found = self.game.borrow_mut().closest_ambient(kind, at, r);
                     if let Some(e) = found
@@ -2021,7 +2170,7 @@ impl Client {
                     }
                 }
                 if self.pop_listed {
-                    match self.scan_ambient(now_ms, &centres, pc.radius) {
+                    match self.scan_ambient(now_ms, &centres, search) {
                         Ok(Some(found)) => {
                             for (e, kind) in found {
                                 if !mine.contains(&e) && e != local.ped && local.vehicle.is_none_or(|v| v.entity != e) {
@@ -2029,20 +2178,19 @@ impl Client {
                                 }
                             }
                         }
-                        Ok(None) => return,
-                        Err(()) => {
-                            self.pop_listed = false;
-                            return;
-                        }
+                        Ok(None) => {}
+                        Err(()) => self.pop_listed = false,
                     }
-                } else {
-                    if now_ms < self.next_pop_pass_ms {
-                        return;
-                    }
+                } else if now_ms >= self.next_pop_pass_ms {
                     self.next_pop_pass_ms = now_ms + 250;
                     // Listing is tried again from the next tick (a failed one may have been passing).
                     self.pop_listed = true;
                 }
+                // Choose and share ten times a second (rate_ms), from what is known so far.
+                if now_ms < self.next_pop_select_ms {
+                    return;
+                }
+                self.next_pop_select_ms = population::next_due(self.next_pop_select_ms, now_ms, pc.rate_ms.max(20));
                 let t = Instant::now();
                 self.select_population(&centres, &local);
                 self.tick_times.part("pop-select", t);
@@ -2119,7 +2267,7 @@ impl Client {
                     continue;
                 };
                 let d = nearest(pos);
-                if d > pc.radius * 1.5 && !live.contains_key(&e) {
+                if d > pc.radius * population::KEEP && !live.contains_key(&e) {
                     gone.push(e);
                     continue;
                 }
@@ -2132,7 +2280,8 @@ impl Client {
         for e in &gone {
             self.pop_known.remove(e);
         }
-        let chosen_vehicles = population::choose(vehicles, pc.radius, pc.max_vehicles);
+        let shared: HashSet<GameRef> = live.keys().copied().collect();
+        let chosen_vehicles = population::choose(vehicles, &shared, pc.radius, pc.max_vehicles);
         // Drivers first: a shared car is driven, not empty.
         let mut chosen: Vec<(GameRef, EntityKind)> = chosen_vehicles.iter().map(|v| (*v, EntityKind::Vehicle)).collect();
         let mut ped_budget = pc.max_peds;
@@ -2152,7 +2301,7 @@ impl Client {
                 }
             }
         }
-        for p in population::choose(peds, pc.radius, pc.max_peds) {
+        for p in population::choose(peds, &shared, pc.radius, pc.max_peds) {
             if ped_budget == 0 {
                 break;
             }
@@ -2191,6 +2340,7 @@ impl Client {
             self.pending_creates.insert(local_id, e);
             self.pop_pending.insert(e);
             self.send(Channel::Reliable, &ClientMsg::EntityCreate { local_id, kind, model, pos: s.pos, heading: s.rot[2], population: true });
+            self.pop_shared_n += 1;
             budget -= 1;
         }
     }
