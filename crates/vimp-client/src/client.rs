@@ -306,6 +306,8 @@ pub struct Client {
     pop_scan: Vec<(GameRef, EntityKind)>,
     pop_scan_found: Vec<(GameRef, EntityKind)>,
     pop_scanning: bool,
+    /// The kind the next listing is of (peds and vehicles take turns).
+    pop_list_vehicles: bool,
     /// Population status for the log every 15 s: own ambient entities deleted (follower), and when
     /// the next line is due.
     pop_deleted: u32,
@@ -366,6 +368,7 @@ impl Client {
             pop_scan: Vec::new(),
             pop_scan_found: Vec::new(),
             pop_scanning: false,
+            pop_list_vehicles: false,
             pop_deleted: 0,
             next_pop_report_ms: 0,
             net_stats: Default::default(),
@@ -1983,17 +1986,14 @@ impl Client {
             if now_ms < self.next_pop_pass_ms {
                 return Ok(None);
             }
-            // A listing at most every second: one took 65-70 ms of the script thread (larp's
-            // world_get_all, 2026-12-08), and traffic a second old is fresh enough to share.
-            self.next_pop_pass_ms = now_ms + 1000;
+            // One kind a listing, each every second: both at once took 18-28 ms of the script
+            // thread every second, a hitch (larp's world_get_all, 2026-12-08), and traffic a second
+            // old is fresh enough to share. What is found is added to what is known.
+            self.next_pop_pass_ms = now_ms + 500;
             let t = Instant::now();
-            let mut all = Vec::new();
-            {
-                let mut g = self.game.borrow_mut();
-                for kind in [EntityKind::Ped, EntityKind::Vehicle] {
-                    all.extend(g.list_entities(kind).ok_or(())?.into_iter().map(|e| (e, kind)));
-                }
-            }
+            let kind = if self.pop_list_vehicles { EntityKind::Vehicle } else { EntityKind::Ped };
+            self.pop_list_vehicles = !self.pop_list_vehicles;
+            let all: Vec<(GameRef, EntityKind)> = self.game.borrow_mut().list_entities(kind).ok_or(())?.into_iter().map(|e| (e, kind)).collect();
             self.pop_scan = all;
             self.pop_scan_found.clear();
             self.pop_scanning = true;

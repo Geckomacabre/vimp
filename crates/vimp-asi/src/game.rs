@@ -110,6 +110,8 @@ pub struct LarpGame {
     cam_degrees: Option<bool>,
     /// Larp lists entities (`world_get_all`): false once it said it cannot.
     lists: bool,
+    /// Per kind (peds, vehicles): the buffer a listing is made into, sized from the last count.
+    list_cap: [usize; 2],
     /// Appearance: replicas being dressed; the worn list last read (checked against the game);
     /// reading turned off (a list not shaped as expected, or the last run stopped while reading);
     /// the marker file kept while the first read runs.
@@ -159,6 +161,7 @@ impl LarpGame {
             last_ammo: None,
             cam_degrees: None,
             lists: true,
+            list_cap: [256, 768],
             dresser: Dresser::default(),
             worn_checked: None,
             worn_off: false,
@@ -1046,19 +1049,23 @@ impl Game for LarpGame {
         if !self.lists {
             return None;
         }
-        let live = ffi::world_get_all(k, &mut []);
-        if live < 0 {
-            if live == ffi::SHVI_E_UNSUPPORTED {
+        // One walk of the pool into a buffer sized from the last count (a count first, then the
+        // listing, walked it twice); again, bigger, only when it has grown past the buffer.
+        let i = usize::from(kind == EntityKind::Vehicle);
+        let mut refs = vec![[0u64; 2]; self.list_cap[i]];
+        let mut n = ffi::world_get_all(k, &mut refs);
+        if n >= 0 && n as usize > refs.len() {
+            refs = vec![[0u64; 2]; n as usize + 64];
+            n = ffi::world_get_all(k, &mut refs);
+        }
+        if n < 0 {
+            if n == ffi::SHVI_E_UNSUPPORTED {
                 self.lists = false;
                 ffi::log("vimp: this Larp cannot list entities (world_get_all): population is found by sampling");
             }
             return None;
         }
-        let mut refs = vec![[0u64; 2]; live as usize + 16];
-        let n = ffi::world_get_all(k, &mut refs);
-        if n < 0 {
-            return None;
-        }
+        self.list_cap[i] = (n as usize + 64).max(64);
         refs.truncate((n as usize).min(refs.len()));
         refs.retain(|e| *e != [0, 0]);
         Some(refs)

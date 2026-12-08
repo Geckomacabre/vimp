@@ -303,6 +303,12 @@ pub mod lin {
     /// A new update starts an orientation blend when this far off (rad) or the car moves this fast (m/s).
     pub const ROT_START: f32 = 0.05;
     pub const ROT_START_SPEED: f32 = 5.0;
+    /// Trailing along its owner's motion may grow by this many seconds of its speed before the car
+    /// is put in place (to the side, `pos_max` as before): at 30 m/s the 5 m limit was 0.16 s of
+    /// lag and fast replicas were put back a few times a minute (2026-12-08).
+    pub const TRAIL_SLACK_S: f32 = 0.25;
+    /// The most a car may trail along its motion before it is put in place (m).
+    pub const TRAIL_MAX: f32 = 15.0;
 }
 
 /// One mode's velocity limits (the game's `VelocityChangeData`), per game frame.
@@ -519,7 +525,7 @@ impl LinBlend {
             }
             return out;
         }
-        if dist >= m.pos_max {
+        if self.lost(target, cur, m.pos_max) {
             out.warp = Some((target, self.vel));
             self.blending_pos = false;
             self.update_mode(dist);
@@ -569,6 +575,25 @@ impl LinBlend {
         dist = dist.max(0.0);
         self.update_mode(dist);
         out
+    }
+
+    /// Off by enough to be put in place: `pos_max` to the side or ahead, more while trailing along
+    /// its owner's motion ([`lin::TRAIL_SLACK_S`]).
+    fn lost(&self, target: [f32; 3], cur: [f32; 3], pos_max: f32) -> bool {
+        let d = v_sub(target, cur);
+        let dist = v_len2(d).sqrt();
+        if dist < pos_max {
+            return false;
+        }
+        let speed = v_len2(self.vel).sqrt();
+        if speed < 1.0 {
+            return true;
+        }
+        let dir = v_scale(self.vel, 1.0 / speed);
+        let along = v_dot(d, dir);
+        let side = v_len2(v_sub(d, v_scale(dir, along))).sqrt();
+        let slack = (speed * lin::TRAIL_SLACK_S).min(lin::TRAIL_MAX - pos_max).max(0.0);
+        side >= pos_max || along <= 0.0 || dist >= pos_max + slack
     }
 
     /// The rotation to set this tick (None: left alone): `want` the owner's (pitch, roll, yaw),
@@ -723,6 +748,24 @@ mod tests {
         assert_eq!(s.warp, Some(([101.0, 0.0, 10.0], [20.0, 0.0, 0.0])));
         // Predicted at most 1.5 s ahead.
         assert!((b.predicted(10.0)[0] - 131.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_fast_car_trailing_its_path_is_blended_not_put_back() {
+        let mut b = LinBlend::default();
+        // 30 m/s along +y; the car here 7 m behind: blended (5 + 0.25 * 30 = 12.5 m allowed).
+        b.update(1000, [0.0, 100.0, 0.0], [0.0, 30.0, 0.0], 0.0, [0.0, 30.0, 0.0], 0);
+        let s = b.step(0.0, [0.0, 93.0, 0.0], [0.0, 30.0, 0.0], 1.0 / 30.0, 10);
+        assert!(s.warp.is_none() && s.vel.is_some(), "{s:?}");
+        // 7 m to the side, or 13 m behind: put in place.
+        let mut b2 = b;
+        assert!(b2.step(0.0, [7.0, 100.0, 0.0], [0.0, 30.0, 0.0], 1.0 / 30.0, 20).warp.is_some());
+        let mut b3 = b;
+        assert!(b3.step(0.0, [0.0, 87.0, 0.0], [0.0, 30.0, 0.0], 1.0 / 30.0, 20).warp.is_some());
+        // Slow: 5 m as before.
+        let mut s = LinBlend::default();
+        s.update(1000, [0.0, 100.0, 0.0], [0.0, 0.5, 0.0], 0.0, [0.0; 3], 0);
+        assert!(s.step(0.0, [0.0, 94.0, 0.0], [0.0; 3], 1.0 / 30.0, 10).warp.is_some());
     }
 
     #[test]
