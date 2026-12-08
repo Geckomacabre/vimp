@@ -40,6 +40,10 @@ pub mod flags {
     pub const AIMING: u16 = 128;
     /// Fired this sample (the shots themselves go as `Shot` messages).
     pub const SHOOTING: u16 = 256;
+    /// Crouched (sent with `stance_sync = 1`).
+    pub const CROUCHING: u16 = 512;
+    /// Down: ragdolling or falling over (sent with `stance_sync = 1`); cleared once up again.
+    pub const RAGDOLL: u16 = 1024;
 }
 
 /// [`EntityState::flags`].

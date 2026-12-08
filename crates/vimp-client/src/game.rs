@@ -78,6 +78,10 @@ pub trait Game {
     }
     /// Makes a remote ped jump.
     fn ped_jump(&mut self, _ped: GameRef) {}
+    /// Knocks a remote ped down (its player fell: ragdoll) or lets it get up again.
+    fn ped_down(&mut self, _ped: GameRef, _down: bool) {}
+    /// Makes a remote ped crouch, or stand again.
+    fn ped_crouch(&mut self, _ped: GameRef, _on: bool) {}
     /// Turns a standing remote ped to `heading` (radians).
     fn ped_face(&mut self, _ped: GameRef, _heading: f32) {}
     /// Teleports a remote ped (tasks mode's snap): position and heading, no velocity.

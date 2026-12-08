@@ -329,6 +329,7 @@ fn run() {
     let mut larp = LarpGame::new();
     larp.combat = cfg.combat.combat;
     larp.friendly_fire = cfg.combat.friendly_fire;
+    larp.stance = cfg.motion.stance;
     // Kept while the worn clothes list is read the first time: found at the next start, that
     // read stopped the game, and it is not tried again (see look.rs).
     larp.look_marker = Some(dir.join("vimp-look-check.tmp"));
@@ -369,6 +370,7 @@ fn motion_config(ini: &Ini) -> MotionConfig {
         task_interval_ms: ini.num("task_interval_ms", d.task_interval_ms).clamp(50, 2000),
         ped_snap: ini.num("ped_snap", d.ped_snap).clamp(0.5, 100.0),
         jumps: on("jumps", d.jumps),
+        stance: on("stance_sync", d.stance),
         jump_vz: ini.num("jump_vz", d.jump_vz).clamp(0.5, 20.0),
         // vehicle_motion = blend (default) | place | steer. The older vehicle_smoothing key is no
         // longer read: its template wrote 1 (steer), which left cars teleporting every few metres

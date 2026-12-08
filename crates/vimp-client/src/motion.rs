@@ -61,6 +61,9 @@ pub struct MotionConfig {
     pub vehicle_steer: bool,
     /// Interpolation delay grows to the sender's real update spacing (see interp::Buffer).
     pub adaptive_delay: bool,
+    /// Stance and ragdoll (`stance_sync`, off by default): send your crouch and falls, and make
+    /// others' copies crouch, fall when their player falls and get up when they do.
+    pub stance: bool,
 }
 
 impl Default for MotionConfig {
@@ -75,6 +78,7 @@ impl Default for MotionConfig {
             run_max: 6.0,
             jumps: true,
             jump_vz: 2.5,
+            stance: false,
             vehicle_blend: true,
             vehicle_smoothing: false,
             vehicle_gain: 2.0,

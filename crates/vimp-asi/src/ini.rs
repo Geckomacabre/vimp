@@ -44,6 +44,9 @@ ped_snap = 3.0
 ; Jumps: sent when you rise faster than jump_vz m/s on foot, replayed as a jump (1) or not (0).
 jumps = 1
 jump_vz = 2.5
+; Stance and falls (testing, both players need it): send your crouch and falls, and make others'
+; copies crouch, fall when their player falls and get up when they do (1), or not (0).
+stance_sync = 0
 ; Cars others drive: blend (their driver's velocity plus a gradual correction toward where they
 ; should be, as the game's own network blender does), place (put where their driver's updates
 ; say, every tick) or steer (an older velocity mode).

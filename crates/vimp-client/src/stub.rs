@@ -23,6 +23,10 @@ pub struct StubEntity {
     pub task: Option<([f32; 3], f32)>,
     pub tasks: u32,
     pub jumps: u32,
+    /// Stance: knocked down (`ped_down`), how often, and crouched (`ped_crouch`).
+    pub down: bool,
+    pub downs: u32,
+    pub crouched: bool,
     /// Vehicle smoothing: velocity/rotation steers.
     pub steers: u32,
     /// Combat: health (dead at 0 or less), who last hurt it, the weapon in hand, shots replayed
@@ -127,6 +131,9 @@ impl StubGame {
                 task: None,
                 tasks: 0,
                 jumps: 0,
+                down: false,
+                downs: 0,
+                crouched: false,
                 steers: 0,
                 health: 200,
                 damager: None,
@@ -268,6 +275,17 @@ impl Game for StubGame {
     fn ped_jump(&mut self, ped: GameRef) {
         if let Some(e) = self.entities.get_mut(&ped) {
             e.jumps += 1;
+        }
+    }
+    fn ped_down(&mut self, ped: GameRef, down: bool) {
+        if let Some(e) = self.entities.get_mut(&ped) {
+            e.down = down;
+            e.downs += u32::from(down);
+        }
+    }
+    fn ped_crouch(&mut self, ped: GameRef, on: bool) {
+        if let Some(e) = self.entities.get_mut(&ped) {
+            e.crouched = on;
         }
     }
     fn ped_face(&mut self, ped: GameRef, heading: f32) {

@@ -152,6 +152,9 @@ struct Foot {
     off_since: Option<u64>,
     was_jumping: bool,
     jump_until_ms: u64,
+    /// Stance (`stance_sync`): knocked down as its player fell, crouched.
+    down: bool,
+    crouched: bool,
 }
 
 /// A remote player's ped getting into (`net` the vehicle's net id, `seat`) or out of (`leaving`)
@@ -1234,6 +1237,9 @@ impl Client {
             state.aim = [0.0; 3];
             state.flags &= !(flags::AIMING | flags::SHOOTING);
         }
+        if !self.cfg.motion.stance {
+            state.flags &= !(flags::CROUCHING | flags::RAGDOLL);
+        }
         // Jumps from the motion (IS_PED_JUMPING does not read true on this build).
         if self.jump.update(&self.cfg.motion, state.vel, local.vehicle.is_some(), now_ms) {
             state.flags |= flags::JUMPING;
@@ -1694,7 +1700,25 @@ impl Client {
                             g.seat_ped(entity, Some(ve), seat);
                         }
                     }
-                    if r.seated.is_none() && r.boarding.is_none() && !dead {
+                    if mc.stance && r.seated.is_none() && r.boarding.is_none() && !dead {
+                        // Falls and crouch as its player's: down while they are, then up and put
+                        // where they got up (the copy's own fall went its own way).
+                        let down = target.has(flags::RAGDOLL);
+                        if down != r.foot.down {
+                            g.ped_down(entity, down);
+                            r.foot.down = down;
+                            if !down {
+                                g.place_ped(entity, &target);
+                                r.foot.next_task_ms = 0;
+                            }
+                        }
+                        let crouch = target.has(flags::CROUCHING) && !down;
+                        if crouch != r.foot.crouched {
+                            g.ped_crouch(entity, crouch);
+                            r.foot.crouched = crouch;
+                        }
+                    }
+                    if r.seated.is_none() && r.boarding.is_none() && !dead && !r.foot.down {
                         let cur = g.entity_pos(entity);
                         let err = cur.map_or(f32::MAX, |p| dist(p, target.pos));
                         let snapped = match mc.remote_motion {

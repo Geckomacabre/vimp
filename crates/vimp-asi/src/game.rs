@@ -152,6 +152,8 @@ pub struct LarpGame {
     pub combat: bool,
     /// `friendly_fire = 1`: replica peds can be hurt (not invincible, no proofs).
     pub friendly_fire: bool,
+    /// `stance_sync = 1`: the local player's crouch and falls are read (and copies made to follow).
+    pub stance: bool,
     /// What each entity vimp made is (vehicles explode rather than lose health).
     kinds: HashMap<GameRef, EntityKind>,
     /// The local ped's ammo for its weapon: a drop is a shot (IS_PED_SHOOTING fallback).
@@ -249,6 +251,7 @@ impl LarpGame {
             started: Instant::now(),
             combat: true,
             friendly_fire: true,
+            stance: false,
             kinds: HashMap::new(),
             last_ammo: None,
             cam_degrees: None,
@@ -887,6 +890,15 @@ impl Game for LarpGame {
         if self.flag("IS_ENTITY_DEAD", ped) {
             fl |= flags::DEAD;
         }
+        if self.stance {
+            // Down from the fall until the ragdoll ends; crouched (IS_PED_DUCKING: its name is a
+            // guess from the table, not yet seen in a game).
+            if self.flag("IS_PED_RAGDOLL", ped) || self.flag("IS_PED_FALLING_OVER", ped) {
+                fl |= flags::RAGDOLL;
+            } else if self.flag("IS_PED_DUCKING", ped) {
+                fl |= flags::CROUCHING;
+            }
+        }
         let mut vehicle = None;
         let in_vehicle = self.n.call("IS_PED_IN_ANY_VEHICLE", &[ped[0], ped[1], 0, 0, 0]).is_some_and(|r| r[0] & 0xFF != 0);
         if in_vehicle && let Some(r) = self.n.call("GET_VEHICLE_PED_IS_USING", &[ped[0], ped[1], 0]) {
@@ -1005,6 +1017,31 @@ impl Game for LarpGame {
     /// the game's scripts passes 1).
     fn ped_jump(&mut self, ped: GameRef) {
         self.n.call("TASK_JUMP", &[ped[0], ped[1], 0]);
+    }
+
+    /// Down: SET_PED_CAN_RAGDOLL(ped, 1) (a copy is made with ragdoll off), then
+    /// TASK_KNOCKED_OUT(ped, -1, 1): down until told otherwise (the duration in ms, -1 open,
+    /// as the title's scripts pass it). Up: _TASK_KNOCKED_OUT_SET_DURATION(ped, 0), then
+    /// CLEAR_PED_TASKS(ped, 1, 0) and ragdoll off again.
+    fn ped_down(&mut self, ped: GameRef, down: bool) {
+        if down {
+            self.n.call("SET_PED_CAN_RAGDOLL", &[ped[0], ped[1], 1]);
+            self.n.call("TASK_KNOCKED_OUT", &[ped[0], ped[1], (-1i64) as u64, 1]);
+        } else {
+            self.n.call("_TASK_KNOCKED_OUT_SET_DURATION", &[ped[0], ped[1], 0]);
+            self.n.call("CLEAR_PED_TASKS", &[ped[0], ped[1], 1, 0]);
+            self.n.call("SET_PED_CAN_RAGDOLL", &[ped[0], ped[1], 0]);
+        }
+    }
+
+    /// Crouch: TASK_DUCK(ped, -1) (open-ended, as the title's scripts pass it); stand: CLEAR_PED_TASKS
+    /// (the walk tasks take over again).
+    fn ped_crouch(&mut self, ped: GameRef, on: bool) {
+        if on {
+            self.n.call("TASK_DUCK", &[ped[0], ped[1], (-1i64) as u64]);
+        } else {
+            self.n.call("CLEAR_PED_TASKS", &[ped[0], ped[1], 1, 0]);
+        }
     }
 
     fn ped_face(&mut self, ped: GameRef, heading: f32) {

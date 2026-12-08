@@ -34,6 +34,7 @@ What was **seen in a real two-player game** is kept apart from what is only writ
 | 🔧 | Weapons in other players' hands | Were empty-handed; fix in release w, not yet seen |
 | 🔧 | Standing on another player's moving boat | Knocked you over; fix in release w, the boat can still jerk |
 | 🔧 | Another player's car showing twice | Fix in release y (your game uses the car it already has), not yet seen |
+| 🧪 | Falls and crouch: a copy falls when its player falls, gets up when they do, crouches with them | New, **off by default** (`stance_sync = 1` on both PCs); crouch is read with a native not yet seen working; no prone |
 | 🧪 | Shared NPCs and traffic | Didn't work; reworked in release y, **off by default** (`shared_population = 1` on both PCs) |
 | 📝 | Damage and deaths beyond explosions, aiming poses | In the code, not yet confirmed |
 | 📝 | Time and weather following the host | In the code, not yet confirmed |
@@ -238,6 +239,7 @@ Every key can also be set by an environment variable `VIMP_<KEY>` (`VIMP_NAME`, 
 | `remote_motion` | tasks | Others on foot: `tasks` (the game's walk/run animations) or `place` (set every frame) |
 | `task_interval_ms`, `ped_snap` | 150, 3.0 | How often on-foot tasks are renewed; how far off (m) before a teleport |
 | `jumps`, `jump_vz` | 1, 2.5 | Send and show jumps; the upward speed (m/s) that counts as one |
+| `stance_sync` | 0 | Send your falls and crouch, and make others' copies fall, get up and crouch with them (testing; both players need it on) |
 | `vehicle_motion` | blend | Others' cars: `blend` (network blender), `place` (set every frame) or `steer` (older) |
 | `vehicle_snap`, `vehicle_tilt` | 4.0, 1 | How far off (m) before a car warps; follow pitch and roll |
 | `vehicle_turn`, `vehicle_steer` | 0.25, 1 | Rotation catch-up per 1/60 s; turn wheels when steering isn't sent |

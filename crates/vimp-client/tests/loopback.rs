@@ -1218,3 +1218,36 @@ fn a_friend_gets_in_as_a_passenger() {
     });
     assert!(rig.c(a).entity_refs().iter().any(|(id, o, _)| *id == net && *o == rig.c(a).me()), "still Ann's car");
 }
+
+/// `stance_sync = 1` on both: Ann falls (ragdoll) and her copy at Bob's goes down and is not
+/// walked meanwhile; she gets up and it gets up where she is. She crouches and it crouches.
+/// With it off (the default) her falls are not sent.
+#[test]
+fn falls_and_crouch_follow_with_stance_sync() {
+    let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
+    let motion = vimp_client::motion::MotionConfig { stance: true, ..Default::default() };
+    let a = rig.add_with(ClientConfig { name: "Ann".into(), motion, ..Default::default() }, [100.0, 200.0, 30.0]);
+    let b = rig.add_with(ClientConfig { name: "Bob".into(), motion, ..Default::default() }, [110.0, 200.0, 30.0]);
+    let c = rig.add("Cy", [120.0, 200.0, 30.0], "");
+    rig.until("all joined", |r| (0..3).all(|i| r.c(i).phase == Phase::Ready));
+    let ida = rig.c(a).me();
+    let copy_of_ann = |r: &Rig, i: usize| r.c(i).remote_peds().iter().find(|(id, _)| *id == ida).map(|p| p.1);
+    rig.until("Ann's copies", |r| copy_of_ann(r, b).is_some() && copy_of_ann(r, c).is_some());
+    let (pb, pc) = (copy_of_ann(&rig, b).unwrap(), copy_of_ann(&rig, c).unwrap());
+    rig.g(a).local.flags |= vimp_proto::flags::RAGDOLL;
+    rig.until("Ann's copy at Bob's is down", |r| r.g(b).entities[&pb].down);
+    let tasks = rig.g(b).entities[&pb].tasks;
+    for i in 0..20 {
+        rig.g(a).walk([100.0 + i as f32 * 0.3, 200.0, 30.0], 0.0, [0.0; 3]);
+        rig.run_for(10);
+    }
+    assert_eq!(rig.g(b).entities[&pb].tasks, tasks, "not walked while down");
+    rig.g(a).local.flags &= !vimp_proto::flags::RAGDOLL;
+    rig.until("up again, where Ann got up", |r| !r.g(b).entities[&pb].down && dist(r.g(b).entities[&pb].pos, [105.7, 200.0, 30.0]) < 0.6);
+    assert_eq!(rig.g(b).entities[&pb].downs, 1);
+    rig.g(a).local.flags |= vimp_proto::flags::CROUCHING;
+    rig.until("crouched", |r| r.g(b).entities[&pb].crouched);
+    rig.g(a).local.flags &= !vimp_proto::flags::CROUCHING;
+    rig.until("standing", |r| !r.g(b).entities[&pb].crouched);
+    assert_eq!(rig.g(c).entities[&pc].downs, 0, "Cy has stance_sync off: his copy never goes down");
+}
