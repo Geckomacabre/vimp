@@ -158,7 +158,7 @@ fn readable(_at: u64, _end: u64) -> bool {
 }
 
 /// A finished look task: its result at +0x28, or its status byte (+0x12) 5.
-fn task_done(task: u64) -> bool {
+pub(crate) fn task_done(task: u64) -> bool {
     if task < 0x10000 {
         return true;
     }
@@ -393,7 +393,7 @@ impl Dresser {
 }
 
 /// Larp's script_call into one of its wrappers: the task and its pin.
-fn task_call(offset: u32, a: &[u64; 13]) -> Result<(u64, u64), i32> {
+pub(crate) fn task_call(offset: u32, a: &[u64; 13]) -> Result<(u64, u64), i32> {
     let Some(l) = ffi::larp() else { return Err(-100) };
     let mut ret = [0u64; 1];
     let mut pin = 0u64;
@@ -407,7 +407,7 @@ fn task_call(offset: u32, a: &[u64; 13]) -> Result<(u64, u64), i32> {
     Ok((ret[0], pin))
 }
 
-fn unpin(pin: u64) {
+pub(crate) fn unpin(pin: u64) {
     if pin != 0
         && let Some(l) = ffi::larp()
     {

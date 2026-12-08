@@ -65,6 +65,9 @@ const FLAG_HEADLIGHTS: u32 = 0xC6A2_C4F2;
 /// Full beam: the flag SET_VEHICLE_FULLBEAM (0x4A9D610) requests (key at 0x146700B8C).
 const FLAG_FULLBEAM: u32 = 0xE3A0_BAC9;
 /// A replica's horn sounds this long per call, and is called again before it ends while held.
+/// Larp's give wrapper (re-aimed at VI_GIVE_ITEM_TO_PED_ASYNC, larp 2026-12-07).
+const GIVE_WRAPPER: u32 = 0xFFFF_FF08;
+const GIVE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 const HORN_MS: u64 = 1500;
 const HORN_AGAIN: std::time::Duration = std::time::Duration::from_millis(1000);
 
@@ -170,6 +173,16 @@ pub struct LarpGame {
     car_looks: CarLooks,
     /// Replicas whose owner holds the horn: when it was last sounded.
     horns: HashMap<GameRef, Instant>,
+    /// Weapons given to replica peds (a ped must own a weapon before it can hold it), and the
+    /// give tasks still running: ped, weapon, task, pin, started.
+    given: std::collections::HashSet<(GameRef, u32)>,
+    giving: Vec<(GameRef, u32, u64, u64, Instant)>,
+    /// Gives the script thread was not ready for: ped, weapon, tries.
+    give_retry: Vec<(GameRef, u32, u32)>,
+    give_off: bool,
+    /// The local ped standing on another player's vehicle (a boat's deck): ragdoll off meanwhile.
+    steadied: bool,
+    steady_told: bool,
 }
 
 /// Natives for the dresser (a borrow of LarpGame's table).
@@ -237,6 +250,12 @@ impl LarpGame {
             look_marker: None,
             car_looks: CarLooks::default(),
             horns: HashMap::new(),
+            given: std::collections::HashSet::new(),
+            giving: Vec::new(),
+            give_retry: Vec::new(),
+            give_off: false,
+            steadied: false,
+            steady_told: false,
         }
     }
 
@@ -557,6 +576,106 @@ impl LarpGame {
         if self.dresser.busy() {
             self.dresser.pump(&mut LookCtx(&mut self.n), may_start);
         }
+        self.pump_gives();
+    }
+
+    /// Standing on another player's vehicle (a boat's deck, a truck bed): that vehicle is moved to
+    /// follow its owner, and each correction knocked the local ped over (2026-12-08, a boat). While
+    /// the local ped stands on a vehicle with a replica vehicle within 15 m, it does not ragdoll:
+    /// IS_PED_ON_VEHICLE(ped), SET_PED_CAN_RAGDOLL(ped, on),
+    /// SET_PED_CAN_RAGDOLL_FROM_PLAYER_IMPACT(ped, on).
+    fn steady_on_replica(&mut self, ped: GameRef, pos: [f32; 3]) {
+        let on = self.flag("IS_PED_ON_VEHICLE", ped) && {
+            let cars: Vec<GameRef> = self.kinds.iter().filter(|(_, k)| matches!(k, EntityKind::Vehicle)).map(|(e, _)| *e).collect();
+            cars.into_iter().any(|e| self.coords(e).is_some_and(|c| dist3(c, pos) < 15.0))
+        };
+        if on != self.steadied {
+            let v = u64::from(!on);
+            self.n.call("SET_PED_CAN_RAGDOLL", &[ped[0], ped[1], v]);
+            self.n.call("SET_PED_CAN_RAGDOLL_FROM_PLAYER_IMPACT", &[ped[0], ped[1], v]);
+            self.steadied = on;
+            if !self.steady_told {
+                self.steady_told = true;
+                ffi::log(&format!("vimp: standing on another player's vehicle: ragdoll {}", if on { "off" } else { "on again" }));
+            }
+        }
+    }
+
+    /// Finished weapon gives: the pin goes back and the weapon is put in the ped's hand.
+    fn pump_gives(&mut self) {
+        for (ped, weapon, tries) in std::mem::take(&mut self.give_retry) {
+            if self.give_weapon(ped, weapon) {
+                continue;
+            }
+            // Failed again: give_weapon queued it anew (tries 0); keep the count, up to 20 tries.
+            if let Some(i) = self.give_retry.iter().position(|r| r.0 == ped && r.1 == weapon) {
+                if tries + 1 >= 20 {
+                    self.give_retry.remove(i);
+                } else {
+                    self.give_retry[i].2 = tries + 1;
+                }
+            }
+        }
+        if self.giving.is_empty() {
+            return;
+        }
+        let mut done = Vec::new();
+        self.giving.retain(|&(ped, weapon, task, pin, since)| {
+            if crate::look::task_done(task) || since.elapsed() > GIVE_WAIT {
+                crate::look::unpin(pin);
+                done.push((ped, weapon));
+                false
+            } else {
+                true
+            }
+        });
+        for (ped, weapon) in done {
+            self.n.call("SET_CURRENT_PED_WEAPON", &[ped[0], ped[1], u64::from(weapon), 1, 0, 0, 0, 4]);
+        }
+    }
+
+    /// Larp's give wrapper (VI_GIVE_ITEM_TO_PED_ASYNC, the one VI Menu gives weapons with): the
+    /// ped (2 cells), the 48-byte give request (weapon at +0x10, 1 at +0x18, ammo at +0x1C, reason
+    /// 0xE4DF46D5 at +0x24, equip at +0x28), token 0, the task type.
+    fn give_weapon(&mut self, ped: GameRef, weapon: u32) -> bool {
+        if self.give_off || self.given.contains(&(ped, weapon)) {
+            return false;
+        }
+        let mut b = [0u8; 48];
+        b[0x10..0x14].copy_from_slice(&weapon.to_le_bytes());
+        b[0x18..0x1C].copy_from_slice(&1u32.to_le_bytes());
+        b[0x1C..0x20].copy_from_slice(&9999u32.to_le_bytes());
+        b[0x24..0x28].copy_from_slice(&0xE4DF_46D5u32.to_le_bytes());
+        b[0x28..0x2C].copy_from_slice(&1u32.to_le_bytes());
+        let mut a = [0u64; 13];
+        a[0] = ped[0];
+        a[1] = ped[1];
+        for i in 0..6 {
+            a[2 + i] = u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
+        }
+        a[9] = 0xF80;
+        match crate::look::task_call(GIVE_WRAPPER, &a) {
+            Ok((task, pin)) => {
+                self.given.insert((ped, weapon));
+                if self.given.len() > 512 {
+                    self.given.clear();
+                }
+                self.giving.push((ped, weapon, task, pin, Instant::now()));
+                true
+            }
+            Err(rc) => {
+                if matches!(rc, -2 | -3 | -100) {
+                    self.give_off = true;
+                    ffi::log(&format!("vimp: weapons: larp has no give wrapper (status {rc}); replicas hold no guns (a larp from 2026-12-07 or later has it)"));
+                } else if !self.give_retry.iter().any(|r| r.0 == ped && r.1 == weapon) {
+                    if rc != ffi::SCRIPT_NOT_READY {
+                        ffi::log(&format!("vimp: weapons: giving {weapon:#x} to a player's ped failed (status {rc}); trying again"));
+                    }
+                    self.give_retry.push((ped, weapon, 0));
+                }
+                false
+            }
+        }
     }
 
     fn pump_entities(&mut self) {
@@ -714,6 +833,7 @@ impl Game for LarpGame {
         self.sound_horns();
         let ped = self.ped()?;
         let pos = self.coords(ped)?;
+        self.steady_on_replica(ped, pos);
         let now = Instant::now();
         let vel = match self.last_local {
             Some((p, t)) => {
@@ -1025,7 +1145,11 @@ impl Game for LarpGame {
     /// calls in the scripts pass 1 as the third argument). A replica ped that does not own the
     /// weapon may refuse it (GIVE_WEAPON_TO_PED is not in this build's name table).
     fn ped_weapon(&mut self, ped: GameRef, weapon: u32) {
-        if weapon != 0 {
+        if weapon == 0 {
+            return;
+        }
+        // Owned first (given), then held once the give is done (pump_gives).
+        if !self.give_weapon(ped, weapon) {
             self.n.call("SET_CURRENT_PED_WEAPON", &[ped[0], ped[1], u64::from(weapon), 1, 0, 0, 0, 4]);
         }
     }
@@ -1558,4 +1682,8 @@ mod tests {
         assert!(matches!(g.spawn_status(t0), SpawnStatus::Failed(_)));
         assert!(g.local_player().is_none(), "no host: no player");
     }
+}
+
+fn dist3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
 }
