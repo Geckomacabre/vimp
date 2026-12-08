@@ -210,6 +210,7 @@ pub struct Dresser {
     job: Option<Job>,
     /// Off after Larp said it has no look wrappers (or the natives are missing).
     pub off: bool,
+    told_left: bool,
 }
 
 impl Dresser {
@@ -271,17 +272,27 @@ impl Dresser {
                     return self.fail(g, job, "the game could not read the ped's body");
                 }
                 let mut fit = 0;
+                let mut left = Vec::new();
                 for &key in &job.items {
                     let item = key & 0xFFFF_FFFF;
                     let slot = g.native("_0xDD880D8F2B9452E2", &[item]).map_or(0, |r| r[0] as u32);
-                    let fits = g.native("_0x8822848B713C385E", &[ped[0], ped[1], item]).is_some_and(|r| r[0] & 0xFF != 0);
+                    // _GET_ITEMSLOT_KIT_FOR_PED (VISE's name): the kit the ped's body has for the item, 0 = none. A
+                    // kit, not a bool: only its low byte was tested, and kits such as 0x100 were left off.
+                    let fits = g.native("_0x8822848B713C385E", &[ped[0], ped[1], item]).is_some_and(|r| r[0] & 0xFFFF_FFFF != 0);
                     if slot != 0 && fits {
                         g.native("_0x702229C7017811F7", &[req, key]);
                         fit += 1;
+                    } else {
+                        left.push(format!("{key:#x} slot {slot:#x} fits {}", u8::from(fits)));
                     }
                 }
                 if !job.again {
                     ffi::log(&format!("vimp: dressing a player's ped: {fit} of {} items fit its body", job.items.len()));
+                    if !left.is_empty() && !self.told_left {
+                        // Once a session: which items were left off (shoes missing, 2026-12-08).
+                        self.told_left = true;
+                        ffi::log(&format!("vimp: dressing: left off: {}", left.join(", ")));
+                    }
                 }
                 if fit == 0 && !job.items.is_empty() {
                     // Applied empty, the look would strip the ped bare.
