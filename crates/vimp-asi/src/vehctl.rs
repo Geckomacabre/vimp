@@ -1,5 +1,5 @@
-//! A vehicle's steering, read and written in the title's own control store (build b99f876b,
-//! image at 0x140000000), as its natives do: under the script lock, the vehicle resolved from its
+//! A vehicle's steering, read and written in the title's own control store (build b99f876b;
+//! RVAs from the image's preferred base 0x140000000), as its natives do: under the script lock, the vehicle resolved from its
 //! reference, its store from the object's id. Static research of the title's code, not natives.
 //!
 //! - lock `0x4B40(&0xAAD44E0)` .. unlock `0x4D9DAB0(&0xAAD44E0)` (every vehicle native's frame)
@@ -13,7 +13,9 @@
 
 use std::sync::OnceLock;
 
-const BASE: usize = 0x1_4000_0000;
+/// The module larp maps the title as (`larp-image-` + the first 16 hex digits of the original
+/// exe's BLAKE3): build b99f876b. The base is wherever the loader put it.
+const IMAGE: &str = "larp-image-b99f876b74d4a77f.dll";
 const LOCK: usize = 0x4B40;
 const UNLOCK: usize = 0x4D9_DAB0;
 const LOCK_OBJECT: usize = 0xAAD_44E0;
@@ -34,22 +36,35 @@ const PROLOGUES: [(usize, [u8; 16]); 6] = [
     (WRITE, *b"\x48\x83\xec\x38\x8b\x44\x24\x60\x4d\x8b\x10\x4c\x8d\x44\x24\x30"),
 ];
 
-/// Whether this title is the build the addresses are for (checked once).
-fn usable() -> bool {
-    static OK: OnceLock<bool> = OnceLock::new();
-    *OK.get_or_init(|| {
-        let ok = PROLOGUES.iter().all(|(rva, want)| {
-            // SAFETY: the title's image is mapped at BASE in this process (larp loads it there); a
-            // read of 16 code bytes inside its .text.
-            let have = unsafe { std::slice::from_raw_parts((BASE + rva) as *const u8, 16) };
-            have == want
+/// The title image's base in this process, if this build's image is loaded.
+fn image_base() -> Option<usize> {
+    unsafe extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> *mut std::ffi::c_void;
+    }
+    let name: Vec<u16> = IMAGE.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: a NUL-terminated module name; no reference count is taken.
+    let m = unsafe { GetModuleHandleW(name.as_ptr()) };
+    (!m.is_null()).then_some(m as usize)
+}
+
+/// The title's base when it is the build the addresses are for (checked once), else `None`.
+fn base() -> Option<usize> {
+    static FOUND: OnceLock<Option<usize>> = OnceLock::new();
+    *FOUND.get_or_init(|| {
+        let base = image_base().filter(|&base| {
+            PROLOGUES.iter().all(|(rva, want)| {
+                // SAFETY: the module is mapped; a read of 16 code bytes inside its .text.
+                let have = unsafe { std::slice::from_raw_parts((base + rva) as *const u8, 16) };
+                have == want
+            })
         });
+        let ok = base.is_some();
         crate::ffi::log(if ok {
             "vimp: steering: the title's vehicle controls found (owners' steering is sent and replicas' wheels follow it)"
         } else {
             "vimp: steering: this title is not build b99f876b; replicas' wheels follow their turn rate only"
         });
-        ok
+        base
     })
 }
 
@@ -60,31 +75,29 @@ type Read = unsafe extern "C" fn(usize) -> f32;
 type Write = unsafe extern "C" fn(usize, u64, *const u64, u32, u32) -> u64;
 
 /// Runs `f` with the vehicle's control store, under the script lock.
-fn with_store<R>(vehicle: [u64; 2], f: impl FnOnce(usize) -> R) -> Option<R> {
-    if !usable() {
-        return None;
-    }
+fn with_store<R>(vehicle: [u64; 2], f: impl FnOnce(usize, usize) -> R) -> Option<R> {
+    let base = base()?;
     // SAFETY: the title's functions at the addresses checked above, called as its vehicle natives
     // call them (Win64), from a plugin tick (a script thread); the lock is recursive.
     unsafe {
-        let lock: Lock = std::mem::transmute(BASE + LOCK);
-        let unlock: Lock = std::mem::transmute(BASE + UNLOCK);
-        let resolve: Vehicle = std::mem::transmute(BASE + VEHICLE);
-        let store_of: Store = std::mem::transmute(BASE + STORE);
-        lock(BASE + LOCK_OBJECT);
+        let lock: Lock = std::mem::transmute(base + LOCK);
+        let unlock: Lock = std::mem::transmute(base + UNLOCK);
+        let resolve: Vehicle = std::mem::transmute(base + VEHICLE);
+        let store_of: Store = std::mem::transmute(base + STORE);
+        lock(base + LOCK_OBJECT);
         let object = resolve(&vehicle);
         let store = if object == 0 { 0 } else { store_of(*((object + 0x9C) as *const u32)) };
-        let r = (store != 0).then(|| f(store));
-        unlock(BASE + LOCK_OBJECT);
+        let r = (store != 0).then(|| f(base, store));
+        unlock(base + LOCK_OBJECT);
         r
     }
 }
 
 /// The vehicle's steering, -1 (right) .. 1 (left) of full lock.
 pub fn get(vehicle: [u64; 2]) -> Option<f32> {
-    with_store(vehicle, |store| {
+    with_store(vehicle, |base, store| {
         // SAFETY: as in `with_store`.
-        let read: Read = unsafe { std::mem::transmute(BASE + READ) };
+        let read: Read = unsafe { std::mem::transmute(base + READ) };
         unsafe { read(store) }
     })
     .filter(|v| v.is_finite())
@@ -93,9 +106,9 @@ pub fn get(vehicle: [u64; 2]) -> Option<f32> {
 /// Writes the vehicle's steering for this frame. Whether the store was found.
 pub fn set(vehicle: [u64; 2], v: f32, lock: bool) -> bool {
     let value = u64::from(v.clamp(-1.0, 1.0).to_bits());
-    with_store(vehicle, |store| {
+    with_store(vehicle, |base, store| {
         // SAFETY: as in `with_store`; `value` is the {f32, tag 0} pair the setter reads.
-        let write: Write = unsafe { std::mem::transmute(BASE + WRITE) };
+        let write: Write = unsafe { std::mem::transmute(base + WRITE) };
         unsafe { write(store, STEERING, &value, if lock { PRIORITY | 0x20000 } else { PRIORITY }, 0) };
     })
     .is_some()
