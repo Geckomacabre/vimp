@@ -16,31 +16,45 @@ below is put together from the game's own functions.
 
 ## Status
 
+What was actually seen in a two-player session (2026-12-08, two PCs, release v) is kept apart
+from what is only written. Nothing below "In the code" has been seen working.
+
 **Seen working in game**
 
 - Hosting and joining; other players walking and driving.
 - Cars other players drive: they move smoothly, their front wheels steer, and throttle, brake
-  and handbrake follow the driver's (protocol 8).
-- Clothes and hair on other players. Most items show; some don't fit the body they're put on
-  and are skipped.
+  and handbrake follow the driver's.
+- Explosions from another player's rockets show and hurt you.
+- Walking into another player's parked bike stops you (it has collision).
+
+**Seen not working in game** (2026-12-08)
+
+- **Shared NPCs and traffic: not working.** Each game still ran its own traffic and NPCs; the
+  two players saw different cars and people around them.
+- **Clothes on other players:** one player showed fully naked on the other's screen, and shoes
+  were missing on the other. Release x puts on every item the other player wears (the fit test that
+  dropped them is gone); not yet seen in game.
+- **Weapons in other players' hands:** shots and rockets arrive, but the gun or fishing rod was
+  not in their hand. Release w gives the weapon to the copy first; not yet seen in game.
+- **Standing on another player's moving boat** knocked you over. Release w keeps you from
+  falling; the boat can still jerk under you.
 
 **In the code, not yet confirmed in game**
 
-- Combat between players: weapons, aiming, shots, damage, deaths.
-- Shared NPCs and traffic (one game runs them for players near each other).
+- Damage and deaths between players beyond explosions; aiming poses.
 - Time and weather following the host.
 - Car damage, lock, doors, windows, tyres and health.
 - Car looks: paint, neon, window tint and styling (protocol 9).
 - Car switches: engine, headlights, full beam, siren, horn.
 - Getting into and out of cars with the game's own animations.
-- Running players catching up by gait instead of teleporting (running used to teleport them
-  every few metres).
+- Running players catching up by gait instead of teleporting.
 
 **Not possible yet on this build** (no way found to read or set them): car colour indices, mods,
 plate text, livery, indicators; custom streamed assets; HTML NUI (see NUI-lite).
 
-Most testing so far is with `vimp-ghost` (see Testing), a stand-in second player, rather than two
-people.
+`vimp-ghost` (see Testing) is a stand-in second player inside one game. It only shows how your
+game draws another player; it cannot show what the other player's game does, so it does not
+replace a test with two people.
 
 ## Quick start (players)
 
@@ -132,16 +146,19 @@ Two larp instances on one PC also work: start one with `VIMP_HOST=1`, the other 
 - **Entities.** Networked cars, peds and objects have server net ids and one owner who simulates
   and streams them. A car's driver owns it; an entity whose owner left goes to the nearest
   player; a far owner hands it to a much nearer one.
-- **Shared NPCs and traffic** (OneSync's idea). Of players near each other, one game is the
-  population host: it lists its ambient peds and cars near the others (larp's `world_get_all`)
-  and networks the nearest within budget. The others turn their own density to 0 and remove
-  their ambient entities nearby.
+- **Shared NPCs and traffic** (OneSync's idea; **not working**, see Status). The design: of
+  players near each other, one game is the population host; it lists its ambient peds and cars
+  near the others (larp's `world_get_all`) and networks the nearest within budget, and the
+  others turn their own density to 0 and remove their ambient entities nearby. In the
+  2026-12-08 session each game still had its own traffic.
 - **Combat** (FiveM's model). The shooter's game decides hits on a copy and sends the damage to
   the owner, who applies it; copies follow their owner's health and death. Shots are replayed as
   visual bullets.
 - **Appearance.** Each client reads its player's worn items every second and sends them when
   they change. A copy is dressed the way the game's scripts dress a ped (an appearance request,
-  each item that fits its body, then applied), and again a few seconds later.
+  each item with a slot, then applied), and again a few seconds later. (Until release w an item
+  was skipped when `_0x8822848B713C385E` gave 0 for it; that native knows only items the model
+  has loaded, which left a fresh copy naked.)
 - **Time and weather** (FiveM's vSync idea). One source (the host's game, or the server's own
   clock) and everyone follows: clocks are corrected when a game minute off, new weather comes
   in over a transition.
@@ -209,7 +226,7 @@ Every key can also be set by an environment variable `VIMP_<KEY>` (`VIMP_NAME`, 
 | `vehicle_turn`, `vehicle_steer` | 0.25, 1 | Rotation catch-up per 1/60 s; turn wheels when steering isn't sent |
 | `vehicle_details` | 1 | Show others' car looks, switches, damage, lock and health |
 | `combat`, `friendly_fire`, `max_shots_per_s` | 1, 1, 20 | Show others' weapons and shots; send your hits; most shots sent a second |
-| `population`, `population_priority` | 1, 1 | Share NPCs and traffic; who runs them (highest near, then lowest id; 0 on a slow PC) |
+| `population`, `population_priority` | 1, 1 | Share NPCs and traffic (not working yet); who runs them (highest near, then lowest id; 0 on a slow PC) |
 | `population_radius`, `population_peds`, `population_vehicles` | 110, 20, 12 | Shared within this distance of the others, at most this many |
 | `population_cleanup` | 1 | Remove your own ambient peds and cars near you while showing someone else's |
 | `cull_range` | 400 | Others' entities further than this (m) aren't made in your game (0: all) |
