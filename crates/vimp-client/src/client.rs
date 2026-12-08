@@ -25,7 +25,7 @@ use crate::motion::{self, JumpDetector, MotionConfig, RemoteMotion};
 use crate::ui::{Status, Ui, UiAction};
 use crate::world::{ClientWorld, EntityInfo, PlayerInfo, ScriptRequest};
 use crate::look::{AppearanceConfig, LookSender, RemoteLook};
-use crate::vehicle::{RemoteVehicle, VehicleConfig};
+use crate::vehicle::{self as veh, RemoteVehicle, VehicleConfig};
 use crate::worldsync::{WorldClient, WorldConfig};
 
 pub type CShared = Rc<RefCell<ClientWorld>>;
@@ -259,6 +259,10 @@ struct NetEnt {
     /// The share of a set velocity a blended car still has a tick later (its own brakes and drag; GTA V's
     /// clones are driven by their owner's synced inputs, ours are not), averaged.
     kept_avg: f32,
+    /// Another player's vehicle: whether this game was searched for a twin (the same car, here
+    /// already) before a replica is made, and whether one was found and stands for it.
+    twin_checked: bool,
+    adopted: bool,
 }
 
 struct Partial {
@@ -880,6 +884,8 @@ impl Client {
                         lin: motion::LinBlend::default(),
                         last_set_vel: None,
                         kept_avg: 1.0,
+                        twin_checked: false,
+                        adopted: false,
                     },
                 );
                 let game = if let Slot::Live { entity, .. } = slot { Some(entity) } else { None };
@@ -1764,7 +1770,7 @@ impl Client {
                         }
                         continue;
                     }
-                    if !e.guarded && e.kind == EntityKind::Vehicle && ours {
+                    if !e.guarded && e.kind == EntityKind::Vehicle && (ours || e.adopted) {
                         g.guard_replica(entity, true);
                         e.guarded = true;
                     }
@@ -1880,6 +1886,9 @@ impl Client {
             }
         }
         to_spawn.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        // Another player's car this game already has (a parked car both games show, the one they
+        // just got into): that car stands for it, not a second one made on top of it.
+        to_spawn.retain(|&(id, _)| !self.adopt_twin(id, me, my_vehicle));
         let room = if pc.max_spawning == 0 { usize::MAX } else { pc.max_spawning.saturating_sub(spawning) };
         for (id, _) in to_spawn.into_iter().take(room) {
             let Some(e) = self.ents.get_mut(&id) else { continue };
@@ -1890,6 +1899,54 @@ impl Client {
         for m in damage {
             self.send(Channel::Reliable, &m);
         }
+    }
+
+    /// For another player's vehicle with no replica yet: a car of its model this game already has
+    /// where it was networked or is now (within [`veh::TWIN_RADIUS`], nobody at the wheel) is taken
+    /// to stand for it. One of our own shared ambient cars may be that twin: it stops being shared
+    /// (one car, not two records of it). Searched once per vehicle; whether one was taken.
+    fn adopt_twin(&mut self, id: u32, me: u16, my_vehicle: Option<GameRef>) -> bool {
+        let (model, at) = {
+            let Some(e) = self.ents.get_mut(&id) else { return false };
+            if e.kind != EntityKind::Vehicle || e.owner == me || e.twin_checked || !matches!(e.slot, Slot::None) {
+                return false;
+            }
+            e.twin_checked = true;
+            let mut at = vec![e.spawn_pos];
+            if let Some(s) = e.buf.latest()
+                && dist(s.pos, e.spawn_pos) > 0.5
+            {
+                at.push(s.pos);
+            }
+            (e.model, at)
+        };
+        let shared: HashMap<GameRef, u32> = self.pop_live.iter().map(|(n, r)| (*r, *n)).collect();
+        let mut taken = self.game_refs();
+        taken.retain(|r| !shared.contains_key(r));
+        taken.extend(my_vehicle);
+        let near = self.game.borrow_mut().vehicles_near(&at, veh::TWIN_RADIUS);
+        let Some(twin) = veh::pick_twin(model, &at, &near, &taken, veh::TWIN_RADIUS) else { return false };
+        if let Some(&n) = shared.get(&twin) {
+            self.drop_population(n);
+            self.pop_known.remove(&twin);
+        }
+        {
+            let mut g = self.game.borrow_mut();
+            g.adopt_vehicle(twin);
+            g.guard_replica(twin, true);
+        }
+        let Some(e) = self.ents.get_mut(&id) else { return false };
+        e.slot = Slot::Live { entity: twin, model, ours: false };
+        e.adopted = true;
+        e.guarded = true;
+        e.placed = false;
+        e.vehicle.forget_replica();
+        let owner = e.owner;
+        if let Some(info) = self.world.borrow_mut().entities.get_mut(&id) {
+            info.game = Some(twin);
+        }
+        self.log(&format!("vimp: player {owner}'s vehicle {id} (model {model:#x}) is a car this game already has: that car is used, no copy made"));
+        true
     }
 
     // ---- population

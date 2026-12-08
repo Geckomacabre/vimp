@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use vimp_proto::{EntityKind, EntityState, PlayerState, VehicleDetail, detail};
 
 use crate::game::{Game, GameRef, LocalPlayer, LocalVehicle, SpawnStatus, Ticket};
-use crate::vehicle::VehicleOp;
+use crate::vehicle::{NearVehicle, VehicleOp};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct StubEntity {
@@ -92,6 +92,8 @@ pub struct StubGame {
     pub weather_frozen: bool,
     pub weather_sets: Vec<(u32, f32)>,
     pub world_released: u32,
+    /// Vehicles of this game taken to stand for another player's (`adopt_vehicle`).
+    pub adopted: Vec<GameRef>,
 }
 
 impl StubGame {
@@ -504,6 +506,25 @@ impl Game for StubGame {
     }
     fn suppress_population(&mut self) {
         self.suppressed += 1;
+    }
+    /// The game's own vehicles (made by `make_ambient`: parked or traffic) near any of `at`.
+    fn vehicles_near(&mut self, at: &[[f32; 3]], radius: f32) -> Vec<NearVehicle> {
+        let near = |p: [f32; 3]| at.iter().any(|c| ((p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2) + (p[2] - c[2]).powi(2)).sqrt() <= radius);
+        let cars: Vec<(GameRef, u64, [f32; 3])> =
+            self.entities.iter().filter(|(_, e)| e.kind == EntityKind::Vehicle && e.ambient && e.health > 0 && near(e.pos)).map(|(r, e)| (*r, e.model, e.pos)).collect();
+        cars.into_iter()
+            .map(|(r, model, pos)| {
+                let driven = self.local_vehicle == Some(r) || self.vehicle_driver(r).is_some();
+                NearVehicle { entity: r, model, pos, driven }
+            })
+            .collect()
+    }
+    /// Taken by vimp: no longer the game's own (as a mission entity).
+    fn adopt_vehicle(&mut self, vehicle: GameRef) {
+        if let Some(e) = self.entities.get_mut(&vehicle) {
+            e.ambient = false;
+        }
+        self.adopted.push(vehicle);
     }
     fn ped_enter(&mut self, ped: GameRef, vehicle: GameRef, seat: i8) -> bool {
         if self.board_tasks {

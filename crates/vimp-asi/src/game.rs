@@ -22,6 +22,7 @@ use std::time::Instant;
 
 use vimp_client::{Game, GameRef, LocalPlayer, LocalVehicle, SpawnStatus, Ticket, VehicleOp};
 use vimp_client::combat;
+use vimp_client::vehicle::NearVehicle;
 use vimp_proto::{EntityKind, EntityState, PlayerState, VehicleDetail, detail, entity_flags, flags, vehicle_flags};
 use vimp_script::natives::{c2f, f2c, pack_xy, sdk_hash, vec_of};
 
@@ -1338,6 +1339,41 @@ impl Game for LarpGame {
         let r = self.n.call("GET_PED_IN_VEHICLE_SEAT", &[vehicle[0], vehicle[1], (-1i64) as u64])?;
         let d = [r[0], r[1]];
         (d != [0, 0]).then_some(d)
+    }
+
+    /// Larp's `world_get_all` vehicle listing (references are the engine's own, one per entity
+    /// for its life), then near a centre (GET_ENTITY_COORDS), alive, its model, and the driver's
+    /// seat (GET_PED_IN_VEHICLE_SEAT(v, -1)). Scripts' cars are kept in: the protagonist's own car
+    /// parked at the same spot in both games is the likeliest twin. Rare (a car's first sight), so
+    /// one listing a call.
+    fn vehicles_near(&mut self, at: &[[f32; 3]], radius: f32) -> Vec<NearVehicle> {
+        let Some(all) = self.list_entities(EntityKind::Vehicle) else { return Vec::new() };
+        let mut out = Vec::new();
+        for e in all {
+            let Some(pos) = self.coords(e) else { continue };
+            if !at.iter().any(|c| dist3(*c, pos) <= radius) {
+                continue;
+            }
+            if !self.flag("DOES_ENTITY_EXIST", e) || self.flag("IS_ENTITY_DEAD", e) {
+                continue;
+            }
+            let model = self.model(e);
+            if model == 0 {
+                continue;
+            }
+            let driven = self.vehicle_driver(e).is_some();
+            out.push(NearVehicle { entity: e, model, pos, driven });
+        }
+        out
+    }
+
+    /// SET_ENTITY_AS_MISSION_ENTITY(v, 1, 1), as for vimp's own spawns, unless a script holds it
+    /// already (IS_ENTITY_A_MISSION_ENTITY: the protagonist's car stays its script's).
+    fn adopt_vehicle(&mut self, vehicle: GameRef) {
+        if !self.flag("IS_ENTITY_A_MISSION_ENTITY", vehicle) {
+            self.n.call("SET_ENTITY_AS_MISSION_ENTITY", &[vehicle[0], vehicle[1], 1, 1]);
+        }
+        self.kinds.insert(vehicle, EntityKind::Vehicle);
     }
 
     /// SET_ENTITY_INVINCIBLE(v, on): as `tame` sets it on peds.

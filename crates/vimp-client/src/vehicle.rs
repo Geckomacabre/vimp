@@ -10,7 +10,11 @@
 //!   (windows or doors whole again: no native un-breaks them) is fixed and given its state
 //!   anew; so is a replica made anew (culled and back, respawned).
 
+use std::collections::HashSet;
+
 use vimp_proto::{VehicleDetail, detail, vehicle_flags};
+
+use crate::game::{GameRef, valid};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VehicleConfig {
@@ -202,6 +206,36 @@ pub fn switch_ops(last: (u16, u16), flags: u16, known: u16) -> Vec<VehicleOp> {
         .collect()
 }
 
+/// A vehicle this game has near a point: a candidate to stand for another player's car.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NearVehicle {
+    pub entity: GameRef,
+    pub model: u64,
+    pub pos: [f32; 3],
+    /// Someone sits at the wheel here (a ped of this game, or the local player).
+    pub driven: bool,
+}
+
+/// A car of the same model this near (m) where another player's car was networked, or where it is
+/// now, is taken to be the same car: a parked car both games have, or the protagonist's own.
+pub const TWIN_RADIUS: f32 = 5.0;
+
+/// The car this game already shows for another player's car of `model`, if any: the nearest of
+/// `near` of that model within `radius` m of any of `at`, nobody at its wheel, not `taken` (vimp's
+/// own replicas, the local player's car). Without one, a replica is made.
+pub fn pick_twin(model: u64, at: &[[f32; 3]], near: &[NearVehicle], taken: &HashSet<GameRef>, radius: f32) -> Option<GameRef> {
+    if model == 0 {
+        return None;
+    }
+    let d = |p: [f32; 3]| at.iter().map(|a| ((p[0] - a[0]).powi(2) + (p[1] - a[1]).powi(2) + (p[2] - a[2]).powi(2)).sqrt()).fold(f32::MAX, f32::min);
+    near.iter()
+        .filter(|v| v.model == model && !v.driven && valid(v.entity) && !taken.contains(&v.entity))
+        .map(|v| (v.entity, d(v.pos)))
+        .filter(|(_, dd)| *dd <= radius)
+        .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(e, _)| e)
+}
+
 /// A replica vehicle's side: the newest detail from its owner and what its replica shows.
 #[derive(Debug, Clone, Default)]
 pub struct RemoteVehicle {
@@ -258,6 +292,41 @@ impl RemoteVehicle {
 mod tests {
     use super::*;
     use VehicleOp::*;
+
+    fn near(id: u64, model: u64, pos: [f32; 3], driven: bool) -> NearVehicle {
+        NearVehicle { entity: [id, 1], model, pos, driven }
+    }
+
+    #[test]
+    fn the_twin_is_the_nearest_empty_car_of_the_model() {
+        let at = [[100.0, 200.0, 30.0]];
+        let none = HashSet::new();
+        let cars = [
+            near(1, 7, [103.0, 200.0, 30.0], false),
+            near(2, 7, [101.0, 200.0, 30.0], false),
+            // Nearer, but another model or driven.
+            near(3, 8, [100.0, 200.0, 30.0], false),
+            near(4, 7, [100.5, 200.0, 30.0], true),
+        ];
+        assert_eq!(pick_twin(7, &at, &cars, &none, TWIN_RADIUS), Some([2, 1]));
+        // One of vimp's own (a replica, the player's car) is never taken.
+        let taken: HashSet<GameRef> = [[2, 1]].into_iter().collect();
+        assert_eq!(pick_twin(7, &at, &cars, &taken, TWIN_RADIUS), Some([1, 1]));
+        // Too far, or no model known: a replica is made.
+        assert_eq!(pick_twin(7, &at, &[near(1, 7, [106.0, 200.0, 30.0], false)], &none, TWIN_RADIUS), None);
+        assert_eq!(pick_twin(0, &at, &[near(1, 0, [100.0, 200.0, 30.0], false)], &none, TWIN_RADIUS), None);
+        assert_eq!(pick_twin(7, &at, &[near(0, 7, [100.0, 200.0, 30.0], false)].map(|mut v| { v.entity = [0, 0]; v }), &none, TWIN_RADIUS), None);
+        assert_eq!(pick_twin(7, &at, &[], &none, TWIN_RADIUS), None);
+    }
+
+    #[test]
+    fn the_twin_may_be_where_the_car_was_networked_or_where_it_is() {
+        // Networked at (0, 0); its driver has since gone 40 m: the parked twin here is still at (0, 0).
+        let at = [[0.0, 0.0, 0.0], [40.0, 0.0, 0.0]];
+        let cars = [near(1, 7, [1.0, 1.0, 0.0], false), near(2, 7, [80.0, 0.0, 0.0], false)];
+        assert_eq!(pick_twin(7, &at, &cars, &HashSet::new(), TWIN_RADIUS), Some([1, 1]));
+        assert_eq!(pick_twin(7, &at[1..], &cars, &HashSet::new(), TWIN_RADIUS), None);
+    }
 
     #[test]
     fn a_new_owner_drops_the_old_owners_detail() {
