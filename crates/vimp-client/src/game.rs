@@ -78,6 +78,10 @@ pub trait Game {
     }
     /// Makes a remote ped jump.
     fn ped_jump(&mut self, _ped: GameRef) {}
+    /// Knocks a remote ped down (its player fell: ragdoll) or lets it get up again.
+    fn ped_down(&mut self, _ped: GameRef, _down: bool) {}
+    /// Makes a remote ped crouch, or stand again.
+    fn ped_crouch(&mut self, _ped: GameRef, _on: bool) {}
     /// Turns a standing remote ped to `heading` (radians).
     fn ped_face(&mut self, _ped: GameRef, _heading: f32) {}
     /// Teleports a remote ped (tasks mode's snap): position and heading, no velocity.
@@ -219,6 +223,10 @@ pub trait Game {
     fn vehicle_driver(&mut self, _vehicle: GameRef) -> Option<GameRef> {
         None
     }
+    /// A free passenger seat (0 the first after the driver's) of a vehicle, if any.
+    fn free_seat(&mut self, _vehicle: GameRef) -> Option<i8> {
+        None
+    }
     // ---- time and weather (`world_sync = 1`). The defaults know nothing and do nothing.
 
     /// The game clock: hours, minutes, seconds.
@@ -249,6 +257,40 @@ pub trait Game {
     /// Dresses a ped (a replica) in these keys over its own body. Asynchronous; a newer look for
     /// the same ped replaces one not started yet.
     fn apply_look(&mut self, _ped: GameRef, _items: &[u64]) {}
+
+    // ---- co-op (`crate::coop`). The defaults know nothing and do nothing.
+
+    /// The local player's wanted level (0 none), if readable.
+    fn wanted_level(&mut self) -> Option<u8> {
+        None
+    }
+    /// Clears the local player's wanted level.
+    fn clear_wanted(&mut self) {}
+    /// Puts a map blip on an entity (another player's copy); the blip, if made.
+    fn blip_entity(&mut self, _entity: GameRef) -> Option<GameRef> {
+        None
+    }
+    /// Puts a map blip at a position (an objective); the blip, if made.
+    fn blip_coords(&mut self, _pos: [f32; 3]) -> Option<GameRef> {
+        None
+    }
+    fn remove_blip(&mut self, _blip: GameRef) {}
+    /// Story co-op: the local game's active mission (an id, 0 none), its stage and the objective
+    /// marker's position, if this game can read them.
+    fn mission_status(&mut self) -> Option<(u32, u16, Option<[f32; 3]>)> {
+        None
+    }
+    /// The cutscene playing (an id, 0 when one plays but its id is unknown), if this game can tell.
+    fn cutscene(&mut self) -> Option<u32> {
+        None
+    }
+    /// Skips the cutscene playing.
+    fn skip_cutscene(&mut self) {}
+    /// One listed object (`list_entities(Object)`) is a prop the local player has (a mission
+    /// entity vimp did not make, not attached, alive) within `radius` m of `at`.
+    fn is_own_prop_near(&mut self, _e: GameRef, _at: [f32; 3], _radius: f32) -> bool {
+        false
+    }
 
     /// Moves the local player (radians; a NaN heading keeps the current one).
     fn teleport_local(&mut self, pos: [f32; 3], heading: f32);

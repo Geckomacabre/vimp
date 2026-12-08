@@ -1099,7 +1099,7 @@ fn vehicle_details_reach_replicas_and_late_joiners() {
 fn old_protocol_is_refused_clearly() {
     use vimp_net::{Channel, Event};
     use vimp_proto::{ClientMsg, PROTOCOL_VERSION, ServerMsg};
-    assert_eq!(PROTOCOL_VERSION, 9);
+    assert_eq!(PROTOCOL_VERSION, 10);
     let mut rig = Rig::new(Box::new(OneResource { data: Vec::new(), lie: false }), ServerConfig::default());
     let mut old = vimp_net::Host::client("127.0.0.1:0".parse().unwrap()).unwrap();
     let conn = old.connect(rig.server.local_addr(), Instant::now());
@@ -1125,7 +1125,7 @@ fn old_protocol_is_refused_clearly() {
     }
     assert!(said, "connected");
     match answers.first() {
-        Some(Ok(ServerMsg::Reject { reason })) => assert!(reason.contains("protocol 8") && reason.contains("(9)"), "{reason}"),
+        Some(Ok(ServerMsg::Reject { reason })) => assert!(reason.contains("protocol 8") && reason.contains("(10)"), "{reason}"),
         other => panic!("expected a Reject, got {other:?}"),
     }
     assert!(rig.server.take_log().iter().all(|l| !l.contains("joined: Old")));
@@ -1176,4 +1176,183 @@ fn remote_players_get_in_and_out_by_task() {
     }
     rig.run_for(60);
     assert_eq!(rig.g(b).entities[&ped].snaps, snaps, "walks on from where it got out");
+}
+
+/// Ann drives; Bob, on foot beside her car, asks to get in (`/board`, the co-op menu's "Get in a
+/// friend's car"): his game puts him in the first free passenger seat of his copy of her car, and
+/// Ann's game shows Bob's copy in that seat of her car (the car stays hers).
+#[test]
+fn a_friend_gets_in_as_a_passenger() {
+    let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
+    let a = rig.add("Ann", [100.0, 200.0, 30.0], "");
+    let b = rig.add("Bob", [106.0, 200.0, 30.0], "");
+    rig.until("both joined", |r| r.c(a).phase == Phase::Ready && r.c(b).phase == Phase::Ready);
+    let idb = rig.c(b).me();
+    rig.until("each has the other's ped", |r| !r.c(a).remote_peds().is_empty() && !r.c(b).remote_peds().is_empty());
+    let car = {
+        let mut g = rig.g(a);
+        let car = g.make(EntityKind::Vehicle, CAR, [103.0, 200.0, 30.0], 0.0);
+        g.local_vehicle = Some(car);
+        car
+    };
+    rig.until("the car is networked", |r| r.c(a).entity_refs().iter().any(|(_, _, g)| *g == Some(car)));
+    let net = rig.c(a).entity_refs().iter().find(|(_, _, g)| *g == Some(car)).unwrap().0;
+    let (_, ann) = rig.c(b).remote_peds()[0];
+    rig.until("Bob's copy of Ann sits at the wheel", |r| {
+        let copy = r.c(b).entity_refs().iter().find(|(id, _, _)| *id == net).and_then(|e| e.2);
+        copy.is_some() && r.g(b).entities[&ann].vehicle == Some((copy.unwrap(), -1))
+    });
+    let copy = rig.c(b).entity_refs().iter().find(|(id, _, _)| *id == net).and_then(|e| e.2).unwrap();
+    rig.clients[b].0.chat("/board");
+    let bob = rig.g(b).player.unwrap();
+    assert_eq!(rig.g(b).entities[&bob].vehicle, Some((copy, 0)), "put in the first passenger seat");
+    {
+        let mut g = rig.g(b);
+        g.local_vehicle = Some(copy);
+        g.local_seat = Some(0);
+    }
+    rig.until("Ann sees Bob in her passenger seat", |r| {
+        let peds = r.c(a).remote_peds();
+        let Some((_, bp)) = peds.iter().find(|(id, _)| *id == idb).copied() else { return false };
+        r.g(a).entities[&bp].vehicle == Some((car, 0))
+    });
+    assert!(rig.c(a).entity_refs().iter().any(|(id, o, _)| *id == net && *o == rig.c(a).me()), "still Ann's car");
+}
+
+/// `stance_sync = 1` on both: Ann falls (ragdoll) and her copy at Bob's goes down and is not
+/// walked meanwhile; she gets up and it gets up where she is. She crouches and it crouches.
+/// With it off (the default) her falls are not sent.
+#[test]
+fn falls_and_crouch_follow_with_stance_sync() {
+    let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
+    let motion = vimp_client::motion::MotionConfig { stance: true, ..Default::default() };
+    let a = rig.add_with(ClientConfig { name: "Ann".into(), motion, ..Default::default() }, [100.0, 200.0, 30.0]);
+    let b = rig.add_with(ClientConfig { name: "Bob".into(), motion, ..Default::default() }, [110.0, 200.0, 30.0]);
+    let c = rig.add("Cy", [120.0, 200.0, 30.0], "");
+    rig.until("all joined", |r| (0..3).all(|i| r.c(i).phase == Phase::Ready));
+    let ida = rig.c(a).me();
+    let copy_of_ann = |r: &Rig, i: usize| r.c(i).remote_peds().iter().find(|(id, _)| *id == ida).map(|p| p.1);
+    rig.until("Ann's copies", |r| copy_of_ann(r, b).is_some() && copy_of_ann(r, c).is_some());
+    let (pb, pc) = (copy_of_ann(&rig, b).unwrap(), copy_of_ann(&rig, c).unwrap());
+    rig.g(a).local.flags |= vimp_proto::flags::RAGDOLL;
+    rig.until("Ann's copy at Bob's is down", |r| r.g(b).entities[&pb].down);
+    let tasks = rig.g(b).entities[&pb].tasks;
+    for i in 0..20 {
+        rig.g(a).walk([100.0 + i as f32 * 0.3, 200.0, 30.0], 0.0, [0.0; 3]);
+        rig.run_for(10);
+    }
+    assert_eq!(rig.g(b).entities[&pb].tasks, tasks, "not walked while down");
+    rig.g(a).local.flags &= !vimp_proto::flags::RAGDOLL;
+    rig.until("up again, where Ann got up", |r| !r.g(b).entities[&pb].down && dist(r.g(b).entities[&pb].pos, [105.7, 200.0, 30.0]) < 0.6);
+    assert_eq!(rig.g(b).entities[&pb].downs, 1);
+    rig.g(a).local.flags |= vimp_proto::flags::CROUCHING;
+    rig.until("crouched", |r| r.g(b).entities[&pb].crouched);
+    rig.g(a).local.flags &= !vimp_proto::flags::CROUCHING;
+    rig.until("standing", |r| !r.g(b).entities[&pb].crouched);
+    assert_eq!(rig.g(c).entities[&pc].downs, 0, "Cy has stance_sync off: his copy never goes down");
+}
+
+fn coop_rig(a_cfg: vimp_client::CoopConfig, b_cfg: vimp_client::CoopConfig) -> (Rig, usize, usize) {
+    let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
+    let a = rig.add_with(ClientConfig { name: "Ann".into(), coop: a_cfg, ..Default::default() }, [100.0, 200.0, 30.0]);
+    let b = rig.add_with(ClientConfig { name: "Bob".into(), coop: b_cfg, ..Default::default() }, [100.0, 300.0, 30.0]);
+    rig.until("both joined", |r| r.c(a).phase == Phase::Ready && r.c(b).phase == Phase::Ready);
+    rig.until("each has the other's ped", |r| !r.c(a).remote_peds().is_empty() && !r.c(b).remote_peds().is_empty());
+    (rig, a, b)
+}
+
+fn hud_has(rig: &Rig, i: usize, text: &str) -> bool {
+    rig.g(i).hud.as_deref().is_some_and(|h| h.contains(text))
+}
+
+/// Wanted levels are sent and shown in the compass; with `shared_wanted`, when the other player
+/// loses the police so do you. Friend blips follow the other player's copy.
+#[test]
+fn coop_wanted_compass_and_blips() {
+    let on = vimp_client::CoopConfig { shared_wanted: true, friend_blips: true, ..Default::default() };
+    let (mut rig, a, b) = coop_rig(on, vimp_client::CoopConfig::default());
+    rig.until("Ann's compass shows Bob 100 m north", |r| hud_has(r, a, "Bob  100 m N"));
+    let (_, bob) = rig.c(a).remote_peds()[0];
+    rig.until("a blip on Bob's copy", |r| r.g(a).blips.iter().any(|x| x.1 == Some(bob)));
+    assert!(rig.g(b).blips.is_empty(), "friend_blips is off for Bob");
+    rig.g(a).wanted = Some(2);
+    rig.g(b).wanted = Some(0);
+    rig.run_for(100);
+    rig.g(b).wanted = Some(3);
+    rig.until("Ann sees Bob's three stars", |r| hud_has(r, a, "Bob  100 m N  ***"));
+    assert!(hud_has(&rig, a, "Bob is wanted (3 stars)"));
+    rig.g(b).wanted = Some(0);
+    rig.until("Ann's wanted level cleared with Bob's", |r| r.g(a).wanted_clears == 1);
+    assert_eq!(rig.g(b).wanted_clears, 0);
+    rig.clients[b].0.disconnect("bye");
+    rig.until("the blip goes with Bob", |r| r.g(a).blips.is_empty());
+}
+
+/// Quick chat, teleporting to a friend, and a summon that takes the friend's consent.
+#[test]
+fn coop_quick_chat_teleport_and_summon() {
+    let d = vimp_client::CoopConfig::default();
+    let (mut rig, a, b) = coop_rig(d, d);
+    rig.clients[b].0.chat("/q 1");
+    rig.until("Ann sees Bob's quick chat", |r| hud_has(r, a, "Bob:") && hud_has(r, a, "Follow me"));
+    rig.clients[a].0.chat("/tp bob");
+    let to = rig.g(a).teleports.last().unwrap().0;
+    assert!(dist(to, [102.0, 300.0, 30.0]) < 0.1, "beside Bob: {to:?}");
+    rig.g(a).walk(to, 0.0, [0.0; 3]);
+    rig.g(b).walk([500.0, 500.0, 30.0], 0.0, [0.0; 3]);
+    rig.run_for(100);
+    rig.clients[a].0.chat("/summon");
+    rig.until("Bob is asked", |r| hud_has(r, b, "wants to bring you"));
+    assert!(rig.g(b).teleports.is_empty(), "nothing happens without consent");
+    rig.clients[b].0.chat("/accept");
+    let to = rig.g(b).teleports.last().unwrap().0;
+    assert!(dist(to, [104.0, 300.0, 30.0]) < 0.1, "beside Ann: {to:?}");
+    rig.until("Ann hears Bob accepted", |r| hud_has(r, a, "Bob accepted"));
+    rig.clients[b].0.chat("/accept");
+    assert_eq!(rig.g(b).teleports.len(), 1, "a summon is used once");
+}
+
+/// `share_props`: a prop Ann has (a trainer's spawn) is found among the game's objects and
+/// shown in Bob's game; the map's own objects and far ones are not.
+#[test]
+fn coop_props_are_shared() {
+    let on = vimp_client::CoopConfig { share_props: true, ..Default::default() };
+    let (mut rig, a, b) = coop_rig(on, vimp_client::CoopConfig::default());
+    let (prop, far) = {
+        let mut g = rig.g(a);
+        g.lists = true;
+        let prop = g.make(EntityKind::Object, 0x5151, [105.0, 200.0, 30.0], 0.0);
+        let far = g.make(EntityKind::Object, 0x5252, [900.0, 200.0, 30.0], 0.0);
+        g.make(EntityKind::Object, 0x5353, [104.0, 200.0, 30.0], 0.0);
+        g.own_props.insert(prop);
+        g.own_props.insert(far);
+        (prop, far)
+    };
+    rig.until("Bob has Ann's prop", |r| r.g(b).of_kind(EntityKind::Object).iter().any(|(_, e)| e.model == 0x5151));
+    rig.run_for(200);
+    let models: Vec<u64> = rig.g(b).of_kind(EntityKind::Object).iter().map(|(_, e)| e.model).collect();
+    assert_eq!(models, vec![0x5151], "only Ann's near prop");
+    assert!(rig.c(a).entity_refs().iter().any(|(_, o, g)| *g == Some(prop) && *o == rig.c(a).me()), "owned by Ann");
+    assert!(!rig.c(a).entity_refs().iter().any(|(_, _, g)| *g == Some(far)));
+}
+
+/// Story co-op: Ann's mission and objective reach Bob (the objective as a map blip), and a
+/// cutscene is skipped in each game once more than half the players voted.
+#[test]
+fn coop_story_status_and_skip_vote() {
+    let on = vimp_client::CoopConfig { story: true, ..Default::default() };
+    let (mut rig, a, b) = coop_rig(on, on);
+    rig.g(a).mission = Some((0xABC, 2, Some([300.0, 0.0, 30.0])));
+    rig.until("Bob sees Ann's mission", |r| hud_has(r, b, "Ann: mission 00000abc, stage 2"));
+    rig.until("and her objective on his map", |r| r.g(b).blips.iter().any(|x| x.2 == Some([300.0, 0.0, 30.0])));
+    rig.g(a).mission = Some((0xABC, 3, None));
+    rig.until("the objective blip goes", |r| r.g(b).blips.is_empty());
+    rig.g(a).cutscene = Some(7);
+    rig.g(b).cutscene = Some(7);
+    rig.run_for(100);
+    rig.clients[a].0.chat("/skip");
+    rig.run_for(300);
+    assert_eq!((rig.g(a).skips, rig.g(b).skips), (0, 0), "one of two is not more than half");
+    rig.clients[b].0.chat("/skip");
+    rig.until("both skip", |r| r.g(a).skips == 1 && r.g(b).skips == 1);
 }

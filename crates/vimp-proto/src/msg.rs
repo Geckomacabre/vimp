@@ -9,11 +9,12 @@
 //!    entities; the client starts its client scripts. A wrong hash is a `Reject`.
 
 use crate::codec::{DecodeError, Reader, Result, Writer};
+use crate::coop::CoopMsg;
 use crate::vehicle::{VehicleDetail, read_details, write_details};
 
 macro_rules! protocol_version {
     () => {
-        9
+        10
     };
 }
 /// Bumped on every incompatible change; Hello carries it and the server refuses others.
@@ -40,6 +41,10 @@ pub mod flags {
     pub const AIMING: u16 = 128;
     /// Fired this sample (the shots themselves go as `Shot` messages).
     pub const SHOOTING: u16 = 256;
+    /// Crouched (sent with `stance_sync = 1`).
+    pub const CROUCHING: u16 = 512;
+    /// Down: ragdolling or falling over (sent with `stance_sync = 1`); cleared once up again.
+    pub const RAGDOLL: u16 = 1024;
 }
 
 /// [`EntityState::flags`].
@@ -394,6 +399,8 @@ pub enum ClientMsg {
     /// This player's look: its ped model and the appearance items it wears (clothing, hair),
     /// each a key `item | variant << 32`, in the game's order (at most [`MAX_LOOK_ITEMS`]).
     Look { model: u64, items: Vec<u64> },
+    /// A co-op message for one player (`to`) or everyone else (`to` = [`SERVER_ID`]).
+    Coop { to: u16, msg: CoopMsg },
     /// Vehicles this client owns: their detail (colours, damage, lock, health...), about twice
     /// a second each (see [`crate::vehicle`]).
     VehicleDetails(Vec<(u32, VehicleDetail)>),
@@ -442,6 +449,8 @@ pub enum ServerMsg {
     World { source: u16, state: Option<WorldState>, transition: f32, forced: bool },
     /// Another player's look (as [`ClientMsg::Look`]): shown on its replica when the model matches.
     Look { player: u16, model: u64, items: Vec<u64> },
+    /// A co-op message from player `from` (as [`ClientMsg::Coop`]).
+    Coop { from: u16, msg: CoopMsg },
     /// Vehicles' details from their owner (as [`ClientMsg::VehicleDetails`]); the last one is
     /// kept for players who see the vehicle later.
     VehicleDetails(Vec<(u32, VehicleDetail)>),
@@ -558,6 +567,10 @@ impl ClientMsg {
                 w.u8(17);
                 write_details(&mut w, d);
             }
+            ClientMsg::Coop { to, msg } => {
+                w.u8(18).u16(*to);
+                msg.write(&mut w);
+            }
         }
         w.into_inner()
     }
@@ -593,6 +606,7 @@ impl ClientMsg {
                 ClientMsg::Look { model, items }
             }
             17 => ClientMsg::VehicleDetails(read_details(&mut r)?),
+            18 => ClientMsg::Coop { to: r.u16()?, msg: CoopMsg::read(&mut r)? },
             t => return Err(DecodeError::BadTag("client message", u64::from(t))),
         };
         r.finish()?;
@@ -697,6 +711,10 @@ impl ServerMsg {
                 w.u8(22);
                 write_details(&mut w, d);
             }
+            ServerMsg::Coop { from, msg } => {
+                w.u8(23).u16(*from);
+                msg.write(&mut w);
+            }
         }
         w.into_inner()
     }
@@ -768,6 +786,7 @@ impl ServerMsg {
                 ServerMsg::Look { player, model, items }
             }
             22 => ServerMsg::VehicleDetails(read_details(&mut r)?),
+            23 => ServerMsg::Coop { from: r.u16()?, msg: CoopMsg::read(&mut r)? },
             t => return Err(DecodeError::BadTag("server message", u64::from(t))),
         };
         r.finish()?;

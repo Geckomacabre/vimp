@@ -152,6 +152,8 @@ pub struct LarpGame {
     pub combat: bool,
     /// `friendly_fire = 1`: replica peds can be hurt (not invincible, no proofs).
     pub friendly_fire: bool,
+    /// `stance_sync = 1`: the local player's crouch and falls are read (and copies made to follow).
+    pub stance: bool,
     /// What each entity vimp made is (vehicles explode rather than lose health).
     kinds: HashMap<GameRef, EntityKind>,
     /// The local ped's ammo for its weapon: a drop is a shot (IS_PED_SHOOTING fallback).
@@ -161,7 +163,7 @@ pub struct LarpGame {
     /// Larp lists entities (`world_get_all`): false once it said it cannot.
     lists: bool,
     /// Per kind (peds, vehicles): the buffer a listing is made into, sized from the last count.
-    list_cap: [usize; 2],
+    list_cap: [usize; 3],
     /// Appearance: replicas being dressed; the worn list last read (checked against the game);
     /// reading turned off (a list not shaped as expected, or the last run stopped while reading);
     /// the marker file kept while the first read runs.
@@ -188,8 +190,9 @@ pub struct LarpGame {
     density_told: bool,
 }
 
-/// Natives for the dresser (a borrow of LarpGame's table).
-struct LookCtx<'a>(&'a mut Natives);
+/// Natives for the dresser (a borrow of LarpGame's table); `check`: a replica's worn list may be
+/// read back (the local player's has been read fine this session).
+struct LookCtx<'a>(&'a mut Natives, bool);
 
 impl LookNatives for LookCtx<'_> {
     fn native(&mut self, name: &'static str, args: &[u64]) -> Option<[u64; 4]> {
@@ -197,6 +200,13 @@ impl LookNatives for LookCtx<'_> {
     }
     fn ped_exists(&mut self, ped: GameRef) -> bool {
         self.0.call("DOES_ENTITY_EXIST", &[ped[0], ped[1]]).is_some_and(|r| r[0] & 0xFF != 0)
+    }
+    fn worn(&mut self, ped: GameRef) -> Option<Vec<u64>> {
+        if !self.1 {
+            return None;
+        }
+        let arr = self.0.call("_0x21657BA953693A3B", &[ped[0], ped[1]])?[0];
+        parse_worn(arr, &mut guarded_read).ok().map(|w| w.iter().map(|w| w.key).collect())
     }
 }
 
@@ -241,11 +251,12 @@ impl LarpGame {
             started: Instant::now(),
             combat: true,
             friendly_fire: true,
+            stance: false,
             kinds: HashMap::new(),
             last_ammo: None,
             cam_degrees: None,
             lists: true,
-            list_cap: [256, 768],
+            list_cap: [256, 768, 1024],
             dresser: Dresser::default(),
             worn_checked: None,
             worn_off: false,
@@ -578,7 +589,8 @@ impl LarpGame {
         self.pump_entities();
         let may_start = !matches!(self.spawns.front().map(|s| &s.job), Some(Job::Running { .. }));
         if self.dresser.busy() {
-            self.dresser.pump(&mut LookCtx(&mut self.n), may_start);
+            let check = self.worn_checked.is_some() && !self.worn_off;
+            self.dresser.pump(&mut LookCtx(&mut self.n, check), may_start);
         }
         self.pump_gives();
     }
@@ -827,7 +839,7 @@ impl LarpGame {
 
     /// Lets go of every request (vimp unloading).
     pub fn cancel_spawns(&mut self) {
-        self.dresser.cancel(&mut LookCtx(&mut self.n));
+        self.dresser.cancel(&mut LookCtx(&mut self.n, false));
         for s in self.spawns.drain(..) {
             if let Job::Running { pin, .. } = s.job {
                 Self::unpin(pin);
@@ -877,6 +889,15 @@ impl Game for LarpGame {
         }
         if self.flag("IS_ENTITY_DEAD", ped) {
             fl |= flags::DEAD;
+        }
+        if self.stance {
+            // Down from the fall until the ragdoll ends; crouched (IS_PED_DUCKING: its name is a
+            // guess from the table, not yet seen in a game).
+            if self.flag("IS_PED_RAGDOLL", ped) || self.flag("IS_PED_FALLING_OVER", ped) {
+                fl |= flags::RAGDOLL;
+            } else if self.flag("IS_PED_DUCKING", ped) {
+                fl |= flags::CROUCHING;
+            }
         }
         let mut vehicle = None;
         let in_vehicle = self.n.call("IS_PED_IN_ANY_VEHICLE", &[ped[0], ped[1], 0, 0, 0]).is_some_and(|r| r[0] & 0xFF != 0);
@@ -996,6 +1017,31 @@ impl Game for LarpGame {
     /// the game's scripts passes 1).
     fn ped_jump(&mut self, ped: GameRef) {
         self.n.call("TASK_JUMP", &[ped[0], ped[1], 0]);
+    }
+
+    /// Down: SET_PED_CAN_RAGDOLL(ped, 1) (a copy is made with ragdoll off), then
+    /// TASK_KNOCKED_OUT(ped, -1, 1): down until told otherwise (the duration in ms, -1 open,
+    /// as the title's scripts pass it). Up: _TASK_KNOCKED_OUT_SET_DURATION(ped, 0), then
+    /// CLEAR_PED_TASKS(ped, 1, 0) and ragdoll off again.
+    fn ped_down(&mut self, ped: GameRef, down: bool) {
+        if down {
+            self.n.call("SET_PED_CAN_RAGDOLL", &[ped[0], ped[1], 1]);
+            self.n.call("TASK_KNOCKED_OUT", &[ped[0], ped[1], (-1i64) as u64, 1]);
+        } else {
+            self.n.call("_TASK_KNOCKED_OUT_SET_DURATION", &[ped[0], ped[1], 0]);
+            self.n.call("CLEAR_PED_TASKS", &[ped[0], ped[1], 1, 0]);
+            self.n.call("SET_PED_CAN_RAGDOLL", &[ped[0], ped[1], 0]);
+        }
+    }
+
+    /// Crouch: TASK_DUCK(ped, -1) (open-ended, as the title's scripts pass it); stand: CLEAR_PED_TASKS
+    /// (the walk tasks take over again).
+    fn ped_crouch(&mut self, ped: GameRef, on: bool) {
+        if on {
+            self.n.call("TASK_DUCK", &[ped[0], ped[1], (-1i64) as u64]);
+        } else {
+            self.n.call("CLEAR_PED_TASKS", &[ped[0], ped[1], 1, 0]);
+        }
     }
 
     fn ped_face(&mut self, ped: GameRef, heading: f32) {
@@ -1269,14 +1315,19 @@ impl Game for LarpGame {
         let k = match kind {
             EntityKind::Ped => ffi::SHVI_ENTITY_PED,
             EntityKind::Vehicle => ffi::SHVI_ENTITY_VEHICLE,
-            EntityKind::Object => return None,
+            // Only listed for `share_props` (thousands, each a new script reference).
+            EntityKind::Object => ffi::SHVI_ENTITY_OBJECT,
         };
         if !self.lists {
             return None;
         }
         // One walk of the pool into a buffer sized from the last count (a count first, then the
         // listing, walked it twice); again, bigger, only when it has grown past the buffer.
-        let i = usize::from(kind == EntityKind::Vehicle);
+        let i = match kind {
+            EntityKind::Ped => 0,
+            EntityKind::Vehicle => 1,
+            EntityKind::Object => 2,
+        };
         let mut refs = vec![[0u64; 2]; self.list_cap[i]];
         let mut n = ffi::world_get_all(k, &mut refs);
         if n >= 0 && n as usize > refs.len() {
@@ -1382,6 +1433,12 @@ impl Game for LarpGame {
             out.push(NearVehicle { entity: e, model, pos, driven });
         }
         out
+    }
+
+    /// GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS(v), then IS_VEHICLE_SEAT_FREE(v, seat) from seat 0.
+    fn free_seat(&mut self, v: GameRef) -> Option<i8> {
+        let max = self.n.call("GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS", &[v[0], v[1]])?[0] as u32 as i32;
+        (0..max.clamp(0, 15) as i8).find(|&seat| self.n.call("IS_VEHICLE_SEAT_FREE", &[v[0], v[1], i64::from(seat) as u64]).is_some_and(|r| r[0] & 0xFF != 0))
     }
 
     /// SET_ENTITY_AS_MISSION_ENTITY(v, 1, 1), as for vimp's own spawns, unless a script holds it
@@ -1639,6 +1696,49 @@ impl Game for LarpGame {
         self.n.call("CLEAR_WEATHER_TYPE_PERSIST", &[]);
         self.n.call("CLEAR_OVERRIDE_WEATHER", &[]);
         self.n.call("_SET_WEATHER_TYPE_FROZEN", &[0]);
+    }
+
+    /// GET_PLAYER_WANTED_LEVEL(player ped).
+    fn wanted_level(&mut self) -> Option<u8> {
+        let ped = self.ped()?;
+        let r = self.n.call("GET_PLAYER_WANTED_LEVEL", &[ped[0], ped[1]])?;
+        Some((r[0] as u32).min(255) as u8)
+    }
+
+    /// CLEAR_PLAYER_WANTED_LEVEL(player ped).
+    fn clear_wanted(&mut self) {
+        if let Some(ped) = self.ped() {
+            self.n.call("CLEAR_PLAYER_WANTED_LEVEL", &[ped[0], ped[1]]);
+        }
+    }
+
+    /// BLIP_ADD_FOR_ENTITY(style, entity, 0xEA2BE367, 0, 0, 0, 1), with the style and arguments
+    /// the title's scripts give an entity blip.
+    fn blip_entity(&mut self, e: GameRef) -> Option<GameRef> {
+        let r = self.n.call("BLIP_ADD_FOR_ENTITY", &[0xFFFF_FFFF_811F_9939, e[0], e[1], 0xFFFF_FFFF_EA2B_E367, 0, 0, 0, 1])?;
+        (r[0] as u32 != 0).then_some([r[0], 0])
+    }
+
+    /// BLIP_ADD_FOR_COORDS(style 0x1857A152, xy, z), the scripts' destination blip.
+    fn blip_coords(&mut self, p: [f32; 3]) -> Option<GameRef> {
+        let r = self.n.call("BLIP_ADD_FOR_COORDS", &[0x1857_A152, pack_xy(p[0], p[1]), f2c(p[2])])?;
+        (r[0] as u32 != 0).then_some([r[0], 0])
+    }
+
+    /// REMOVE_BLIP(&blip).
+    fn remove_blip(&mut self, blip: GameRef) {
+        let mut cell = [blip[0], 0u64];
+        let p = cell.as_mut_ptr() as u64;
+        self.n.call("REMOVE_BLIP", &[p]);
+    }
+
+    /// A listed object near `at` that is a mission entity (a script's or a trainer's spawn, not
+    /// the map's), not one vimp made, not attached to anything (a weapon, a phone) and alive.
+    fn is_own_prop_near(&mut self, e: GameRef, at: [f32; 3], radius: f32) -> bool {
+        if self.kinds.contains_key(&e) || !self.flag("DOES_ENTITY_EXIST", e) || !self.coords(e).is_some_and(|c| dist3(c, at) <= radius) {
+            return false;
+        }
+        self.flag("IS_ENTITY_A_MISSION_ENTITY", e) && !self.flag("IS_ENTITY_ATTACHED", e) && !self.flag("IS_ENTITY_DEAD", e)
     }
 
     fn teleport_local(&mut self, pos: [f32; 3], heading: f32) {

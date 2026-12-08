@@ -23,6 +23,10 @@ pub struct StubEntity {
     pub task: Option<([f32; 3], f32)>,
     pub tasks: u32,
     pub jumps: u32,
+    /// Stance: knocked down (`ped_down`), how often, and crouched (`ped_crouch`).
+    pub down: bool,
+    pub downs: u32,
+    pub crouched: bool,
     /// Vehicle smoothing: velocity/rotation steers.
     pub steers: u32,
     /// Combat: health (dead at 0 or less), who last hurt it, the weapon in hand, shots replayed
@@ -64,6 +68,10 @@ pub struct StubGame {
     pub player: Option<GameRef>,
     pub local: PlayerState,
     pub local_vehicle: Option<GameRef>,
+    /// The local player's seat in `local_vehicle` (-1 the driver's, the default).
+    pub local_seat: Option<i8>,
+    /// Passenger seats a vehicle has (`free_seat`; 3 if not set).
+    pub passenger_seats: HashMap<GameRef, i8>,
     pub menu: Option<String>,
     pub hud: Option<String>,
     pub holding: bool,
@@ -94,6 +102,17 @@ pub struct StubGame {
     pub world_released: u32,
     /// Vehicles of this game taken to stand for another player's (`adopt_vehicle`).
     pub adopted: Vec<GameRef>,
+    /// Co-op: the local wanted level (None unreadable), times it was cleared, blips (entity or
+    /// position) live, the mission status, the cutscene playing and skips, props this game says
+    /// are the local player's, and the objects it lists.
+    pub wanted: Option<u8>,
+    pub wanted_clears: u32,
+    pub blips: Vec<(GameRef, Option<GameRef>, Option<[f32; 3]>)>,
+    next_blip: u64,
+    pub mission: Option<(u32, u16, Option<[f32; 3]>)>,
+    pub cutscene: Option<u32>,
+    pub skips: u32,
+    pub own_props: std::collections::HashSet<GameRef>,
     /// Vehicles made undamageable (`guard_replica`).
     pub guarded: std::collections::HashSet<GameRef>,
 }
@@ -123,6 +142,9 @@ impl StubGame {
                 task: None,
                 tasks: 0,
                 jumps: 0,
+                down: false,
+                downs: 0,
+                crouched: false,
                 steers: 0,
                 health: 200,
                 damager: None,
@@ -209,7 +231,8 @@ impl StubGame {
 impl Game for StubGame {
     fn local_player(&mut self) -> Option<LocalPlayer> {
         let ped = self.player?;
-        let vehicle = self.local_vehicle.and_then(|v| self.entities.get(&v).map(|e| LocalVehicle { entity: v, model: e.model, seat: -1 }));
+        let seat = self.local_seat.unwrap_or(-1);
+        let vehicle = self.local_vehicle.and_then(|v| self.entities.get(&v).map(|e| LocalVehicle { entity: v, model: e.model, seat }));
         Some(LocalPlayer { ped, state: self.local, vehicle })
     }
     fn spawn(&mut self, kind: EntityKind, model: u64, pos: [f32; 3], heading: f32) -> Ticket {
@@ -263,6 +286,17 @@ impl Game for StubGame {
     fn ped_jump(&mut self, ped: GameRef) {
         if let Some(e) = self.entities.get_mut(&ped) {
             e.jumps += 1;
+        }
+    }
+    fn ped_down(&mut self, ped: GameRef, down: bool) {
+        if let Some(e) = self.entities.get_mut(&ped) {
+            e.down = down;
+            e.downs += u32::from(down);
+        }
+    }
+    fn ped_crouch(&mut self, ped: GameRef, on: bool) {
+        if let Some(e) = self.entities.get_mut(&ped) {
+            e.crouched = on;
         }
     }
     fn ped_face(&mut self, ped: GameRef, heading: f32) {
@@ -552,6 +586,48 @@ impl Game for StubGame {
     }
     fn vehicle_driver(&mut self, vehicle: GameRef) -> Option<GameRef> {
         self.entities.iter().find(|(_, e)| e.vehicle == Some((vehicle, -1))).map(|(r, _)| *r)
+    }
+    fn wanted_level(&mut self) -> Option<u8> {
+        self.wanted
+    }
+    fn clear_wanted(&mut self) {
+        if self.wanted.is_some() {
+            self.wanted = Some(0);
+        }
+        self.wanted_clears += 1;
+    }
+    fn blip_entity(&mut self, entity: GameRef) -> Option<GameRef> {
+        self.next_blip += 1;
+        let b = [0xB000 + self.next_blip, 0];
+        self.blips.push((b, Some(entity), None));
+        Some(b)
+    }
+    fn blip_coords(&mut self, pos: [f32; 3]) -> Option<GameRef> {
+        self.next_blip += 1;
+        let b = [0xB000 + self.next_blip, 0];
+        self.blips.push((b, None, Some(pos)));
+        Some(b)
+    }
+    fn remove_blip(&mut self, blip: GameRef) {
+        self.blips.retain(|b| b.0 != blip);
+    }
+    fn mission_status(&mut self) -> Option<(u32, u16, Option<[f32; 3]>)> {
+        self.mission
+    }
+    fn cutscene(&mut self) -> Option<u32> {
+        self.cutscene
+    }
+    fn skip_cutscene(&mut self) {
+        self.skips += 1;
+        self.cutscene = None;
+    }
+    fn is_own_prop_near(&mut self, e: GameRef, at: [f32; 3], radius: f32) -> bool {
+        self.own_props.contains(&e) && self.entities.get(&e).is_some_and(|x| ((x.pos[0] - at[0]).powi(2) + (x.pos[1] - at[1]).powi(2) + (x.pos[2] - at[2]).powi(2)).sqrt() <= radius)
+    }
+    fn free_seat(&mut self, vehicle: GameRef) -> Option<i8> {
+        let n = self.passenger_seats.get(&vehicle).copied().unwrap_or(3);
+        let local = (self.local_vehicle == Some(vehicle)).then(|| self.local_seat.unwrap_or(-1));
+        (0..n).find(|&s| local != Some(s) && !self.entities.values().any(|e| e.vehicle == Some((vehicle, s))))
     }
     fn clock(&mut self) -> Option<(u8, u8, u8)> {
         self.clock
