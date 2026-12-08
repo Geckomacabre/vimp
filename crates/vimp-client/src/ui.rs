@@ -397,9 +397,9 @@ impl Ui {
             }
             Mode::Coop { index } => {
                 p.row('T', &[(1, "#5db6e5", "CO-OP"), (30, "t", &format!("{} / {}", index + 1, COOP_ITEMS.len()))]);
-                for (i, (label, cmd)) in COOP_ITEMS.iter().enumerate() {
+                for (i, (label, _)) in COOP_ITEMS.iter().enumerate() {
                     let band = if i == *index { 'S' } else { 'P' };
-                    p.row(band, &[(1, "t", label), (22, "v", &format!("/{cmd}"))]);
+                    p.row(band, &[(1, "t", label)]);
                 }
                 p.rule();
                 p.row('P', &[(1, "d", "Up/Down, Enter, Esc")]);

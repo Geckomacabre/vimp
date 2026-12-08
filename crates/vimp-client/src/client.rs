@@ -649,7 +649,7 @@ impl Client {
             UiAction::Disconnect => self.disconnect("left"),
             UiAction::Chat(text) => self.chat(text),
             UiAction::Command(cmd) => {
-                let line = format!("/{cmd}");
+                let line = format!("/vimp {cmd}");
                 self.chat(&line);
             }
             // Host / StopHosting are the embedder's (vimp.asi starts the server).
@@ -666,10 +666,16 @@ impl Client {
             return;
         }
         if let Some(cmd) = text.strip_prefix('/') {
-            if self.builtin(cmd) {
+            // `/vimp <command>` is always vimp's own; otherwise a client resource's command of
+            // that name goes first, then vimp's, then the server's.
+            if let Some(own) = cmd.strip_prefix("vimp ") {
+                if !self.builtin(own) {
+                    let now = self.now_ms();
+                    self.ui.add_chat("vimp", "vimp commands: board, tp, summon, accept, deny, q, skip", 0x9FD8FF, now);
+                }
                 return;
             }
-            if self.scripts.command(&self.world, cmd) {
+            if self.scripts.command(&self.world, cmd) || self.builtin(cmd) {
                 return;
             }
             self.send(Channel::Reliable, &ClientMsg::Command { line: cmd.to_string() });
@@ -678,7 +684,9 @@ impl Client {
         }
     }
 
-    /// vimp's own commands (the co-op menu runs them too); false: not one of them.
+    /// vimp's own commands (the co-op menu runs them as `/vimp <command>`); false: not one of them.
+    /// A server resource with a command of the same name is reached as `/<name>` only when vimp
+    /// does not have it, so vimp's are kept few: board, tp, summon, accept, deny, q, skip.
     fn builtin(&mut self, line: &str) -> bool {
         let mut words = line.split_whitespace();
         let Some(cmd) = words.next() else { return false };

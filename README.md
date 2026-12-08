@@ -66,6 +66,7 @@ What was **seen in a real two-player game** is kept apart from what is only writ
 | `/tp [name]`, `/summon [name]` | Teleport next to a player, or ask them to come to you (nearest when no name) |
 | `/accept`, `/deny` | Answer a summon (30 s) |
 | `/skip` | Vote to skip the cutscene (story co-op) |
+| `/vimp <command>` | Always vimp's own command (a server resource's command of the same name otherwise goes first only if it is a client resource's) |
 | `/q 1`..`/q 8` | Quick chat: Follow me, Wait here, Get in, Need help!, On my way, Go go go, Nice!, Thanks |
 | **F5** | VI Menu |
 

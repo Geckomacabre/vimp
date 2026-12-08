@@ -63,6 +63,8 @@ const BODY_SETTLE: Duration = Duration::from_millis(750);
 /// items are missing, up to this many passes in all (and only while a pass helps).
 const CHECK_AFTER: Duration = Duration::from_millis(1500);
 const MAX_PASSES: u32 = 4;
+/// A dressing that cannot be checked is done once more this long after the first.
+const BLIND_AGAIN: Duration = Duration::from_millis(2500);
 /// Larp's script_call answers that mean it will never work this session: no look wrappers
 /// (UNSUPPORTED), arguments it refuses (INVALID), no Larp at all.
 const LARP_UNSUPPORTED: i32 = -2;
@@ -409,6 +411,14 @@ impl Dresser {
         }
         let n = w.wanted.len();
         let Some(worn) = g.worn(w.ped) else {
+            // Cannot be checked: dressed once more, blind (a copy made a moment before can take
+            // the first dressing before its body is ready), then left.
+            if w.pass == 1 {
+                let mut again = Waiting::new(w.ped, w.items, Instant::now() + BLIND_AGAIN);
+                again.pass = 2;
+                self.queue.push_back(again);
+                return;
+            }
             if !self.told_unchecked {
                 self.told_unchecked = true;
                 ffi::log(&format!("vimp: dressed a player's ped: {n} items put on, not checked (its worn list cannot be read)"));
@@ -756,8 +766,8 @@ mod tests {
         let mut d = Dresser::default();
         d.push([1, 2], &[SHIRT]);
         run(&mut d, &mut f, 50);
-        assert!(!d.busy() && !d.off, "a worn list that cannot be read: dressed once, not checked");
-        assert_eq!(f.wrappers, 2);
+        assert!(!d.busy() && !d.off, "a worn list that cannot be read: dressed twice, not checked");
+        assert_eq!(f.wrappers, 4);
     }
 
     #[test]
