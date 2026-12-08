@@ -1335,3 +1335,24 @@ fn coop_props_are_shared() {
     assert!(rig.c(a).entity_refs().iter().any(|(_, o, g)| *g == Some(prop) && *o == rig.c(a).me()), "owned by Ann");
     assert!(!rig.c(a).entity_refs().iter().any(|(_, _, g)| *g == Some(far)));
 }
+
+/// Story co-op: Ann's mission and objective reach Bob (the objective as a map blip), and a
+/// cutscene is skipped in each game once more than half the players voted.
+#[test]
+fn coop_story_status_and_skip_vote() {
+    let on = vimp_client::CoopConfig { story: true, ..Default::default() };
+    let (mut rig, a, b) = coop_rig(on, on);
+    rig.g(a).mission = Some((0xABC, 2, Some([300.0, 0.0, 30.0])));
+    rig.until("Bob sees Ann's mission", |r| hud_has(r, b, "Ann: mission 00000abc, stage 2"));
+    rig.until("and her objective on his map", |r| r.g(b).blips.iter().any(|x| x.2 == Some([300.0, 0.0, 30.0])));
+    rig.g(a).mission = Some((0xABC, 3, None));
+    rig.until("the objective blip goes", |r| r.g(b).blips.is_empty());
+    rig.g(a).cutscene = Some(7);
+    rig.g(b).cutscene = Some(7);
+    rig.run_for(100);
+    rig.clients[a].0.chat("/skip");
+    rig.run_for(300);
+    assert_eq!((rig.g(a).skips, rig.g(b).skips), (0, 0), "one of two is not more than half");
+    rig.clients[b].0.chat("/skip");
+    rig.until("both skip", |r| r.g(a).skips == 1 && r.g(b).skips == 1);
+}

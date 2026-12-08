@@ -39,6 +39,7 @@ What was **seen in a real two-player game** is kept apart from what is only writ
 | 🧪 | Shared wanted level: everyone's stars are shown; when a friend loses the police, so do you | New, **off by default** (`shared_wanted = 1`); raising a friend's level to yours is not possible yet (no usable native) |
 | 📝 | Quick chat (8 lines), teleport to a friend, summon a friend (they must accept) | In the code, not yet confirmed (F7 > Co-op, or `/q`, `/tp`, `/summon`, `/accept`, `/deny`) |
 | 🧪 | Shared props: props you spawn show up for everyone | New, **off by default** (`share_props = 1`: vimp looks through the game's objects for ones you spawned near you); VI Menu's prop spawner can also hand its props to vimp directly once it calls `vimp_network_entity(lo, hi, 1)` |
+| ❌ | Story co-op: the host's mission, stage and objective marker shown to the others, a cutscene skip vote (more than half skips it in every game) | The sync, the objective blip and the vote are in the code, **off by default** (`story_coop = 1`), but this build has no way yet to read the active mission, the objective or a playing cutscene, or to skip one: they need new larp support. Damage to mission enemies is not shared (the guest's game has no mission enemies) |
 | 🧪 | Falls and crouch: a copy falls when its player falls, gets up when they do, crouches with them | New, **off by default** (`stance_sync = 1` on both PCs); crouch is read with a native not yet seen working; no prone |
 | 🧪 | Shared NPCs and traffic | Didn't work; reworked in release y, **off by default** (`shared_population = 1` on both PCs) |
 | 📝 | Damage and deaths beyond explosions, aiming poses | In the code, not yet confirmed |
@@ -64,6 +65,7 @@ What was **seen in a real two-player game** is kept apart from what is only writ
 | `/board` | Get in a free seat of the nearest friend's car (within 15 m) |
 | `/tp [name]`, `/summon [name]` | Teleport next to a player, or ask them to come to you (nearest when no name) |
 | `/accept`, `/deny` | Answer a summon (30 s) |
+| `/skip` | Vote to skip the cutscene (story co-op) |
 | `/q 1`..`/q 8` | Quick chat: Follow me, Wait here, Get in, Need help!, On my way, Go go go, Nice!, Thanks |
 | **F5** | VI Menu |
 
@@ -261,6 +263,7 @@ Every key can also be set by an environment variable `VIMP_<KEY>` (`VIMP_NAME`, 
 | `world_sync` | 1 | Follow the server's time and weather |
 | `compass`, `friend_blips` | 1, 0 | Show the others' distance, direction and wanted stars; put a map blip on them (testing) |
 | `shared_wanted` | 0 | Lose the police when a friend does (testing) |
+| `story_coop` | 0 | Send your mission, stage and objective, show the others', count cutscene skip votes (`/skip`); waiting on larp support |
 | `share_props` | 0 | Share the props you spawn (mission-entity objects within 60 m that vimp did not make, not attached); testing |
 
 </details>
