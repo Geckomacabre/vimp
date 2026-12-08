@@ -127,10 +127,10 @@ fn two_players_meet_drive_and_leave() {
     {
         let g = rig.g(b);
         let e = &g.entities[&ped];
-        // remote_motion = tasks (the default): walk tasks at the sender's gait (5 m/s: run),
-        // a few a second rather than a placement every frame.
+        // remote_motion = tasks (the default): walk tasks at the sender's gait (5 m/s: run, a
+        // sprint while it catches up), a few a second rather than a placement every frame.
         assert!(e.tasks >= 2, "walk tasks: {e:?}");
-        assert_eq!(e.task.map(|t| t.1), Some(vimp_client::motion::RUN), "{e:?}");
+        assert!(matches!(e.task.map(|t| t.1), Some(b) if b == vimp_client::motion::RUN || b == vimp_client::motion::SPRINT), "{e:?}");
         assert!((e.heading - 1.0).abs() < 0.01);
     }
 

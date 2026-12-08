@@ -147,6 +147,9 @@ struct Foot {
     placed: bool,
     next_task_ms: u64,
     moving: bool,
+    /// The gait it was last tasked at, and since when it is off by more than `ped_snap` (stuck).
+    blend: Option<f32>,
+    off_since: Option<u64>,
     was_jumping: bool,
     jump_until_ms: u64,
 }
@@ -1511,17 +1514,18 @@ impl Client {
                         }
                     }
                     if r.seated.is_none() && !dead {
-                        let err = g.entity_pos(entity).map_or(f32::MAX, |p| dist(p, target.pos));
-                        let snapped = !r.foot.placed || err > if mc.remote_motion == RemoteMotion::Tasks { mc.ped_snap } else { snap };
-                        self.net_stats.players.entry(id).or_default().placed(err, snapped);
-                        match mc.remote_motion {
+                        let cur = g.entity_pos(entity);
+                        let err = cur.map_or(f32::MAX, |p| dist(p, target.pos));
+                        let snapped = match mc.remote_motion {
                             RemoteMotion::Place => {
                                 let snap_now = !r.foot.placed || err > snap;
                                 g.drive_ped(entity, &target, snap_now);
                                 r.foot.placed = true;
+                                snap_now
                             }
-                            RemoteMotion::Tasks => drive_on_foot(&mut *g, &mc, &mut r.foot, entity, &target, err, now_ms),
-                        }
+                            RemoteMotion::Tasks => drive_on_foot(&mut *g, &mc, &mut r.foot, entity, &target, cur, now_ms),
+                        };
+                        self.net_stats.players.entry(id).or_default().placed(err, snapped);
                     }
                     if cc.combat && !dead {
                         if target.weapon != r.weapon {
@@ -1754,9 +1758,12 @@ impl Client {
                             continue;
                         }
                         let ps = PlayerState { time_ms: target.time_ms, pos: target.pos, heading: target.rot[2], vel: target.vel, ..Default::default() };
-                        let err = g.entity_pos(entity).map_or(f32::MAX, |p| dist(p, target.pos));
+                        let cur = g.entity_pos(entity);
+                        let err = cur.map_or(f32::MAX, |p| dist(p, target.pos));
                         match mc.remote_motion {
-                            RemoteMotion::Tasks => drive_on_foot(&mut *g, &mc, &mut e.foot, entity, &ps, err, now_ms),
+                            RemoteMotion::Tasks => {
+                                drive_on_foot(&mut *g, &mc, &mut e.foot, entity, &ps, cur, now_ms);
+                            }
                             RemoteMotion::Place => g.drive_entity(entity, &target, !e.placed || err > 8.0),
                         }
                         e.placed = true;
@@ -2200,37 +2207,49 @@ fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
 }
 
 /// `remote_motion = tasks`: a remote player on foot, moved by the game's locomotion. Re-tasked
-/// every `task_interval_ms` (and at once on starting or stopping) toward a point a little ahead
-/// of where it should be, at the sender's gait; jumps replayed; teleported only when far off.
+/// every `task_interval_ms` (and at once on starting, stopping or changing gait) toward a point a
+/// little ahead of where it should be, at the sender's gait, a gait faster while it trails and
+/// slower while ahead ([`motion::foot_plan`]); jumps replayed. Teleported only when far off: to
+/// the side, ahead, behind by more than its speed allows, or stuck. Whether it was teleported.
 #[allow(clippy::too_many_arguments)]
-fn drive_on_foot(g: &mut dyn Game, mc: &MotionConfig, r: &mut Foot, ped: GameRef, t: &PlayerState, err: f32, now_ms: u64) {
+fn drive_on_foot(g: &mut dyn Game, mc: &MotionConfig, r: &mut Foot, ped: GameRef, t: &PlayerState, cur: Option<[f32; 3]>, now_ms: u64) -> bool {
     let jumping = t.has(flags::JUMPING);
     let jump_edge = mc.jumps && jumping && !r.was_jumping;
     r.was_jumping = jumping;
     let in_jump = now_ms < r.jump_until_ms;
+    let plan = cur.map(|c| motion::foot_plan(mc, t, c));
+    let err = cur.map_or(f32::MAX, |c| dist(c, t.pos));
+    if err > mc.ped_snap {
+        r.off_since.get_or_insert(now_ms);
+    } else {
+        r.off_since = None;
+    }
+    let stuck = r.off_since.is_some_and(|s| now_ms.saturating_sub(s) > motion::FOOT_STUCK_MS);
     // A jump in the air may stray further before it counts as lost.
-    let limit = if in_jump { mc.ped_snap * 2.0 } else { mc.ped_snap };
-    if !r.placed || err > limit {
+    let lost = if in_jump { err > mc.ped_snap * 2.0 } else { plan.is_none_or(|p| p.snap) || stuck };
+    if !r.placed || lost {
         g.place_ped(ped, t);
         r.placed = true;
         r.moving = false;
+        r.blend = None;
+        r.off_since = None;
         r.next_task_ms = 0;
         r.jump_until_ms = 0;
-        return;
+        return true;
     }
     if jump_edge {
         g.ped_jump(ped);
         r.jump_until_ms = now_ms + JUMP_PLAY_MS;
         r.next_task_ms = 0;
-        return;
+        return false;
     }
     if in_jump {
-        return;
+        return false;
     }
-    let blend = motion::gait(mc, t);
+    let blend = plan.and_then(|p| p.blend);
     let moving = blend.is_some();
-    if moving == r.moving && now_ms < r.next_task_ms {
-        return;
+    if moving == r.moving && blend == r.blend && now_ms < r.next_task_ms {
+        return false;
     }
     r.next_task_ms = now_ms + mc.task_interval_ms.max(1);
     match blend {
@@ -2240,6 +2259,8 @@ fn drive_on_foot(g: &mut dyn Game, mc: &MotionConfig, r: &mut Foot, ped: GameRef
         None => g.ped_face(ped, t.heading),
     }
     r.moving = moving;
+    r.blend = blend;
+    false
 }
 
 /// `vehicle_motion = place` (default): a vehicle someone else drives is put where its owner's

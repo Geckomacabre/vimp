@@ -122,6 +122,56 @@ pub fn ped_goal(cfg: &MotionConfig, s: &PlayerState) -> [f32; 3] {
     [s.pos[0] + s.vel[0] * cfg.lookahead_s, s.pos[1] + s.vel[1] * cfg.lookahead_s, s.pos[2]]
 }
 
+/// How far a moving remote ped may fall behind along its path, in seconds of its speed, before
+/// it is teleported (on top of `ped_snap`). A running ped trails by 1-3 m (the delay, the game's
+/// own acceleration): a flat 3 m teleported runners every second or so (2026-12-08).
+pub const FOOT_SLACK_S: f32 = 0.6;
+/// The most a moving ped may trail before it is teleported (m).
+pub const FOOT_SLACK_MAX: f32 = 8.0;
+/// Behind (or ahead) by more than this (m) along its path: a gait faster (or slower) to close it.
+pub const FOOT_CATCH_UP: f32 = 1.0;
+/// Off by more than `ped_snap` this long (ms): stuck (a wall, a fence): teleported.
+pub const FOOT_STUCK_MS: u64 = 2000;
+
+/// What a remote ped on foot does this tick: where it should be against where it is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FootPlan {
+    /// How far behind along its path (m; negative ahead) and to the side (m).
+    pub behind: f32,
+    pub side: f32,
+    /// Off by enough to be teleported now.
+    pub snap: bool,
+    /// The gait to move at (None: stand), with catch-up.
+    pub blend: Option<f32>,
+}
+
+/// `t` the state to show, `cur` the ped's position here.
+pub fn foot_plan(cfg: &MotionConfig, t: &PlayerState, cur: [f32; 3]) -> FootPlan {
+    let d = [t.pos[0] - cur[0], t.pos[1] - cur[1]];
+    let speed = horizontal_speed(t.vel);
+    let base = gait(cfg, t);
+    let (behind, side) = if speed > cfg.stop_speed {
+        let dir = [t.vel[0] / speed, t.vel[1] / speed];
+        let along = d[0] * dir[0] + d[1] * dir[1];
+        (along, (d[0] * dir[1] - d[1] * dir[0]).abs())
+    } else {
+        (0.0, d[0].hypot(d[1]))
+    };
+    let err = dist(t.pos, cur);
+    let slack = if base.is_some() && behind > 0.0 { (speed * FOOT_SLACK_S).min(FOOT_SLACK_MAX - cfg.ped_snap).max(0.0) } else { 0.0 };
+    let snap = side > cfg.ped_snap || err > cfg.ped_snap + slack || (t.pos[2] - cur[2]).abs() > cfg.ped_snap;
+    let blend = base.map(|b| {
+        if behind > FOOT_CATCH_UP {
+            (b + 1.0).min(SPRINT)
+        } else if behind < -FOOT_CATCH_UP {
+            (b - 1.0).max(WALK)
+        } else {
+            b
+        }
+    });
+    FootPlan { behind, side, snap, blend }
+}
+
 /// Sender side: a jump from the local player's motion (IS_PED_JUMPING never reads true on this
 /// build). The flag is held for `HOLD_MS` so a lost packet does not lose the jump.
 #[derive(Debug, Clone, Copy, Default)]
@@ -579,6 +629,28 @@ mod tests {
         assert_eq!(RemoteMotion::parse(" Place "), RemoteMotion::Place);
         assert_eq!(RemoteMotion::parse("tasks"), RemoteMotion::Tasks);
         assert_eq!(RemoteMotion::parse(""), RemoteMotion::Tasks);
+    }
+
+    #[test]
+    fn runners_trailing_along_their_path_catch_up_instead_of_teleporting() {
+        let cfg = MotionConfig::default();
+        let mut s = ps([5.0, 0.0, 0.0]);
+        s.pos = [10.0, 0.0, 0.0];
+        // 2.9 m behind at a run: a gait up, not teleported (it was at 3 m flat).
+        let p = foot_plan(&cfg, &s, [7.1, 0.0, 0.0]);
+        assert!(!p.snap && (p.behind - 2.9).abs() < 1e-4 && p.blend == Some(SPRINT), "{p:?}");
+        // 5 m behind at 5 m/s is within 3 + 0.6 * 5.
+        assert!(!foot_plan(&cfg, &s, [5.0, 0.0, 0.0]).snap);
+        assert!(foot_plan(&cfg, &s, [3.0, 0.0, 0.0]).snap, "7 m behind");
+        // The same distance to the side or ahead is lost.
+        assert!(foot_plan(&cfg, &s, [10.0, 3.5, 0.0]).snap, "to the side");
+        assert!(foot_plan(&cfg, &s, [13.5, 0.0, 0.0]).snap, "ahead");
+        // Ahead a little: a gait down.
+        assert_eq!(foot_plan(&cfg, &s, [11.5, 0.0, 0.0]).blend, Some(WALK));
+        // Standing: 3 m as before.
+        let still = PlayerState { pos: [10.0, 0.0, 0.0], ..ps([0.0; 3]) };
+        assert!(foot_plan(&cfg, &still, [6.5, 0.0, 0.0]).snap);
+        assert_eq!(foot_plan(&cfg, &still, [9.0, 0.0, 0.0]).blend, None);
     }
 
     #[test]
