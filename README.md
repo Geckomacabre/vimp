@@ -149,7 +149,7 @@ Two larp instances on one PC also work: start one with `VIMP_HOST=1`, the other 
   player; a far owner hands it to a much nearer one. When another player gets into a car your
   game already has (a parked car, the protagonist's own: the same model within 5 m of where it
   was networked, nobody at its wheel), your game uses that car for theirs instead of making a
-  copy on top of it.
+  copy on top of it (new, not yet seen in a two-player game).
 - **Shared NPCs and traffic** (**off by default**, `shared_population = 1` on both PCs; not yet
   seen working, see Status). Of two players within 85 m who both have it on, one game is the
   population host. Its sync area is 85 m around the point halfway between them, where its game
