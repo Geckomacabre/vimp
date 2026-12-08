@@ -583,7 +583,7 @@ fn contains_ci(hay: &[u8], needle: &[u8]) -> bool {
 }
 
 /// A personal path at `i`: `X:\Users\<name>` (not a `{user}`/`<user>` placeholder), a folder on
-/// tools folder such as `X:\Emulators`, or a `\\PC\share` path.
+/// tools folder (an `Emulators` folder at a drive's root), or a UNC path to another PC's share.
 fn personal_path_at(b: &[u8], i: usize) -> Option<usize> {
     let sep = |c: u8| c == b'\\' || c == b'/';
     // X:\Users\name or X:/Users/name (doubled backslashes in source code too)
@@ -931,16 +931,19 @@ mod tests {
         assert!(check("play.bat -Join 1.2.3.4\nendpoint_add_udp \"0.0.0.0:30120\"\n127.0.0.1\n").is_empty());
         assert!(check("\"assemblyVersion\": \"4.11.0.0\"\n# build 1794606036 (1.0.2.1)\n").is_empty());
         assert!(check("example 192.0.2.1 and 203.0.113.5\n").is_empty());
-        assert_eq!(check("join 100.64.1.2:30120 (a tailnet address)\n").len(), 1);
+        // The fixtures below are built at run time, so this file passes its own audit when it
+        // ships in a source zip.
+        let drive = |rest: &str| format!("{}{rest}", "X:");
+        assert_eq!(check(&format!("join {}.64.1.2:30120 (a tailnet address)", 100)).len(), 1);
         assert!(check("lan 192.168.1.20 and 10.0.0.2 in a test\n").is_empty(), "LAN addresses are warnings");
         assert!(check("Series 1.0.2.1 image").is_empty());
-        assert_eq!(check("see X:\\Emulators\\tools\\x.txt").len(), 1);
-        assert_eq!(check("open('X:/Emulators/review/x.json')").len(), 1);
-        assert_eq!(check("C:\\Users\\Ann\\Desktop").len(), 1);
-        assert_eq!(check("\"C:\\\\Users\\\\Ann\\\\.cargo\"").len(), 1);
+        assert_eq!(check(&format!("see {}", drive("\\Emulators\\tools\\x.txt"))).len(), 1);
+        assert_eq!(check(&format!("open('{}')", drive("/Emulators/review/x.json"))).len(), 1);
+        assert_eq!(check(&drive("\\Users\\Ann\\Desktop")).len(), 1);
+        assert_eq!(check(&format!("\"{}\"", drive("\\\\Users\\\\Ann\\\\.cargo"))).len(), 1);
         assert!(check("replace(\"C:\\\\Users\\\\{user}\", \"C:\\\\Users\\\\<user>\") and `C:\\Users\\..`").is_empty());
         assert!(check("a \\\\?\\C:\\long path, \"\\\\n\" escapes, \\\\.\\pipe\\x").is_empty());
-        assert_eq!(check("token in \\\\Desktop-AB12CD\\share\\secrets").len(), 1);
+        assert_eq!(check(&format!("token in {}Desktop-AB12CD\\share\\secrets", "\\\\")).len(), 1);
         assert_eq!(check("made on somepc-77 today").len(), 1);
     }
 }
