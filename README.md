@@ -329,4 +329,4 @@ GPL-3.0-or-later. The default resources are original code shaped like FiveM's cf
 - **[RageCoop](https://github.com/RAGECOOP/RAGECOOP-V)** (MIT): the car detail sync design.
 - **[RDR2 Co-op](https://github.com/BigCheeseThe3st/rdr2-coop)** (GPL-3.0): status-query padding. The query itself follows Quake's and FiveM's `getinfo`.
 - **[VISE](https://github.com/letilav0/VISE)** (MIT): native names for the car switches, from its 1.0.2.1 native table, checked against the game's scripts and code.
-- Thanks to **joetty** ([Menyoo DX12](https://github.com/joeplenty/menyoo-dx12)).
+- [Menyoo DX12](https://github.com/joeplenty/menyoo-dx12)
