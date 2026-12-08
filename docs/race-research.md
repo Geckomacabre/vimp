@@ -1,7 +1,7 @@
 # Race creator: offline research notes (2026-12-07)
 
-Sources: game scripts `(local folder)` (Xbox build b99f876b),
-`(local folder)`, `(local folder)`,
+Sources: game scripts from the game's scripts (Xbox build b99f876b),
+the pack's `shvi\native-names.txt`, VI Menu's `natives*.hpp`,
 `vi_vehicle.hpp`, and the vimp repo. Nothing was run in the game. Every finding comes from reading files.
 
 ## Conventions

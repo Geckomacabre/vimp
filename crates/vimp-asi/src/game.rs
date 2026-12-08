@@ -11,7 +11,7 @@
 //! - Replica vehicles: `vehicle_smoothing = 0` places them like peds; `1` (default) sets only
 //!   velocity and rotation so gravity, collision and suspension keep them on the road.
 //!
-//! Argument layouts below are taken from the title's own scripts ((local folder),
+//! Argument layouts below are taken from the title's own scripts (the game-scripts dump,
 //! studied; `Vm.Native(hash, rva, returns, args...)`), file:line at each call.
 //! - The local player's velocity is taken from its positions (GET_ENTITY_VELOCITY's cell layout
 //!   is not confirmed).
