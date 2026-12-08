@@ -48,6 +48,12 @@ impl Rig {
         self.add_with(ClientConfig { name: name.into(), password: password.into(), ..Default::default() }, pos)
     }
 
+    /// A player with shared population on (it is off by default).
+    fn add_sharing(&mut self, name: &str, pos: [f32; 3]) -> usize {
+        let population = vimp_client::PopulationConfig { enabled: true, ..Default::default() };
+        self.add_with(ClientConfig { name: name.into(), population, ..Default::default() }, pos)
+    }
+
     fn add_with(&mut self, cfg: ClientConfig, pos: [f32; 3]) -> usize {
         let game = Rc::new(RefCell::new(StubGame::new(PLAYER_MODEL, pos)));
         let mut c = Client::new(cfg, game.clone(), Box::new(NoClientScripts));
@@ -621,9 +627,9 @@ fn population_is_shared_by_the_nearest_host() {
     const FAR: u64 = 0x3333;
     const BOBS: u64 = 0x4444;
     let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
-    let a = rig.add("Ann", [100.0, 200.0, 30.0], "");
+    let a = rig.add_sharing("Ann", [100.0, 200.0, 30.0]);
     rig.until("Ann joined", |r| r.c(a).phase == Phase::Ready);
-    let b = rig.add("Bob", [150.0, 200.0, 30.0], "");
+    let b = rig.add_sharing("Bob", [150.0, 200.0, 30.0]);
     rig.until("Bob joined", |r| r.c(b).phase == Phase::Ready);
     let ida = rig.c(a).me();
     let (p1, car, driver) = {
@@ -667,6 +673,29 @@ fn population_is_shared_by_the_nearest_host() {
     rig.until("Bob's car and driver clones are gone", |r| clone_of(r, CAR).is_none() && clone_of(r, DRIVER).is_none());
 }
 
+/// Shared population is off by default, and takes both: Ann has it on, Bob does not. Ann's game
+/// shares nothing (nobody to share with), Bob's keeps its own ambient ped and makes its population.
+#[test]
+fn population_takes_both_players_to_share() {
+    const PED: u64 = 0x1111;
+    const BOBS: u64 = 0x4444;
+    let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
+    let a = rig.add_sharing("Ann", [100.0, 200.0, 30.0]);
+    rig.until("Ann joined", |r| r.c(a).phase == Phase::Ready);
+    let b = rig.add("Bob", [150.0, 200.0, 30.0], "");
+    rig.until("Bob joined", |r| r.c(b).phase == Phase::Ready);
+    rig.g(a).make_ambient(EntityKind::Ped, PED, [155.0, 205.0, 30.0]);
+    let bobs = rig.g(b).make_ambient(EntityKind::Ped, BOBS, [152.0, 202.0, 30.0]);
+    rig.until("each sees the other", |r| !r.c(a).remote_peds().is_empty() && !r.c(b).remote_peds().is_empty());
+    rig.run_for(1500);
+    assert_eq!(rig.c(a).role, vimp_client::Role::Solo);
+    assert_eq!(rig.c(b).role, vimp_client::Role::Solo);
+    assert!(rig.g(b).entities.values().all(|e| e.model != PED), "no copy of Ann's ambient ped");
+    assert!(rig.g(b).entities.contains_key(&bobs), "Bob keeps his own");
+    assert_eq!(rig.g(b).suppressed, 0, "Bob's game makes its population");
+    assert!(rig.c(a).entity_refs().is_empty() && rig.c(b).entity_refs().is_empty(), "nothing networked");
+}
+
 /// Population found by listing (Larp's `world_get_all`), not by sampling: both games list their
 /// entities, so neither probes; Bob still gets Ann's ped, car and driver, the far ped stays Ann's
 /// alone, and Bob's own ambient ped goes.
@@ -677,10 +706,10 @@ fn population_is_found_by_listing_when_the_game_lists() {
     const FAR: u64 = 0x3333;
     const BOBS: u64 = 0x4444;
     let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
-    let a = rig.add("Ann", [100.0, 200.0, 30.0], "");
+    let a = rig.add_sharing("Ann", [100.0, 200.0, 30.0]);
     rig.g(a).lists = true;
     rig.until("Ann joined", |r| r.c(a).phase == Phase::Ready);
-    let b = rig.add("Bob", [150.0, 200.0, 30.0], "");
+    let b = rig.add_sharing("Bob", [150.0, 200.0, 30.0]);
     rig.g(b).lists = true;
     rig.until("Bob joined", |r| r.c(b).phase == Phase::Ready);
     {

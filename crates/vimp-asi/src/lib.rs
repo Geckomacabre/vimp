@@ -396,15 +396,17 @@ fn combat_config(ini: &Ini) -> CombatConfig {
     }
 }
 
-/// Population settings from vimp.ini (missing keys: the defaults, on).
+/// Population settings from vimp.ini. Off unless `shared_population = 1`: an older vimp.ini says
+/// `population = 1` (that key is no longer read), and its `population_radius/peds/vehicles` were
+/// for the earlier design, so the shared area has keys of its own.
 fn population_config(ini: &Ini) -> PopulationConfig {
     let d = PopulationConfig::default();
     let on = |k: &str, def: bool| if ini.get(k).is_empty() { def } else { ini.flag(k) };
     PopulationConfig {
-        enabled: on("population", d.enabled),
-        radius: ini.num("population_radius", d.radius).clamp(20.0, 400.0),
-        max_peds: ini.num("population_peds", d.max_peds).clamp(0, 96),
-        max_vehicles: ini.num("population_vehicles", d.max_vehicles).clamp(0, 96),
+        enabled: on("shared_population", d.enabled),
+        radius: ini.num("shared_population_radius", d.radius).clamp(20.0, 200.0),
+        max_peds: ini.num("shared_population_peds", d.max_peds).clamp(0, 32),
+        max_vehicles: ini.num("shared_population_vehicles", d.max_vehicles).clamp(0, 32),
         cleanup: on("population_cleanup", d.cleanup),
         priority: ini.num("population_priority", d.priority),
         cull_range: ini.num("cull_range", d.cull_range).clamp(0.0, 5000.0),
@@ -450,12 +452,19 @@ mod tests {
         let d = PopulationConfig::default();
         assert_eq!(population_config(&Ini::parse(ini::TEMPLATE)), d);
         assert_eq!(population_config(&Ini::parse("")), d);
-        let p = population_config(&Ini::parse("population = 0
-population_priority = 0
-population_peds = 5
+        assert!(!d.enabled, "off by default");
+        // An older vimp.ini: population = 1 and its old sizes no longer turn it on or size it.
+        assert_eq!(population_config(&Ini::parse("population = 1
+population_radius = 110
+population_peds = 20
+")), d);
+        let p = population_config(&Ini::parse("shared_population = 1
+population_priority = 3
+shared_population_peds = 5
+shared_population_radius = 60
 "));
-        assert!(!p.enabled);
-        assert_eq!((p.priority, p.max_peds), (0, 5));
+        assert!(p.enabled);
+        assert_eq!((p.priority, p.max_peds, p.max_vehicles, p.radius), (3, 5, 12, 60.0));
     }
 
     #[test]

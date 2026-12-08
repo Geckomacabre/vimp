@@ -305,13 +305,15 @@ impl World {
         changes
     }
 
-    /// OneSync-style population hosts: players within `range` of each other see one game's
-    /// ambient peds and traffic. Players are taken by priority (then id); each joins the nearest
-    /// host in range (its current one up to 1.25 x range, so roles do not flap at the edge) or
-    /// becomes a host. A host nobody follows runs its own population, unshared. Changed roles
-    /// are sent (ServerMsg::Population).
+    /// Population hosts: players within `range` of each other see one game's ambient peds and
+    /// traffic. Only players who share population take part (priority 1 or more; 0 is a player
+    /// with it off, who keeps its own and is sent no role). Players are taken by priority (then
+    /// id); each joins the nearest host in range (its current one up to 1.25 x range, so roles do
+    /// not flap at the edge) or becomes a host. A host nobody follows runs its own population,
+    /// unshared. Changed roles are sent (ServerMsg::Population).
     pub fn population_roles(&mut self, range: f32) {
-        let mut players: Vec<(u16, [f32; 3], u8, u16)> = self.active().filter_map(|p| p.state.map(|s| (p.id, s.pos, p.pop_priority, p.pop_host))).collect();
+        let mut players: Vec<(u16, [f32; 3], u8, u16)> =
+            self.active().filter(|p| p.pop_priority > 0).filter_map(|p| p.state.map(|s| (p.id, s.pos, p.pop_priority, p.pop_host))).collect();
         players.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
         let d = |a: [f32; 3], b: [f32; 3]| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
         let mut hosts: Vec<(u16, [f32; 3])> = Vec::new();
@@ -339,6 +341,15 @@ impl World {
             }
         }
         let mut sends = Vec::new();
+        // Those left out (sharing off, no position yet): their own population, unshared.
+        let out: Vec<u16> = self.players.values().filter(|p| !assign.contains_key(&p.id) && (p.pop_host != SERVER_ID || !p.pop_followers.is_empty())).map(|p| p.id).collect();
+        for id in out {
+            if let Some(p) = self.players.get_mut(&id) {
+                p.pop_host = SERVER_ID;
+                p.pop_followers.clear();
+                sends.push((id, ServerMsg::Population { host: SERVER_ID, followers: Vec::new() }));
+            }
+        }
         for (&id, &h) in &assign {
             let f = if h == id { followers.get(&id).cloned().unwrap_or_default() } else { Vec::new() };
             let host = if h == id && f.is_empty() { SERVER_ID } else { h };
@@ -406,11 +417,15 @@ mod tests {
         w.players.get_mut(&2).unwrap().state.as_mut().unwrap().pos = [260.0, 0.0, 0.0];
         w.population_roles(200.0);
         assert_eq!(roles(&w)[..2], [(1, SERVER_ID, vec![]), (2, SERVER_ID, vec![])]);
-        // 1 would rather not host (a slow PC): 2 hosts when they meet again.
-        w.players.get_mut(&1).unwrap().pop_priority = 0;
+        // 2's PC is faster (a higher priority): 2 hosts when they meet again.
+        w.players.get_mut(&2).unwrap().pop_priority = 2;
         w.players.get_mut(&2).unwrap().state.as_mut().unwrap().pos = [50.0, 0.0, 0.0];
         w.population_roles(200.0);
         assert_eq!(roles(&w)[..2], [(1, 2, vec![]), (2, 2, vec![1])]);
+        // 1 turns sharing off (priority 0): left out, both on their own.
+        w.players.get_mut(&1).unwrap().pop_priority = 0;
+        w.population_roles(200.0);
+        assert_eq!(roles(&w)[..2], [(1, SERVER_ID, vec![]), (2, SERVER_ID, vec![])]);
     }
 
     #[test]

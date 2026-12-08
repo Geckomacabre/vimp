@@ -184,6 +184,8 @@ pub struct LarpGame {
     /// The local ped standing on another player's vehicle (a boat's deck): ragdoll off meanwhile.
     steadied: bool,
     steady_told: bool,
+    /// The density natives found or not, logged once (`suppress_population`).
+    density_told: bool,
 }
 
 /// Natives for the dresser (a borrow of LarpGame's table).
@@ -257,6 +259,7 @@ impl LarpGame {
             give_off: false,
             steadied: false,
             steady_told: false,
+            density_told: false,
         }
     }
 
@@ -1310,6 +1313,20 @@ impl Game for LarpGame {
     /// SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME(0), SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_
     /// THIS_FRAME(0) (40, 42 and 12 calls with 0 in the scripts).
     fn suppress_population(&mut self) {
+        if !self.density_told {
+            // Which of them this build has (a missing one is skipped without a word): the first
+            // thing to read when a follower still sees its own traffic.
+            self.density_told = true;
+            let names = [
+                "_SET_AMBIENT_PED_DENSITY_MULTIPLIER_THIS_FRAME",
+                "SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME",
+                "SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME",
+                "SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME",
+                "SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME",
+            ];
+            let found: Vec<String> = names.iter().map(|&n| format!("{n} {}", if self.n.get(n).is_some() { "yes" } else { "MISSING" })).collect();
+            ffi::log(&format!("vimp: population: showing another game's; density natives: {}", found.join(", ")));
+        }
         let zero = f2c(0.0);
         self.n.call("_SET_AMBIENT_PED_DENSITY_MULTIPLIER_THIS_FRAME", &[zero]);
         self.n.call("SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME", &[zero]);

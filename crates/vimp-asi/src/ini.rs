@@ -65,17 +65,20 @@ combat = 1
 friendly_fire = 1
 ; Most of your shots sent a second.
 max_shots_per_s = 20
-; Population sync: players near each other see the same ambient peds and traffic, from one of
-; their games (1), or each their own (0).
-population = 1
-; Who runs it: the highest population_priority near, then the lowest player id. Set 0 on a slow
-; PC so a faster one runs it.
+; Shared NPCs and traffic (testing; off by default): with another player within 85 m who has it
+; on too, one game's ambient peds and cars around the two of you are shown in both games (1), or
+; each game keeps its own (0). Both players need it on.
+shared_population = 0
+; Who runs it: the highest population_priority (1..255), then the lowest player id (usually the
+; one hosting). Give the faster PC a higher number.
 population_priority = 1
-; Ambient peds and cars this near the other players are shared (m), at most this many.
-population_radius = 110
-population_peds = 20
-population_vehicles = 12
-; Showing another player's population: remove your game's own ambient peds and cars near you (1).
+; The shared area around the point halfway between you (m), and at most this many cars (each
+; with its driver) and peds on foot.
+shared_population_radius = 85
+shared_population_vehicles = 12
+shared_population_peds = 12
+; Showing another player's population: remove your game's own ambient peds and cars in the
+; shared area (1).
 population_cleanup = 1
 ; Others' cars, peds and objects further than this are not made in your game (m; 0: all).
 cull_range = 400
