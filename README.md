@@ -30,7 +30,7 @@ What was **seen in a real two-player game** is kept apart from what is only writ
 | ✅ | Others' cars: smooth movement, steering, throttle, brake, handbrake | Seen working |
 | ✅ | Explosions from others' rockets show and hurt you | Seen working |
 | ✅ | Collision with another player's parked bike | Seen working |
-| 🔧 | Clothes on other players | Were naked / missing shoes; fix in release x, not yet seen |
+| 🔧 | Clothes on other players | Were naked / missing shoes; now each copy's clothes are read back and put on again until every item is on (next release), not yet seen |
 | 🔧 | Weapons in other players' hands | Were empty-handed; fix in release w, not yet seen |
 | 🔧 | Standing on another player's moving boat | Knocked you over; fix in release w, the boat can still jerk |
 | 🔧 | Another player's car showing twice | Fix in release y (your game uses the car it already has), not yet seen |
@@ -161,7 +161,11 @@ Two larp instances on one PC also work: start one with `VIMP_HOST=1`, the other 
   visual bullets.
 - **Appearance.** Each client reads its player's worn items every second and sends them when
   they change. A copy is dressed the way the game's scripts dress a ped (an appearance request,
-  each item with a slot, then applied), and again a few seconds later. (Until release w an item
+  each item with a slot, then applied). A moment later the copy's own worn list is read back
+  and compared item by item; anything missing (shoes) and the look is put on again, up to four
+  passes while each one helps, and one log line says how it ended
+  (`dressed a player's ped: 12 of 12 items on (pass 2)`, or which items are still missing). A
+  list that reads back complete does not prove every item is drawn. (Until release w an item
   was skipped when `_0x8822848B713C385E` gave 0 for it; that native knows only items the model
   has loaded, which left a fresh copy naked.)
 - **Time and weather** (FiveM's vSync idea). One source (the host's game, or the server's own

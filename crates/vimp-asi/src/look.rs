@@ -24,6 +24,10 @@
 //!   and 0xFFFFFF06 {ped, req, 0, 0xF80}), VI Menu's cells; each task awaited at +0x28
 //!   (4 s, 8 s at most, as VI Menu)
 //!   _0x8D7FC24751107432(req)                           released on every path
+//!   then, a moment later, the replica's own worn list (`_0x21657BA953693A3B(replica)`, read as
+//!   the local player's) is compared with the keys put on: any item missing (shoes, 2026-12-08)
+//!   and the look is put on again, up to [`MAX_PASSES`] passes while each pass helps; one log
+//!   line says how it ended.
 //!
 //! The finalize and apply natives are async and crash when a plugin calls them directly, hence
 //! the wrappers (Larp 2026-12-06 or later; an older one answers "unsupported": dressing off).
@@ -52,9 +56,13 @@ const CREATE_TRIES: u32 = 100;
 /// many times in all, this long apart.
 const ATTEMPTS: u32 = 3;
 const RETRY_AFTER: Duration = Duration::from_secs(2);
-/// A dressed replica is dressed once more this long after (a ped made a moment before can take
-/// the look before its body is ready and stay bare: the Ghost, 2026-12-08).
-const AGAIN_AFTER: Duration = Duration::from_secs(4);
+/// A new look waits this long before it is put on (a replica made a moment before can take the
+/// look before its body is ready and stay bare).
+const BODY_SETTLE: Duration = Duration::from_millis(750);
+/// A dressed replica's worn list is read back this long after, and the look put on again while
+/// items are missing, up to this many passes in all (and only while a pass helps).
+const CHECK_AFTER: Duration = Duration::from_millis(1500);
+const MAX_PASSES: u32 = 4;
 /// Larp's script_call answers that mean it will never work this session: no look wrappers
 /// (UNSUPPORTED), arguments it refuses (INVALID), no Larp at all.
 const LARP_UNSUPPORTED: i32 = -2;
@@ -184,26 +192,63 @@ struct Job {
     step: Step,
     started: Instant,
     attempts: u32,
-    /// The second pass ([`AGAIN_AFTER`]).
-    again: bool,
+    /// Which pass this is (1: the first dressing; more: put on again after a check found items
+    /// missing) and how many were missing at the last check.
+    pass: u32,
+    missing: usize,
+    /// The keys that have a slot (what the check expects to find on the ped).
+    wanted: Vec<u64>,
 }
 
-/// A look waiting: for whom, the keys, tries so far, not before.
+/// A look waiting: for whom, the keys, tries so far, not before; `check`: the ped is not dressed
+/// but its worn list read back and compared.
 struct Waiting {
     ped: GameRef,
     items: Vec<u64>,
     attempts: u32,
     at: Instant,
-    again: bool,
+    pass: u32,
+    missing: usize,
+    wanted: Vec<u64>,
+    check: bool,
 }
 
-/// What dressing needs from the game (natives by name, a ped's existence): `LarpGame`.
+impl Waiting {
+    fn new(ped: GameRef, items: Vec<u64>, at: Instant) -> Self {
+        Self { ped, items, attempts: 0, at, pass: 1, missing: usize::MAX, wanted: Vec::new(), check: false }
+    }
+}
+
+/// What dressing needs from the game (natives by name, a ped's existence, Larp's look wrappers,
+/// a ped's worn list): `LarpGame`.
 pub trait LookNatives {
     fn native(&mut self, name: &'static str, args: &[u64]) -> Option<[u64; 4]>;
     fn ped_exists(&mut self, ped: GameRef) -> bool;
+    /// One of Larp's wrappers: the task and its pin, or Larp's status.
+    fn wrapper(&mut self, offset: u32, a: &[u64; 13]) -> Result<(u64, u64), i32> {
+        task_call(offset, a)
+    }
+    fn task_done(&mut self, task: u64) -> bool {
+        task_done(task)
+    }
+    fn unpin(&mut self, pin: u64) {
+        unpin(pin)
+    }
+    /// The keys a ped wears now (its worn list, read as the local player's is). None: not
+    /// readable now, or reading is off.
+    fn worn(&mut self, _ped: GameRef) -> Option<Vec<u64>> {
+        None
+    }
 }
 
-/// Replicas to dress, one at a time.
+/// The keys of `wanted` whose item is not in `worn`.
+pub fn missing_keys(wanted: &[u64], worn: &[u64]) -> Vec<u64> {
+    // By item: the game may list an item it put on with another variant.
+    wanted.iter().copied().filter(|k| !worn.iter().any(|w| w & 0xFFFF_FFFF == k & 0xFFFF_FFFF)).collect()
+}
+
+/// Replicas to dress, one at a time; each dressing is checked by reading the replica's worn list
+/// back, and put on again while items are missing and passes help.
 #[derive(Default)]
 pub struct Dresser {
     queue: VecDeque<Waiting>,
@@ -211,6 +256,7 @@ pub struct Dresser {
     /// Off after Larp said it has no look wrappers (or the natives are missing).
     pub off: bool,
     told_left: bool,
+    told_unchecked: bool,
 }
 
 impl Dresser {
@@ -218,8 +264,9 @@ impl Dresser {
         if self.off {
             return;
         }
-        // A newer look for a ped still waiting replaces the older one (and its tries).
-        let w = Waiting { ped, items: items.to_vec(), attempts: 0, at: Instant::now(), again: false };
+        // A newer look for a ped still waiting replaces the older one (and its tries). Not at once:
+        // a replica made a moment ago gets its body first.
+        let w = Waiting::new(ped, items.to_vec(), Instant::now() + BODY_SETTLE);
         match self.queue.iter_mut().find(|q| q.ped == ped) {
             Some(q) => *q = w,
             None => self.queue.push_back(w),
@@ -239,7 +286,10 @@ impl Dresser {
             let now = Instant::now();
             let Some(i) = self.queue.iter().position(|q| q.at <= now) else { return };
             let Some(w) = self.queue.remove(i) else { return };
-            self.job = Some(Job { ped: w.ped, items: w.items, req: None, step: Step::Create { tries: 0 }, started: now, attempts: w.attempts, again: w.again });
+            if w.check {
+                return self.check(g, w);
+            }
+            self.job = Some(Job { ped: w.ped, items: w.items, req: None, step: Step::Create { tries: 0 }, started: now, attempts: w.attempts, pass: w.pass, missing: w.missing, wanted: Vec::new() });
         }
         let Some(mut job) = self.job.take() else { return };
         if job.started.elapsed() > JOB_TIMEOUT {
@@ -271,31 +321,28 @@ impl Dresser {
                     // A replica just made may not have its body yet.
                     return self.fail(g, job, "the game could not read the ped's body");
                 }
-                let mut fit = 0;
                 let mut left = Vec::new();
+                job.wanted.clear();
                 for &key in &job.items {
                     let item = key & 0xFFFF_FFFF;
                     let slot = g.native("_0xDD880D8F2B9452E2", &[item]).map_or(0, |r| r[0] as u32);
                     // No fit test: _0x8822848B713C385E(ped, item) answers only for items the ped's model
-                    // has loaded (a fresh replica: none, so players showed naked; VI Menu's Clothing page
-                    // found 5 of 11171). The key sent already carries the item's variant for the sender's
-                    // model, and the replica is made with that model.
+                    // has loaded (a fresh replica: none, so players showed naked). The key sent
+                    // already carries the item's variant for the sender's model, and the replica is
+                    // made with that model.
                     if slot != 0 {
                         g.native("_0x702229C7017811F7", &[req, key]);
-                        fit += 1;
+                        job.wanted.push(key);
                     } else {
                         left.push(format!("{key:#x} (no slot)"));
                     }
                 }
-                if !job.again {
-                    ffi::log(&format!("vimp: dressing a player's ped: {fit} of {} items put on", job.items.len()));
-                    if !left.is_empty() && !self.told_left {
-                        // Once a session: which items were left off (shoes missing, 2026-12-08).
-                        self.told_left = true;
-                        ffi::log(&format!("vimp: dressing: left off: {}", left.join(", ")));
-                    }
+                if !left.is_empty() && !self.told_left {
+                    // Once a session: which items were left off.
+                    self.told_left = true;
+                    ffi::log(&format!("vimp: dressing: left off: {}", left.join(", ")));
                 }
-                if fit == 0 && !job.items.is_empty() {
+                if job.wanted.is_empty() && !job.items.is_empty() {
                     // Applied empty, the look would strip the ped bare.
                     return self.fail(g, job, "none of its items has a slot");
                 }
@@ -305,17 +352,17 @@ impl Dresser {
                 let mut a = [0u64; 13];
                 a[0] = job.req.unwrap_or(0);
                 a[2] = LOOK_TASK_TYPE;
-                match task_call(LOOK_FINALIZE, &a) {
+                match g.wrapper(LOOK_FINALIZE, &a) {
                     Ok((task, pin)) => Step::FinalizeWait { task, pin, since: Instant::now() },
                     Err(ffi::SCRIPT_NOT_READY) => Step::Finalize,
                     Err(rc) => return self.refused(g, job, rc),
                 }
             }
             Step::FinalizeWait { task, pin, since } => {
-                if !task_done(task) && since.elapsed() < FINALIZE_WAIT {
+                if !g.task_done(task) && since.elapsed() < FINALIZE_WAIT {
                     Step::FinalizeWait { task, pin, since }
                 } else {
-                    unpin(pin);
+                    g.unpin(pin);
                     Step::Apply
                 }
             }
@@ -328,27 +375,60 @@ impl Dresser {
                 a[1] = ped[1];
                 a[2] = job.req.unwrap_or(0);
                 a[4] = LOOK_TASK_TYPE;
-                match task_call(LOOK_APPLY, &a) {
+                match g.wrapper(LOOK_APPLY, &a) {
                     Ok((task, pin)) => Step::ApplyWait { task, pin, since: Instant::now() },
                     Err(ffi::SCRIPT_NOT_READY) => Step::Apply,
                     Err(rc) => return self.refused(g, job, rc),
                 }
             }
             Step::ApplyWait { task, pin, since } => {
-                if !task_done(task) && since.elapsed() < APPLY_WAIT {
+                if !g.task_done(task) && since.elapsed() < APPLY_WAIT {
                     Step::ApplyWait { task, pin, since }
                 } else {
-                    unpin(pin);
-                    let (ped, items, again) = (job.ped, job.items.clone(), job.again);
+                    g.unpin(pin);
+                    let (items, wanted, pass, missing) = (job.items.clone(), job.wanted.clone(), job.pass, job.missing);
                     self.finish(g, job);
-                    if !again && !self.queue.iter().any(|q| q.ped == ped) {
-                        self.queue.push_back(Waiting { ped, items, attempts: 0, at: Instant::now() + AGAIN_AFTER, again: true });
+                    if !self.queue.iter().any(|q| q.ped == ped) {
+                        // Checked a little later, once the game has put the items on.
+                        let mut w = Waiting::new(ped, items, Instant::now() + CHECK_AFTER);
+                        (w.pass, w.missing, w.wanted, w.check) = (pass, missing, wanted, true);
+                        self.queue.push_back(w);
                     }
                     return;
                 }
             }
         };
         self.job = Some(job);
+    }
+
+    /// Reads a dressed replica's worn list back: done when every wanted key is on, else dressed
+    /// again while passes are left and the last one helped. One log line per outcome.
+    fn check(&mut self, g: &mut dyn LookNatives, w: Waiting) {
+        if !g.ped_exists(w.ped) {
+            return;
+        }
+        let n = w.wanted.len();
+        let Some(worn) = g.worn(w.ped) else {
+            if !self.told_unchecked {
+                self.told_unchecked = true;
+                ffi::log(&format!("vimp: dressed a player's ped: {n} items put on, not checked (its worn list cannot be read)"));
+            }
+            return;
+        };
+        let missing = missing_keys(&w.wanted, &worn);
+        if missing.is_empty() {
+            ffi::log(&format!("vimp: dressed a player's ped: {n} of {n} items on (pass {})", w.pass));
+            return;
+        }
+        let progress = missing.len() < w.missing;
+        if w.pass < MAX_PASSES && progress {
+            let mut again = Waiting::new(w.ped, w.items, Instant::now());
+            (again.pass, again.missing) = (w.pass + 1, missing.len());
+            self.queue.push_back(again);
+            return;
+        }
+        let list: Vec<String> = missing.iter().map(|k| format!("{:08x}:{:08x}", k & 0xFFFF_FFFF, k >> 32)).collect();
+        ffi::log(&format!("vimp: dressed a player's ped: {} of {n} items on after {} passes; missing {}", n - missing.len(), w.pass, list.join(", ")));
     }
 
     /// Larp's wrapper said no: off for good if it never will, else tried again.
@@ -363,7 +443,7 @@ impl Dresser {
     /// The job let go; its look tried again a little later, unless tried enough (or a newer look
     /// for that ped is already waiting).
     fn fail(&mut self, g: &mut dyn LookNatives, job: Job, why: &str) {
-        let (ped, attempts) = (job.ped, job.attempts + 1);
+        let (ped, attempts, pass, missing) = (job.ped, job.attempts + 1, job.pass, job.missing);
         let items = job.items.clone();
         self.finish(g, job);
         if self.off || self.queue.iter().any(|q| q.ped == ped) {
@@ -373,7 +453,9 @@ impl Dresser {
             ffi::log(&format!("vimp: a player's clothes could not be put on their ped ({why}); tried {attempts} times"));
             return;
         }
-        self.queue.push_back(Waiting { ped, items, attempts, at: Instant::now() + RETRY_AFTER, again: false });
+        let mut w = Waiting::new(ped, items, Instant::now() + RETRY_AFTER);
+        (w.attempts, w.pass, w.missing) = (attempts, pass, missing);
+        self.queue.push_back(w);
     }
 
     fn turn_off(&mut self, why: &str) {
@@ -387,7 +469,7 @@ impl Dresser {
     /// Lets go of the job: its pin and its request.
     fn finish(&mut self, g: &mut dyn LookNatives, job: Job) {
         match job.step {
-            Step::FinalizeWait { pin, .. } | Step::ApplyWait { pin, .. } => unpin(pin),
+            Step::FinalizeWait { pin, .. } | Step::ApplyWait { pin, .. } => g.unpin(pin),
             _ => {}
         }
         if let Some(req) = job.req {
@@ -491,6 +573,18 @@ mod tests {
         exists: bool,
         /// Body captures that fail before one works.
         capture_fails: u32,
+        /// Larp's look wrappers present (tasks finish at once).
+        larp: bool,
+        /// The replica's worn list as read back, one answer per read (the last one repeats).
+        worn: VecDeque<Option<Vec<u64>>>,
+        wrappers: u32,
+        pins: i32,
+    }
+
+    impl Fake {
+        fn new(req: u64) -> Self {
+            Self { calls: Vec::new(), req, fits: true, exists: true, capture_fails: 0, larp: false, worn: VecDeque::new(), wrappers: 0, pins: 0 }
+        }
     }
 
     impl LookNatives for Fake {
@@ -510,15 +604,55 @@ mod tests {
         fn ped_exists(&mut self, _ped: GameRef) -> bool {
             self.exists
         }
+        fn wrapper(&mut self, _offset: u32, _a: &[u64; 13]) -> Result<(u64, u64), i32> {
+            if !self.larp {
+                return Err(NO_LARP);
+            }
+            self.wrappers += 1;
+            self.pins += 1;
+            Ok((0x1000, 7))
+        }
+        fn task_done(&mut self, _task: u64) -> bool {
+            true
+        }
+        fn unpin(&mut self, pin: u64) {
+            if pin != 0 {
+                self.pins -= 1;
+            }
+        }
+        fn worn(&mut self, _ped: GameRef) -> Option<Vec<u64>> {
+            if self.worn.len() > 1 { self.worn.pop_front().flatten() } else { self.worn.front().cloned().flatten() }
+        }
+    }
+
+    /// Everything waiting is due now.
+    fn due(d: &mut Dresser) {
+        for q in d.queue.iter_mut() {
+            q.at = Instant::now();
+        }
+    }
+
+    /// Pumps until nothing is left (each wait made due), at most `n` times.
+    fn run(d: &mut Dresser, f: &mut Fake, n: u32) {
+        for _ in 0..n {
+            if !d.busy() {
+                return;
+            }
+            due(d);
+            d.pump(f, true);
+        }
     }
 
     #[test]
     fn dressing_without_larp_releases_the_request() {
-        let mut f = Fake { calls: Vec::new(), req: 0x6_0043, fits: true, exists: true, capture_fails: 0 };
+        let mut f = Fake::new(0x6_0043);
         let mut d = Dresser::default();
         d.push([1, 2], &[0x10, 0xDEAD]);
         d.push([1, 2], &[0x10, 0x20]);
         assert_eq!(d.queue.len(), 1, "the newer look replaces the waiting one");
+        d.pump(&mut f, true);
+        assert!(f.calls.is_empty(), "a new look waits for the replica's body");
+        due(&mut d);
         d.pump(&mut f, false);
         assert!(f.calls.is_empty(), "not while a spawn is in flight");
         d.pump(&mut f, true);
@@ -535,9 +669,11 @@ mod tests {
 
     #[test]
     fn items_without_a_slot_are_left_out_and_no_free_request_waits() {
-        let mut f = Fake { calls: Vec::new(), req: 0x1_FFFF, fits: false, exists: true, capture_fails: 0 };
+        let mut f = Fake::new(0x1_FFFF);
+        f.fits = false;
         let mut d = Dresser::default();
         d.push([1, 2], &[0xDEAD]);
+        due(&mut d);
         d.pump(&mut f, true);
         assert!(d.busy(), "no free request: tried again");
         assert!(!f.calls.iter().any(|c| c.0 == "_0x8D7FC24751107432"), "nothing to release");
@@ -553,27 +689,80 @@ mod tests {
 
     #[test]
     fn a_body_not_ready_is_tried_again() {
-        let mut f = Fake { calls: Vec::new(), req: 0x9, fits: true, exists: true, capture_fails: 1 };
+        let mut f = Fake::new(0x9);
+        f.capture_fails = 1;
         let mut d = Dresser::default();
         d.push([1, 2], &[0x10]);
+        due(&mut d);
         d.pump(&mut f, true);
         assert_eq!(f.calls.last().unwrap(), &("_0x8D7FC24751107432", vec![0x9]), "released");
         assert!(d.busy() && !d.off, "waiting to try again");
         d.pump(&mut f, true);
         assert_eq!(f.calls.iter().filter(|c| c.0 == "_0xF3C87E2F9F2FF6B1").count(), 1, "not before RETRY_AFTER");
-        d.queue[0].at = Instant::now();
+        due(&mut d);
         d.pump(&mut f, true);
         assert!(f.calls.iter().any(|c| c.0 == "_0x702229C7017811F7"), "the second try puts the item in");
         // Out of tries: given up, not off.
         d.cancel(&mut f);
         f.capture_fails = 10;
         d.push([1, 2], &[0x10]);
-        for _ in 0..ATTEMPTS {
-            if let Some(q) = d.queue.front_mut() {
-                q.at = Instant::now();
-            }
-            d.pump(&mut f, true);
-        }
+        run(&mut d, &mut f, ATTEMPTS + 2);
         assert!(!d.busy() && !d.off);
+    }
+
+    const SHOES: u64 = 0x0000_0002_5000_0001;
+    const SHIRT: u64 = 0x0000_0001_5000_0002;
+    const HAIR: u64 = 0x0000_0000_5000_0003;
+
+    #[test]
+    fn dressed_again_until_every_item_reads_back() {
+        let mut f = Fake::new(0x5);
+        f.larp = true;
+        // First read back: the shoes did not take; second: everything is on (the shoes listed with
+        // another variant still count).
+        f.worn = VecDeque::from([Some(vec![SHIRT, HAIR]), Some(vec![HAIR, SHIRT, 0x0000_0009_5000_0001])]);
+        let mut d = Dresser::default();
+        d.push([1, 2], &[SHIRT, SHOES, HAIR]);
+        run(&mut d, &mut f, 50);
+        assert!(!d.busy() && !d.off);
+        assert_eq!(f.wrappers, 4, "finalize and apply, twice: dressed again once");
+        assert_eq!(f.pins, 0, "every pin given back");
+        let creates = f.calls.iter().filter(|c| c.0 == "_0xF3C87E2F9F2FF6B1").count();
+        let releases = f.calls.iter().filter(|c| c.0 == "_0x8D7FC24751107432").count();
+        assert_eq!((creates, releases), (2, 2), "each pass's request released");
+    }
+
+    #[test]
+    fn passes_stop_when_they_do_not_help_or_cannot_be_checked() {
+        let mut f = Fake::new(0x5);
+        f.larp = true;
+        f.worn = VecDeque::from([Some(vec![SHIRT])]);
+        let mut d = Dresser::default();
+        d.push([1, 2], &[SHIRT, SHOES, HAIR]);
+        run(&mut d, &mut f, 100);
+        assert!(!d.busy());
+        assert_eq!(f.wrappers, 4, "a second pass that changed nothing is the last");
+
+        let mut f = Fake::new(0x5);
+        f.larp = true;
+        f.worn = VecDeque::from([Some(vec![]), Some(vec![SHIRT]), Some(vec![SHIRT, HAIR]), Some(vec![SHIRT, HAIR])]);
+        let mut d = Dresser::default();
+        d.push([1, 2], &[SHIRT, SHOES, HAIR]);
+        run(&mut d, &mut f, 200);
+        assert_eq!(f.wrappers, 2 * MAX_PASSES, "at most MAX_PASSES passes");
+
+        let mut f = Fake::new(0x5);
+        f.larp = true;
+        let mut d = Dresser::default();
+        d.push([1, 2], &[SHIRT]);
+        run(&mut d, &mut f, 50);
+        assert!(!d.busy() && !d.off, "a worn list that cannot be read: dressed once, not checked");
+        assert_eq!(f.wrappers, 2);
+    }
+
+    #[test]
+    fn missing_is_by_item() {
+        assert_eq!(missing_keys(&[SHIRT, SHOES], &[SHIRT]), vec![SHOES]);
+        assert_eq!(missing_keys(&[SHOES], &[0x0000_0007_5000_0001]), Vec::<u64>::new());
     }
 }

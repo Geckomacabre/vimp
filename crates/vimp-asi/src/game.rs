@@ -188,8 +188,9 @@ pub struct LarpGame {
     density_told: bool,
 }
 
-/// Natives for the dresser (a borrow of LarpGame's table).
-struct LookCtx<'a>(&'a mut Natives);
+/// Natives for the dresser (a borrow of LarpGame's table); `check`: a replica's worn list may be
+/// read back (the local player's has been read fine this session).
+struct LookCtx<'a>(&'a mut Natives, bool);
 
 impl LookNatives for LookCtx<'_> {
     fn native(&mut self, name: &'static str, args: &[u64]) -> Option<[u64; 4]> {
@@ -197,6 +198,13 @@ impl LookNatives for LookCtx<'_> {
     }
     fn ped_exists(&mut self, ped: GameRef) -> bool {
         self.0.call("DOES_ENTITY_EXIST", &[ped[0], ped[1]]).is_some_and(|r| r[0] & 0xFF != 0)
+    }
+    fn worn(&mut self, ped: GameRef) -> Option<Vec<u64>> {
+        if !self.1 {
+            return None;
+        }
+        let arr = self.0.call("_0x21657BA953693A3B", &[ped[0], ped[1]])?[0];
+        parse_worn(arr, &mut guarded_read).ok().map(|w| w.iter().map(|w| w.key).collect())
     }
 }
 
@@ -578,7 +586,8 @@ impl LarpGame {
         self.pump_entities();
         let may_start = !matches!(self.spawns.front().map(|s| &s.job), Some(Job::Running { .. }));
         if self.dresser.busy() {
-            self.dresser.pump(&mut LookCtx(&mut self.n), may_start);
+            let check = self.worn_checked.is_some() && !self.worn_off;
+            self.dresser.pump(&mut LookCtx(&mut self.n, check), may_start);
         }
         self.pump_gives();
     }
@@ -827,7 +836,7 @@ impl LarpGame {
 
     /// Lets go of every request (vimp unloading).
     pub fn cancel_spawns(&mut self) {
-        self.dresser.cancel(&mut LookCtx(&mut self.n));
+        self.dresser.cancel(&mut LookCtx(&mut self.n, false));
         for s in self.spawns.drain(..) {
             if let Job::Running { pin, .. } = s.job {
                 Self::unpin(pin);
