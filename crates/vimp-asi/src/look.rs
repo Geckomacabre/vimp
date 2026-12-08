@@ -52,6 +52,9 @@ const CREATE_TRIES: u32 = 100;
 /// many times in all, this long apart.
 const ATTEMPTS: u32 = 3;
 const RETRY_AFTER: Duration = Duration::from_secs(2);
+/// A dressed replica is dressed once more this long after (a ped made a moment before can take
+/// the look before its body is ready and stay bare: the Ghost, 2026-12-08).
+const AGAIN_AFTER: Duration = Duration::from_secs(4);
 /// Larp's script_call answers that mean it will never work this session: no look wrappers
 /// (UNSUPPORTED), arguments it refuses (INVALID), no Larp at all.
 const LARP_UNSUPPORTED: i32 = -2;
@@ -181,6 +184,8 @@ struct Job {
     step: Step,
     started: Instant,
     attempts: u32,
+    /// The second pass ([`AGAIN_AFTER`]).
+    again: bool,
 }
 
 /// A look waiting: for whom, the keys, tries so far, not before.
@@ -189,6 +194,7 @@ struct Waiting {
     items: Vec<u64>,
     attempts: u32,
     at: Instant,
+    again: bool,
 }
 
 /// What dressing needs from the game (natives by name, a ped's existence): `LarpGame`.
@@ -212,7 +218,7 @@ impl Dresser {
             return;
         }
         // A newer look for a ped still waiting replaces the older one (and its tries).
-        let w = Waiting { ped, items: items.to_vec(), attempts: 0, at: Instant::now() };
+        let w = Waiting { ped, items: items.to_vec(), attempts: 0, at: Instant::now(), again: false };
         match self.queue.iter_mut().find(|q| q.ped == ped) {
             Some(q) => *q = w,
             None => self.queue.push_back(w),
@@ -232,7 +238,7 @@ impl Dresser {
             let now = Instant::now();
             let Some(i) = self.queue.iter().position(|q| q.at <= now) else { return };
             let Some(w) = self.queue.remove(i) else { return };
-            self.job = Some(Job { ped: w.ped, items: w.items, req: None, step: Step::Create { tries: 0 }, started: now, attempts: w.attempts });
+            self.job = Some(Job { ped: w.ped, items: w.items, req: None, step: Step::Create { tries: 0 }, started: now, attempts: w.attempts, again: w.again });
         }
         let Some(mut job) = self.job.take() else { return };
         if job.started.elapsed() > JOB_TIMEOUT {
@@ -264,13 +270,22 @@ impl Dresser {
                     // A replica just made may not have its body yet.
                     return self.fail(g, job, "the game could not read the ped's body");
                 }
+                let mut fit = 0;
                 for &key in &job.items {
                     let item = key & 0xFFFF_FFFF;
                     let slot = g.native("_0xDD880D8F2B9452E2", &[item]).map_or(0, |r| r[0] as u32);
                     let fits = g.native("_0x8822848B713C385E", &[ped[0], ped[1], item]).is_some_and(|r| r[0] & 0xFF != 0);
                     if slot != 0 && fits {
                         g.native("_0x702229C7017811F7", &[req, key]);
+                        fit += 1;
                     }
+                }
+                if !job.again {
+                    ffi::log(&format!("vimp: dressing a player's ped: {fit} of {} items fit its body", job.items.len()));
+                }
+                if fit == 0 && !job.items.is_empty() {
+                    // Applied empty, the look would strip the ped bare.
+                    return self.fail(g, job, "none of its items fit its body yet");
                 }
                 Step::Finalize
             }
@@ -312,7 +327,12 @@ impl Dresser {
                     Step::ApplyWait { task, pin, since }
                 } else {
                     unpin(pin);
-                    return self.finish(g, job);
+                    let (ped, items, again) = (job.ped, job.items.clone(), job.again);
+                    self.finish(g, job);
+                    if !again && !self.queue.iter().any(|q| q.ped == ped) {
+                        self.queue.push_back(Waiting { ped, items, attempts: 0, at: Instant::now() + AGAIN_AFTER, again: true });
+                    }
+                    return;
                 }
             }
         };
@@ -341,7 +361,7 @@ impl Dresser {
             ffi::log(&format!("vimp: a player's clothes could not be put on their ped ({why}); tried {attempts} times"));
             return;
         }
-        self.queue.push_back(Waiting { ped, items, attempts, at: Instant::now() + RETRY_AFTER });
+        self.queue.push_back(Waiting { ped, items, attempts, at: Instant::now() + RETRY_AFTER, again: false });
     }
 
     fn turn_off(&mut self, why: &str) {
