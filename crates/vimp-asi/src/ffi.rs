@@ -135,6 +135,7 @@ pub const SHVI_E_UNSUPPORTED: i32 = -4;
 /// `SHVI_ENTITY_PED` / `SHVI_ENTITY_VEHICLE`.
 pub const SHVI_ENTITY_PED: u32 = 0;
 pub const SHVI_ENTITY_VEHICLE: u32 = 1;
+pub const SHVI_ENTITY_OBJECT: u32 = 2;
 
 /// `world_get_all(kind, out, out.len())` (ABI 1.2): fills up to `out.len()` references to the live
 /// entities of `kind` and returns how many live (may be more), or a negative `SHVI_E_*` status.

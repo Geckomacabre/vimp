@@ -96,6 +96,18 @@ appearance_interval_ms = 1000
 ; windows, open and broken doors, burst tyres and body/engine health as their owner's game does
 ; (1), or as made (0).
 vehicle_details = 1
+; Co-op. compass: the others' name, distance, direction and wanted level above the chat (1).
+; friend_blips: a map blip on each other player (testing: 0). shared_wanted: when another
+; player who was wanted loses the police, your wanted level is cleared too (testing: 0).
+; share_props: props you spawn (a trainer's prop spawner) are shown to everyone (testing, it
+; looks through the game's objects every few seconds: 0). story_coop: your mission, stage and
+; objective are sent, the others' shown, cutscene skip votes counted (testing: 0; this build
+; cannot read missions or cutscenes yet).
+compass = 1
+friend_blips = 0
+shared_wanted = 0
+share_props = 0
+story_coop = 0
 ";
 
 #[derive(Debug, Clone, Default)]

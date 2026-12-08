@@ -1099,7 +1099,7 @@ fn vehicle_details_reach_replicas_and_late_joiners() {
 fn old_protocol_is_refused_clearly() {
     use vimp_net::{Channel, Event};
     use vimp_proto::{ClientMsg, PROTOCOL_VERSION, ServerMsg};
-    assert_eq!(PROTOCOL_VERSION, 9);
+    assert_eq!(PROTOCOL_VERSION, 10);
     let mut rig = Rig::new(Box::new(OneResource { data: Vec::new(), lie: false }), ServerConfig::default());
     let mut old = vimp_net::Host::client("127.0.0.1:0".parse().unwrap()).unwrap();
     let conn = old.connect(rig.server.local_addr(), Instant::now());
@@ -1125,7 +1125,7 @@ fn old_protocol_is_refused_clearly() {
     }
     assert!(said, "connected");
     match answers.first() {
-        Some(Ok(ServerMsg::Reject { reason })) => assert!(reason.contains("protocol 8") && reason.contains("(9)"), "{reason}"),
+        Some(Ok(ServerMsg::Reject { reason })) => assert!(reason.contains("protocol 8") && reason.contains("(10)"), "{reason}"),
         other => panic!("expected a Reject, got {other:?}"),
     }
     assert!(rig.server.take_log().iter().all(|l| !l.contains("joined: Old")));
@@ -1250,4 +1250,64 @@ fn falls_and_crouch_follow_with_stance_sync() {
     rig.g(a).local.flags &= !vimp_proto::flags::CROUCHING;
     rig.until("standing", |r| !r.g(b).entities[&pb].crouched);
     assert_eq!(rig.g(c).entities[&pc].downs, 0, "Cy has stance_sync off: his copy never goes down");
+}
+
+fn coop_rig(a_cfg: vimp_client::CoopConfig, b_cfg: vimp_client::CoopConfig) -> (Rig, usize, usize) {
+    let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
+    let a = rig.add_with(ClientConfig { name: "Ann".into(), coop: a_cfg, ..Default::default() }, [100.0, 200.0, 30.0]);
+    let b = rig.add_with(ClientConfig { name: "Bob".into(), coop: b_cfg, ..Default::default() }, [100.0, 300.0, 30.0]);
+    rig.until("both joined", |r| r.c(a).phase == Phase::Ready && r.c(b).phase == Phase::Ready);
+    rig.until("each has the other's ped", |r| !r.c(a).remote_peds().is_empty() && !r.c(b).remote_peds().is_empty());
+    (rig, a, b)
+}
+
+fn hud_has(rig: &Rig, i: usize, text: &str) -> bool {
+    rig.g(i).hud.as_deref().is_some_and(|h| h.contains(text))
+}
+
+/// Wanted levels are sent and shown in the compass; with `shared_wanted`, when the other player
+/// loses the police so do you. Friend blips follow the other player's copy.
+#[test]
+fn coop_wanted_compass_and_blips() {
+    let on = vimp_client::CoopConfig { shared_wanted: true, friend_blips: true, ..Default::default() };
+    let (mut rig, a, b) = coop_rig(on, vimp_client::CoopConfig::default());
+    rig.until("Ann's compass shows Bob 100 m north", |r| hud_has(r, a, "Bob  100 m N"));
+    let (_, bob) = rig.c(a).remote_peds()[0];
+    rig.until("a blip on Bob's copy", |r| r.g(a).blips.iter().any(|x| x.1 == Some(bob)));
+    assert!(rig.g(b).blips.is_empty(), "friend_blips is off for Bob");
+    rig.g(a).wanted = Some(2);
+    rig.g(b).wanted = Some(0);
+    rig.run_for(100);
+    rig.g(b).wanted = Some(3);
+    rig.until("Ann sees Bob's three stars", |r| hud_has(r, a, "Bob  100 m N  ***"));
+    assert!(hud_has(&rig, a, "Bob is wanted (3 stars)"));
+    rig.g(b).wanted = Some(0);
+    rig.until("Ann's wanted level cleared with Bob's", |r| r.g(a).wanted_clears == 1);
+    assert_eq!(rig.g(b).wanted_clears, 0);
+    rig.clients[b].0.disconnect("bye");
+    rig.until("the blip goes with Bob", |r| r.g(a).blips.is_empty());
+}
+
+/// Quick chat, teleporting to a friend, and a summon that takes the friend's consent.
+#[test]
+fn coop_quick_chat_teleport_and_summon() {
+    let d = vimp_client::CoopConfig::default();
+    let (mut rig, a, b) = coop_rig(d, d);
+    rig.clients[b].0.chat("/q 1");
+    rig.until("Ann sees Bob's quick chat", |r| hud_has(r, a, "Bob:") && hud_has(r, a, "Follow me"));
+    rig.clients[a].0.chat("/tp bob");
+    let to = rig.g(a).teleports.last().unwrap().0;
+    assert!(dist(to, [102.0, 300.0, 30.0]) < 0.1, "beside Bob: {to:?}");
+    rig.g(a).walk(to, 0.0, [0.0; 3]);
+    rig.g(b).walk([500.0, 500.0, 30.0], 0.0, [0.0; 3]);
+    rig.run_for(100);
+    rig.clients[a].0.chat("/summon");
+    rig.until("Bob is asked", |r| hud_has(r, b, "wants to bring you"));
+    assert!(rig.g(b).teleports.is_empty(), "nothing happens without consent");
+    rig.clients[b].0.chat("/accept");
+    let to = rig.g(b).teleports.last().unwrap().0;
+    assert!(dist(to, [104.0, 300.0, 30.0]) < 0.1, "beside Ann: {to:?}");
+    rig.until("Ann hears Bob accepted", |r| hud_has(r, a, "Bob accepted"));
+    rig.clients[b].0.chat("/accept");
+    assert_eq!(rig.g(b).teleports.len(), 1, "a summon is used once");
 }

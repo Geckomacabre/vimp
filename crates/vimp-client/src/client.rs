@@ -12,11 +12,12 @@ use std::time::Instant;
 use vimp_net::{Channel, ConnId, Event, Host};
 use vimp_proto::joincode::{JoinTarget, parse_join};
 use vimp_proto::{
-    BagId, ClientMsg, EntityKind, EntityState, FileInfo, PROTOCOL_VERSION, PlayerState, ResourceInfo, SERVER_ID, ServerMsg,
-    Value, VehicleDetail, Victim, entity_flags, file_hash, flags, manifest_hash, vehicle_flags,
+    BagId, ClientMsg, CoopMsg, EntityKind, EntityState, FileInfo, PROTOCOL_VERSION, PlayerState, QUICK_CHAT, ResourceInfo, SERVER_ID,
+    ServerMsg, Value, VehicleDetail, Victim, entity_flags, file_hash, flags, manifest_hash, vehicle_flags,
 };
 
 use crate::combat::{self, CombatConfig, HealthTrack};
+use crate::coop::{self as co, CoopConfig, CoopState};
 use crate::population::{self, PopulationConfig, Role};
 
 use crate::game::{Game, GameRef, SpawnStatus, Ticket, valid};
@@ -97,6 +98,8 @@ pub struct ClientConfig {
     pub appearance: AppearanceConfig,
     /// Vehicles' switches and details: colours, damage, lock, health (vimp.ini: vehicle_details).
     pub vehicles: VehicleConfig,
+    /// Co-op: compass, blips, shared wanted level, shared props, story co-op (vimp.ini).
+    pub coop: CoopConfig,
 }
 
 impl Default for ClientConfig {
@@ -116,6 +119,7 @@ impl Default for ClientConfig {
             world: WorldConfig::default(),
             appearance: AppearanceConfig::default(),
             vehicles: VehicleConfig::default(),
+            coop: CoopConfig::default(),
         }
     }
 }
@@ -362,6 +366,8 @@ pub struct Client {
     pub sync: WorldClient,
     /// Appearance: our look as last sent.
     looks: LookSender,
+    /// Co-op state (wanted levels, summons, votes, blips, props being looked through).
+    coop: CoopState,
 }
 
 impl Client {
@@ -422,6 +428,7 @@ impl Client {
             next_net_report_ms: 0,
             sync: WorldClient::new(),
             looks: LookSender::default(),
+            coop: CoopState::default(),
         }
     }
 
@@ -613,6 +620,7 @@ impl Client {
             self.sync.reset(&mut *g);
         }
         self.looks.reset();
+        self.coop_reset();
         self.pop_known.clear();
         self.pop_pending.clear();
         self.pop_live.clear();
@@ -676,6 +684,12 @@ impl Client {
         let Some(cmd) = words.next() else { return false };
         let reply = match cmd.to_ascii_lowercase().as_str() {
             "board" => self.board(),
+            "tp" => self.teleport_to(words.next()),
+            "summon" => self.summon(words.next()),
+            "accept" => self.answer_summon(words.next(), true),
+            "deny" => self.answer_summon(words.next(), false),
+            "q" => self.quick_chat(words.next()),
+            "skip" => self.skip_vote(),
             _ => return false,
         };
         let now = self.now_ms();
@@ -715,6 +729,288 @@ impl Client {
         format!("getting in {name}'s car (seat {seat})")
     }
 
+    // ---- co-op (see `crate::coop`)
+
+    fn coop_send(&mut self, to: u16, msg: CoopMsg) {
+        self.send(Channel::Reliable, &ClientMsg::Coop { to, msg });
+    }
+
+    fn player_name(&self, id: u16) -> String {
+        self.world.borrow().players.get(&id).map_or_else(|| format!("player {id}"), |p| p.name.clone())
+    }
+
+    /// Another player by id or name (whole, then a part, case ignored); none given: the nearest.
+    /// Their id, name and position.
+    fn find_player(&self, arg: Option<&str>) -> Option<(u16, String, [f32; 3])> {
+        let w = self.world.borrow();
+        let me = w.me;
+        let here = w.local.map(|l| l.state.pos).unwrap_or_default();
+        let mut c: Vec<(u16, String, [f32; 3])> =
+            w.players.iter().filter(|(id, _)| **id != me).filter_map(|(id, p)| p.state.map(|s| (*id, p.name.clone(), s.pos))).collect();
+        match arg {
+            Some(a) => {
+                let l = a.to_lowercase();
+                let exact = c.iter().position(|(id, n, _)| id.to_string() == a || n.to_lowercase() == l);
+                let i = exact.or_else(|| c.iter().position(|(_, n, _)| n.to_lowercase().contains(&l)))?;
+                Some(c.swap_remove(i))
+            }
+            None => {
+                c.sort_by(|x, y| dist(x.2, here).total_cmp(&dist(y.2, here)));
+                c.into_iter().next()
+            }
+        }
+    }
+
+    /// A new session: blips taken off the map, everything forgotten.
+    fn coop_reset(&mut self) {
+        let mut g = self.game.borrow_mut();
+        for (_, (_, blip)) in std::mem::take(&mut self.coop.blips) {
+            g.remove_blip(blip);
+        }
+        if let Some(b) = self.coop.objective_blip.take() {
+            g.remove_blip(b);
+        }
+        drop(g);
+        self.coop = CoopState::default();
+        self.ui.compass.clear();
+    }
+
+    /// Each tick while playing: our wanted level, mission and cutscene read and sent; the
+    /// compass, the blips and the objective kept up; props looked for.
+    fn coop_tick(&mut self, now_ms: u64) {
+        let cfg = self.cfg.coop;
+        let me = self.world.borrow().me;
+        if now_ms >= self.coop.next_read_ms {
+            self.coop.next_read_ms = now_ms + co::READ_MS;
+            let (wanted, mission, cutscene) = {
+                let mut g = self.game.borrow_mut();
+                let w = g.wanted_level();
+                if cfg.story { (w, g.mission_status(), g.cutscene()) } else { (w, None, None) }
+            };
+            if let Some(level) = wanted.map(|l| l.min(vimp_proto::coop::MAX_WANTED))
+                && let Some(m) = co::wanted_change(self.coop.my_wanted, level)
+            {
+                self.coop.my_wanted = Some(level);
+                self.coop.wanted.insert(me, level);
+                self.coop_send(SERVER_ID, m);
+            }
+            if cfg.story {
+                if let Some(st) = mission
+                    && (self.coop.my_mission != Some(st) || now_ms >= self.coop.mission_sent_ms + co::MISSION_AGAIN_MS)
+                {
+                    self.coop.my_mission = Some(st);
+                    self.coop.mission_sent_ms = now_ms;
+                    self.coop_send(SERVER_ID, CoopMsg::Mission { mission: st.0, stage: st.1, objective: st.2 });
+                }
+                if cutscene != self.coop.cutscene {
+                    self.coop.cutscene = cutscene;
+                    self.coop.skipped = false;
+                    if cutscene.is_some() {
+                        let now = self.now_ms();
+                        self.ui.add_chat("vimp", "cutscene: /skip (F7 > Co-op) votes to skip it", 0x9FD8FF, now);
+                    } else {
+                        self.coop.votes.clear();
+                    }
+                }
+                let players = self.world.borrow().players.len();
+                if self.coop.cutscene.is_some() && !self.coop.skipped && self.coop.vote_passes(players) {
+                    self.coop.skipped = true;
+                    self.game.borrow_mut().skip_cutscene();
+                    self.log("vimp: cutscene skipped (the vote passed)");
+                }
+            }
+        }
+        if cfg.story {
+            let want = self.coop.missions.iter().find_map(|(id, m)| m.2.map(|p| (*id, p)));
+            if want != self.coop.objective_shown {
+                let mut g = self.game.borrow_mut();
+                if let Some(b) = self.coop.objective_blip.take() {
+                    g.remove_blip(b);
+                }
+                self.coop.objective_blip = want.and_then(|(_, p)| g.blip_coords(p));
+                self.coop.objective_shown = want;
+            }
+        }
+        if cfg.friend_blips {
+            let peds = self.remote_peds();
+            let mut g = self.game.borrow_mut();
+            for (id, ped) in &peds {
+                if self.coop.blips.get(id).is_some_and(|b| b.0 == *ped) {
+                    continue;
+                }
+                if let Some((_, old)) = self.coop.blips.remove(id) {
+                    g.remove_blip(old);
+                }
+                if let Some(b) = g.blip_entity(*ped) {
+                    self.coop.blips.insert(*id, (*ped, b));
+                }
+            }
+            let gone: Vec<u16> = self.coop.blips.keys().filter(|id| !peds.iter().any(|p| p.0 == **id)).copied().collect();
+            for id in gone {
+                if let Some((_, b)) = self.coop.blips.remove(&id) {
+                    g.remove_blip(b);
+                }
+            }
+        }
+        if cfg.compass && now_ms >= self.coop.next_compass_ms {
+            self.coop.next_compass_ms = now_ms + 500;
+            let w = self.world.borrow();
+            let here = w.local.map(|l| l.state.pos);
+            let rows: Vec<String> = match here {
+                Some(here) => w
+                    .players
+                    .iter()
+                    .filter(|(id, _)| **id != me)
+                    .filter_map(|(id, p)| p.state.map(|s| co::compass_row(&p.name, here, s.pos, self.coop.wanted.get(id).copied().unwrap_or(0))))
+                    .take(4)
+                    .collect(),
+                None => Vec::new(),
+            };
+            drop(w);
+            self.ui.compass = rows;
+        }
+        if cfg.share_props {
+            self.props_tick(now_ms);
+        }
+    }
+
+    /// `share_props`: the game's objects listed every few seconds and checked a few a tick; a
+    /// prop of ours near us that is not networked yet is announced as an entity we own.
+    fn props_tick(&mut self, now_ms: u64) {
+        let Some(local) = self.world.borrow().local else { return };
+        if self.coop.prop_queue.is_empty() {
+            if now_ms >= self.coop.next_prop_list_ms {
+                self.coop.next_prop_list_ms = now_ms + co::PROP_LIST_MS;
+                self.coop.prop_queue = self.game.borrow_mut().list_entities(EntityKind::Object).unwrap_or_default();
+            }
+            return;
+        }
+        let n = self.coop.prop_queue.len().min(co::PROP_CHECKS_PER_TICK);
+        let batch: Vec<GameRef> = self.coop.prop_queue.drain(..n).collect();
+        for e in batch {
+            let known = self.world.borrow().net_id_of(e).is_some()
+                || self.pending_creates.values().any(|r| *r == e)
+                || self.shared.contains(&e)
+                || self.external.iter().any(|x| x.0 == e);
+            if known || !self.game.borrow_mut().is_own_prop_near(e, local.state.pos, co::PROP_RANGE_M) {
+                continue;
+            }
+            self.external.push((e, EntityKind::Object));
+            self.coop.props_shared += 1;
+            if self.coop.props_shared <= 3 {
+                self.log(&format!("vimp: sharing a prop you have ({} so far)", self.coop.props_shared));
+            }
+        }
+    }
+
+    fn coop_in(&mut self, from: u16, msg: CoopMsg, now_ms: u64) {
+        let name = self.player_name(from);
+        let cfg = self.cfg.coop;
+        match msg {
+            CoopMsg::Wanted { level } => {
+                let old = self.coop.wanted.insert(from, level).unwrap_or(0);
+                let mine = self.coop.my_wanted.unwrap_or(0);
+                if level > 0 && old == 0 {
+                    self.ui.add_chat("vimp", &format!("{name} is wanted ({level} stars)"), 0xFFB060, now_ms);
+                }
+                if cfg.shared_wanted && co::escape_together(old, level, mine) {
+                    self.game.borrow_mut().clear_wanted();
+                    self.ui.add_chat("vimp", &format!("{name} lost the police: so did you"), 0x9FE09F, now_ms);
+                    self.log(&format!("vimp: {name} lost the police; your wanted level ({mine}) cleared too"));
+                }
+            }
+            CoopMsg::QuickChat { line } => {
+                if let Some(text) = QUICK_CHAT.get(usize::from(line)) {
+                    self.ui.add_chat(&name, text, 0xFFE08A, now_ms);
+                }
+            }
+            CoopMsg::SummonAsk { pos } => {
+                self.coop.summons.retain(|s| s.0 != from);
+                self.coop.summons.push((from, pos, now_ms));
+                self.ui.add_chat("vimp", &format!("{name} wants to bring you to them: /accept or /deny (F7 > Co-op), 30 s"), 0x9FD8FF, now_ms);
+            }
+            CoopMsg::SummonAnswer { accept } => {
+                let text = if accept { format!("{name} accepted: on the way") } else { format!("{name} declined") };
+                self.ui.add_chat("vimp", &text, 0x9FD8FF, now_ms);
+            }
+            CoopMsg::Mission { mission, stage, objective } => {
+                if !cfg.story {
+                    return;
+                }
+                let old = self.coop.missions.insert(from, (mission, stage, objective));
+                if old.map(|o| (o.0, o.1)) != Some((mission, stage)) {
+                    let text = if mission == 0 { format!("{name} is not on a mission") } else { format!("{name}: mission {mission:08x}, stage {stage}") };
+                    self.ui.add_chat("vimp", &text, 0x9FD8FF, now_ms);
+                }
+            }
+            CoopMsg::SkipVote { yes, .. } => {
+                if cfg.story {
+                    self.coop.votes.insert(from, yes);
+                    if yes {
+                        self.ui.add_chat("vimp", &format!("{name} votes to skip the cutscene"), 0xA0A0A0, now_ms);
+                    }
+                }
+            }
+        }
+    }
+
+    /// `/tp [player]`: next to them (the nearest other player when none is named).
+    fn teleport_to(&mut self, who: Option<&str>) -> String {
+        let Some((_, name, pos)) = self.find_player(who) else { return "no such player here".into() };
+        self.game.borrow_mut().teleport_local(co::beside(pos), f32::NAN);
+        self.log(&format!("vimp: teleported to {name}"));
+        format!("teleported to {name}")
+    }
+
+    /// `/summon [player]`: asks them to come here; they come only if they `/accept`.
+    fn summon(&mut self, who: Option<&str>) -> String {
+        let Some((id, name, _)) = self.find_player(who) else { return "no such player here".into() };
+        let Some(here) = self.world.borrow().local.map(|l| l.state.pos) else { return "not in the game yet".into() };
+        self.coop_send(id, CoopMsg::SummonAsk { pos: here });
+        format!("asked {name} to come to you")
+    }
+
+    /// `/accept [player]` / `/deny [player]`: answers a summon (the newest when none is named).
+    fn answer_summon(&mut self, who: Option<&str>, accept: bool) -> String {
+        let now = self.now_ms();
+        let from = who.and_then(|w| self.find_player(Some(w))).map(|p| p.0);
+        let Some((id, pos)) = self.coop.take_summon(from, now) else { return "nobody is asking you over".into() };
+        let name = self.player_name(id);
+        self.coop_send(id, CoopMsg::SummonAnswer { accept });
+        if !accept {
+            return format!("declined {name}");
+        }
+        self.game.borrow_mut().teleport_local(co::beside(pos), f32::NAN);
+        self.log(&format!("vimp: went to {name} (summoned)"));
+        format!("went to {name}")
+    }
+
+    /// `/q <1-8>`: a quick-chat line to everyone.
+    fn quick_chat(&mut self, n: Option<&str>) -> String {
+        let Some(i) = n.and_then(|n| n.parse::<usize>().ok()).filter(|i| (1..=QUICK_CHAT.len()).contains(i)) else {
+            let list: Vec<String> = QUICK_CHAT.iter().enumerate().map(|(i, t)| format!("{} {t}", i + 1)).collect();
+            return format!("/q <n>: {}", list.join(", "));
+        };
+        self.coop_send(SERVER_ID, CoopMsg::QuickChat { line: (i - 1) as u8 });
+        let (me, now) = (self.world.borrow().me, self.now_ms());
+        let name = self.player_name(me);
+        self.ui.add_chat(&name, QUICK_CHAT[i - 1], 0xFFE08A, now);
+        "sent".into()
+    }
+
+    /// `/skip`: a vote to skip the cutscene (story co-op).
+    fn skip_vote(&mut self) -> String {
+        if !self.cfg.coop.story {
+            return "story co-op is off (story_coop = 1 in vimp.ini)".into();
+        }
+        let me = self.world.borrow().me;
+        self.coop.votes.insert(me, true);
+        self.coop_send(SERVER_ID, CoopMsg::SkipVote { cutscene: self.coop.cutscene.unwrap_or(0), yes: true });
+        let players = self.world.borrow().players.len();
+        let yes = self.coop.votes.values().filter(|v| **v).count();
+        format!("voted to skip ({yes} of {players})")
+    }
+
     /// One client frame (call once per game tick).
     pub fn tick(&mut self) {
         let started = self.tick_times.start();
@@ -724,6 +1020,7 @@ impl Client {
         let mut t = self.tick_times.part("receive", started);
         if self.phase == Phase::Ready {
             self.local(now_ms);
+            self.coop_tick(now_ms);
             t = self.tick_times.part("local", t);
             self.world_sync(now_ms);
             self.externals();
@@ -894,6 +1191,10 @@ impl Client {
                     self.world.borrow_mut().handles.forget(entity);
                 }
                 self.world.borrow_mut().bags.remove(&BagId::Player(id));
+                self.coop.forget(id);
+                if let Some((_, blip)) = self.coop.blips.remove(&id) {
+                    self.game.borrow_mut().remove_blip(blip);
+                }
                 self.ui.add_chat("vimp", &format!("{name} left ({reason})"), 0xA0A0A0, now_ms);
                 self.scripts.local_event(&self.world, "vimp:playerLeft", vec![Value::Int(i64::from(id)), Value::str(reason)]);
             }
@@ -1052,6 +1353,7 @@ impl Client {
                 }
                 self.role = role;
             }
+            ServerMsg::Coop { from, msg } => self.coop_in(from, msg, now_ms),
             ServerMsg::Look { player, model, items } => {
                 if let Some(r) = self.remotes.get_mut(&player) {
                     r.look.set(model, items);

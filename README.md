@@ -34,6 +34,10 @@ What was **seen in a real two-player game** is kept apart from what is only writ
 | 🔧 | Weapons in other players' hands | Were empty-handed; fix in release w, not yet seen |
 | 🔧 | Standing on another player's moving boat | Knocked you over; fix in release w, the boat can still jerk |
 | 🔧 | Another player's car showing twice | Fix in release y (your game uses the car it already has), not yet seen |
+| 📝 | Co-op compass: each other player's name, distance, direction and wanted stars above the chat | In the code, not yet confirmed |
+| 🧪 | Map blips on other players | New, **off by default** (`friend_blips = 1`) |
+| 🧪 | Shared wanted level: everyone's stars are shown; when a friend loses the police, so do you | New, **off by default** (`shared_wanted = 1`); raising a friend's level to yours is not possible yet (no usable native) |
+| 📝 | Quick chat (8 lines), teleport to a friend, summon a friend (they must accept) | In the code, not yet confirmed (F7 > Co-op, or `/q`, `/tp`, `/summon`, `/accept`, `/deny`) |
 | 🧪 | Falls and crouch: a copy falls when its player falls, gets up when they do, crouches with them | New, **off by default** (`stance_sync = 1` on both PCs); crouch is read with a native not yet seen working; no prone |
 | 🧪 | Shared NPCs and traffic | Didn't work; reworked in release y, **off by default** (`shared_population = 1` on both PCs) |
 | 📝 | Damage and deaths beyond explosions, aiming poses | In the code, not yet confirmed |
@@ -57,6 +61,9 @@ What was **seen in a real two-player game** is kept apart from what is only writ
 | **F7** | vimp menu |
 | **T** | Chat (`/command` runs a command) |
 | `/board` | Get in a free seat of the nearest friend's car (within 15 m) |
+| `/tp [name]`, `/summon [name]` | Teleport next to a player, or ask them to come to you (nearest when no name) |
+| `/accept`, `/deny` | Answer a summon (30 s) |
+| `/q 1`..`/q 8` | Quick chat: Follow me, Wait here, Get in, Need help!, On my way, Go go go, Nice!, Thanks |
 | **F5** | VI Menu |
 
 > 🌍 **Over the internet:** forward the host's UDP port **30120**, or have both sides use a rendezvous service, which punches through most home routers. The host's menu shows an address code (e.g. `7ZQ3M-0FV8K`) you can type instead of `ip:port`.
@@ -251,6 +258,8 @@ Every key can also be set by an environment variable `VIMP_<KEY>` (`VIMP_NAME`, 
 | `cull_range` | 400 | Others' entities further than this (m) aren't made in your game (0: all) |
 | `appearance`, `appearance_interval_ms` | 1, 1000 | Sync clothes and hair; how often yours are read |
 | `world_sync` | 1 | Follow the server's time and weather |
+| `compass`, `friend_blips` | 1, 0 | Show the others' distance, direction and wanted stars; put a map blip on them (testing) |
+| `shared_wanted` | 0 | Lose the police when a friend does (testing) |
 
 </details>
 

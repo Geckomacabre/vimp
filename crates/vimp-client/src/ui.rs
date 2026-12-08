@@ -133,7 +133,22 @@ enum Mode {
 }
 
 /// The co-op menu: label and the built-in command it runs.
-pub const COOP_ITEMS: [(&str, &str); 1] = [("Get in a friend's car", "board")];
+pub const COOP_ITEMS: [(&str, &str); 14] = [
+    ("Get in a friend's car", "board"),
+    ("Teleport to the nearest friend", "tp"),
+    ("Summon the nearest friend", "summon"),
+    ("Accept a summon", "accept"),
+    ("Decline a summon", "deny"),
+    ("Vote to skip the cutscene", "skip"),
+    ("Say: Follow me", "q 1"),
+    ("Say: Wait here", "q 2"),
+    ("Say: Get in", "q 3"),
+    ("Say: Need help!", "q 4"),
+    ("Say: On my way", "q 5"),
+    ("Say: Go go go", "q 6"),
+    ("Say: Nice!", "q 7"),
+    ("Say: Thanks", "q 8"),
+];
 
 #[derive(Debug, Clone)]
 pub struct ChatLine {
@@ -167,6 +182,9 @@ pub struct Ui {
     history: Vec<String>,
     /// A resource's NUI-lite page holds the side panel and keys while set.
     pub nui_focus: bool,
+    /// The co-op compass: a row per other player (name, distance, direction, wanted level),
+    /// shown above the chat.
+    pub compass: Vec<String>,
 }
 
 impl Default for Ui {
@@ -180,6 +198,7 @@ impl Default for Ui {
             chat: VecDeque::new(),
             history: Vec::new(),
             nui_focus: false,
+            compass: Vec::new(),
         }
     }
 }
@@ -409,10 +428,13 @@ impl Ui {
             .filter(|l| typing || now_ms.saturating_sub(l.at_ms) < CHAT_FADE_MS)
             .take(CHAT_LINES)
             .collect();
-        if lines.is_empty() && !typing {
+        if lines.is_empty() && !typing && self.compass.is_empty() {
             return None;
         }
         let mut p = Panel::new();
+        for row in &self.compass {
+            p.row('P', &[(1, "#5db6e5", ">"), (3, "d", row)]);
+        }
         for l in lines.into_iter().rev() {
             let tone = format!("#{:06x}", l.rgb & 0xFF_FFFF);
             if l.author.is_empty() {

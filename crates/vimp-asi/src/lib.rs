@@ -8,8 +8,8 @@
 //!   NUI-lite pages, input hold while they are open, and `script_call` to create peds, vehicles
 //!   and objects (the only safe way on this build).
 //!
-//! It also exports `vimp_network_entity(lo, hi, kind)` for other plugins (VI Menu): a vehicle
-//! they spawned is networked like one vimp made (see [`vimp_network_entity`]).
+//! It also exports `vimp_network_entity(lo, hi, kind)` for other plugins (VI Menu): a vehicle or
+//! prop they spawned is networked like one vimp made (see [`vimp_network_entity`]).
 //!
 //! Everything runs on vimp's script fiber, once a frame; keys are queued by the key handler and
 //! read there. Every entry from the host catches panics: a vimp bug stops vimp, not the game.
@@ -59,7 +59,7 @@ static ANCHOR: u8 = 0;
 static KEYS: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
 static STARTED: AtomicBool = AtomicBool::new(false);
 /// Entities other plugins asked to network (2 cells each), drained by vimp's frame.
-static EXTERNAL: Mutex<Vec<[u64; 2]>> = Mutex::new(Vec::new());
+static EXTERNAL: Mutex<Vec<([u64; 2], vimp_proto::EntityKind)>> = Mutex::new(Vec::new());
 /// Joined and playing (set each frame): `vimp_network_entity` answers 0 otherwise.
 static PLAYING: AtomicBool = AtomicBool::new(false);
 
@@ -140,18 +140,23 @@ pub unsafe extern "C" fn larp_set_host(api: *const ffi::LarpApi) -> i32 {
 
 /// For other plugins (VI Menu): networks an entity they made so the other players see it, owned
 /// by this player as a vehicle vimp made is. `lo`/`hi` are the entity's two script cells; `kind`
-/// 0 is a vehicle (the only kind taken). Returns 1 queued (announced on vimp's next frame), 0 not
-/// playing on a server or refused. Callable from any thread.
+/// 0 is a vehicle, 1 an object (a spawned prop). Returns 1 queued (announced on vimp's next
+/// frame), 0 not playing on a server or refused. Callable from any thread.
 #[unsafe(no_mangle)]
 pub extern "C" fn vimp_network_entity(lo: u64, hi: u64, kind: u32) -> i32 {
     std::panic::catch_unwind(|| {
-        if kind != 0 || (lo | hi) == 0 || !PLAYING.load(Ordering::Acquire) {
+        let kind = match kind {
+            0 => vimp_proto::EntityKind::Vehicle,
+            1 => vimp_proto::EntityKind::Object,
+            _ => return 0,
+        };
+        if (lo | hi) == 0 || !PLAYING.load(Ordering::Acquire) {
             return 0;
         }
         // Held only for a push or a take, never across a wait: no fiber can be left holding it.
         match EXTERNAL.lock() {
             Ok(mut q) if q.len() < 64 => {
-                q.push([lo, hi]);
+                q.push(([lo, hi], kind));
                 1
             }
             _ => 0,
@@ -271,8 +276,8 @@ impl App {
         }
         self.game.borrow_mut().pump_spawns();
         let shared = EXTERNAL.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default();
-        for e in shared {
-            self.client.network_entity(e, vimp_proto::EntityKind::Vehicle);
+        for (e, kind) in shared {
+            self.client.network_entity(e, kind);
         }
         let tick_start = std::time::Instant::now();
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.client.tick()));
@@ -323,6 +328,7 @@ fn run() {
         population: population_config(&ini),
         world: world_config(&ini),
         appearance: appearance_config(&ini),
+        coop: coop_config(&ini),
         vehicles: vehicle_config(&ini),
         ..Default::default()
     };
@@ -431,6 +437,19 @@ fn appearance_config(ini: &Ini) -> AppearanceConfig {
     }
 }
 
+/// Co-op settings from vimp.ini (a missing key keeps the default: compass on, the rest off).
+fn coop_config(ini: &Ini) -> vimp_client::CoopConfig {
+    let d = vimp_client::CoopConfig::default();
+    let on = |k: &str, def: bool| if ini.get(k).is_empty() { def } else { ini.flag(k) };
+    vimp_client::CoopConfig {
+        compass: on("compass", d.compass),
+        friend_blips: on("friend_blips", d.friend_blips),
+        shared_wanted: on("shared_wanted", d.shared_wanted),
+        share_props: on("share_props", d.share_props),
+        story: on("story_coop", d.story),
+    }
+}
+
 /// Vehicle detail sync from vimp.ini (a missing key: on).
 fn vehicle_config(ini: &Ini) -> VehicleConfig {
     let d = VehicleConfig::default();
@@ -484,6 +503,11 @@ friendly_fire = 0
     fn appearance_settings() {
         let d = AppearanceConfig::default();
         assert_eq!(appearance_config(&Ini::parse(ini::TEMPLATE)), d);
+        assert_eq!(coop_config(&Ini::parse(ini::TEMPLATE)), vimp_client::CoopConfig::default(), "the template says the defaults");
+        assert_eq!(coop_config(&Ini::parse("")), vimp_client::CoopConfig::default());
+        assert!(coop_config(&Ini::parse("share_props = 1
+story_coop = 1
+")).share_props);
         assert_eq!(appearance_config(&Ini::parse("")), d);
         let a = appearance_config(&Ini::parse("appearance = 0
 appearance_interval_ms = 5

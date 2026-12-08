@@ -677,6 +677,16 @@ impl Server {
                 let now_ms = w.now_ms;
                 w.sync.report(id, st, now_ms);
             }
+            ClientMsg::Coop { to, msg } => {
+                // Passed on as it is (the receiving game decides; a summon is only a request):
+                // to one player that is here, or to everyone else.
+                let mut w = self.world.borrow_mut();
+                if to == SERVER_ID {
+                    w.send(Target::AllExcept(id), ServerMsg::Coop { from: id, msg });
+                } else if to != id && w.players.contains_key(&to) {
+                    w.send(Target::One(to), ServerMsg::Coop { from: id, msg });
+                }
+            }
             ClientMsg::Look { model, items } => {
                 // Kept for late joiners; passed on at most every LOOK_RELAY_MS (the rest by
                 // look_pass), so a client sending fast cannot flood the others.

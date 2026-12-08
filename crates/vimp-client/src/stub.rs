@@ -102,6 +102,17 @@ pub struct StubGame {
     pub world_released: u32,
     /// Vehicles of this game taken to stand for another player's (`adopt_vehicle`).
     pub adopted: Vec<GameRef>,
+    /// Co-op: the local wanted level (None unreadable), times it was cleared, blips (entity or
+    /// position) live, the mission status, the cutscene playing and skips, props this game says
+    /// are the local player's, and the objects it lists.
+    pub wanted: Option<u8>,
+    pub wanted_clears: u32,
+    pub blips: Vec<(GameRef, Option<GameRef>, Option<[f32; 3]>)>,
+    next_blip: u64,
+    pub mission: Option<(u32, u16, Option<[f32; 3]>)>,
+    pub cutscene: Option<u32>,
+    pub skips: u32,
+    pub own_props: std::collections::HashSet<GameRef>,
     /// Vehicles made undamageable (`guard_replica`).
     pub guarded: std::collections::HashSet<GameRef>,
 }
@@ -575,6 +586,43 @@ impl Game for StubGame {
     }
     fn vehicle_driver(&mut self, vehicle: GameRef) -> Option<GameRef> {
         self.entities.iter().find(|(_, e)| e.vehicle == Some((vehicle, -1))).map(|(r, _)| *r)
+    }
+    fn wanted_level(&mut self) -> Option<u8> {
+        self.wanted
+    }
+    fn clear_wanted(&mut self) {
+        if self.wanted.is_some() {
+            self.wanted = Some(0);
+        }
+        self.wanted_clears += 1;
+    }
+    fn blip_entity(&mut self, entity: GameRef) -> Option<GameRef> {
+        self.next_blip += 1;
+        let b = [0xB000 + self.next_blip, 0];
+        self.blips.push((b, Some(entity), None));
+        Some(b)
+    }
+    fn blip_coords(&mut self, pos: [f32; 3]) -> Option<GameRef> {
+        self.next_blip += 1;
+        let b = [0xB000 + self.next_blip, 0];
+        self.blips.push((b, None, Some(pos)));
+        Some(b)
+    }
+    fn remove_blip(&mut self, blip: GameRef) {
+        self.blips.retain(|b| b.0 != blip);
+    }
+    fn mission_status(&mut self) -> Option<(u32, u16, Option<[f32; 3]>)> {
+        self.mission
+    }
+    fn cutscene(&mut self) -> Option<u32> {
+        self.cutscene
+    }
+    fn skip_cutscene(&mut self) {
+        self.skips += 1;
+        self.cutscene = None;
+    }
+    fn is_own_prop_near(&mut self, e: GameRef, at: [f32; 3], radius: f32) -> bool {
+        self.own_props.contains(&e) && self.entities.get(&e).is_some_and(|x| ((x.pos[0] - at[0]).powi(2) + (x.pos[1] - at[1]).powi(2) + (x.pos[2] - at[2]).powi(2)).sqrt() <= radius)
     }
     fn free_seat(&mut self, vehicle: GameRef) -> Option<i8> {
         let n = self.passenger_seats.get(&vehicle).copied().unwrap_or(3);

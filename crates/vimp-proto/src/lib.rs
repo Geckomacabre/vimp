@@ -5,6 +5,7 @@
 //! error, never a panic (see the fuzz test at the bottom).
 
 pub mod codec;
+pub mod coop;
 pub mod joincode;
 pub mod model;
 pub mod msg;
@@ -14,6 +15,7 @@ pub mod vehicle;
 pub mod weather;
 
 pub use codec::DecodeError;
+pub use coop::{CoopMsg, QUICK_CHAT};
 pub use msg::{
     BagId, ClientMsg, EntityKind, EntityState, FileInfo, MAX_LOOK_ITEMS, PROTOCOL_TAG, PROTOCOL_VERSION, PlayerState, ResourceInfo, SERVER_ID, ServerMsg, Victim,
     WorldState, entity_flags, file_hash, flags, manifest_hash,

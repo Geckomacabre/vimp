@@ -163,7 +163,7 @@ pub struct LarpGame {
     /// Larp lists entities (`world_get_all`): false once it said it cannot.
     lists: bool,
     /// Per kind (peds, vehicles): the buffer a listing is made into, sized from the last count.
-    list_cap: [usize; 2],
+    list_cap: [usize; 3],
     /// Appearance: replicas being dressed; the worn list last read (checked against the game);
     /// reading turned off (a list not shaped as expected, or the last run stopped while reading);
     /// the marker file kept while the first read runs.
@@ -256,7 +256,7 @@ impl LarpGame {
             last_ammo: None,
             cam_degrees: None,
             lists: true,
-            list_cap: [256, 768],
+            list_cap: [256, 768, 1024],
             dresser: Dresser::default(),
             worn_checked: None,
             worn_off: false,
@@ -1315,14 +1315,19 @@ impl Game for LarpGame {
         let k = match kind {
             EntityKind::Ped => ffi::SHVI_ENTITY_PED,
             EntityKind::Vehicle => ffi::SHVI_ENTITY_VEHICLE,
-            EntityKind::Object => return None,
+            // Only listed for `share_props` (thousands, each a new script reference).
+            EntityKind::Object => ffi::SHVI_ENTITY_OBJECT,
         };
         if !self.lists {
             return None;
         }
         // One walk of the pool into a buffer sized from the last count (a count first, then the
         // listing, walked it twice); again, bigger, only when it has grown past the buffer.
-        let i = usize::from(kind == EntityKind::Vehicle);
+        let i = match kind {
+            EntityKind::Ped => 0,
+            EntityKind::Vehicle => 1,
+            EntityKind::Object => 2,
+        };
         let mut refs = vec![[0u64; 2]; self.list_cap[i]];
         let mut n = ffi::world_get_all(k, &mut refs);
         if n >= 0 && n as usize > refs.len() {
@@ -1691,6 +1696,49 @@ impl Game for LarpGame {
         self.n.call("CLEAR_WEATHER_TYPE_PERSIST", &[]);
         self.n.call("CLEAR_OVERRIDE_WEATHER", &[]);
         self.n.call("_SET_WEATHER_TYPE_FROZEN", &[0]);
+    }
+
+    /// GET_PLAYER_WANTED_LEVEL(player ped).
+    fn wanted_level(&mut self) -> Option<u8> {
+        let ped = self.ped()?;
+        let r = self.n.call("GET_PLAYER_WANTED_LEVEL", &[ped[0], ped[1]])?;
+        Some((r[0] as u32).min(255) as u8)
+    }
+
+    /// CLEAR_PLAYER_WANTED_LEVEL(player ped).
+    fn clear_wanted(&mut self) {
+        if let Some(ped) = self.ped() {
+            self.n.call("CLEAR_PLAYER_WANTED_LEVEL", &[ped[0], ped[1]]);
+        }
+    }
+
+    /// BLIP_ADD_FOR_ENTITY(style, entity, 0xEA2BE367, 0, 0, 0, 1), with the style and arguments
+    /// the title's scripts give an entity blip.
+    fn blip_entity(&mut self, e: GameRef) -> Option<GameRef> {
+        let r = self.n.call("BLIP_ADD_FOR_ENTITY", &[0xFFFF_FFFF_811F_9939, e[0], e[1], 0xFFFF_FFFF_EA2B_E367, 0, 0, 0, 1])?;
+        (r[0] as u32 != 0).then_some([r[0], 0])
+    }
+
+    /// BLIP_ADD_FOR_COORDS(style 0x1857A152, xy, z), the scripts' destination blip.
+    fn blip_coords(&mut self, p: [f32; 3]) -> Option<GameRef> {
+        let r = self.n.call("BLIP_ADD_FOR_COORDS", &[0x1857_A152, pack_xy(p[0], p[1]), f2c(p[2])])?;
+        (r[0] as u32 != 0).then_some([r[0], 0])
+    }
+
+    /// REMOVE_BLIP(&blip).
+    fn remove_blip(&mut self, blip: GameRef) {
+        let mut cell = [blip[0], 0u64];
+        let p = cell.as_mut_ptr() as u64;
+        self.n.call("REMOVE_BLIP", &[p]);
+    }
+
+    /// A listed object near `at` that is a mission entity (a script's or a trainer's spawn, not
+    /// the map's), not one vimp made, not attached to anything (a weapon, a phone) and alive.
+    fn is_own_prop_near(&mut self, e: GameRef, at: [f32; 3], radius: f32) -> bool {
+        if self.kinds.contains_key(&e) || !self.flag("DOES_ENTITY_EXIST", e) || !self.coords(e).is_some_and(|c| dist3(c, at) <= radius) {
+            return false;
+        }
+        self.flag("IS_ENTITY_A_MISSION_ENTITY", e) && !self.flag("IS_ENTITY_ATTACHED", e) && !self.flag("IS_ENTITY_DEAD", e)
     }
 
     fn teleport_local(&mut self, pos: [f32; 3], heading: f32) {
