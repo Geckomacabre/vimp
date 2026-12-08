@@ -867,6 +867,20 @@ impl Game for LarpGame {
         }
     }
 
+    /// TASK_ENTER_VEHICLE(ped, vehicle, timeout, seat, speed, flags): its handler (title+0x4BFA020)
+    /// reads one argument a cell; the title's scripts pass (20000, seat, 2.0, 1) and (-1, -2, 1.75,
+    /// 0x400).
+    fn ped_enter(&mut self, ped: GameRef, vehicle: GameRef, seat: i8) -> bool {
+        let seat = u64::from(i32::from(seat) as u32);
+        self.n.call("TASK_ENTER_VEHICLE", &[ped[0], ped[1], vehicle[0], vehicle[1], 20_000, seat, f2c(2.0), 1]).is_some()
+    }
+
+    /// TASK_LEAVE_VEHICLE(ped, vehicle, flags, 16 bytes, 8 bytes, u32): its handler (title+0x44C74A0)
+    /// reads one argument a cell; a title script passes (1, 0, 0, 0, 0).
+    fn ped_leave(&mut self, ped: GameRef, vehicle: GameRef) -> bool {
+        self.n.call("TASK_LEAVE_VEHICLE", &[ped[0], ped[1], vehicle[0], vehicle[1], 1, 0, 0, 0, 0]).is_some()
+    }
+
     fn entity_state(&mut self, entity: GameRef) -> Option<EntityState> {
         let pos = self.coords(entity)?;
         let rot = match self.rotation(entity) {

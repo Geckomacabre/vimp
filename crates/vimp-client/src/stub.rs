@@ -77,6 +77,10 @@ pub struct StubGame {
     pub suppressed: u32,
     /// The game lists its entities (`ambient_near`), as Larp's `world_get_all`.
     pub lists: bool,
+    /// Peds get in and out of vehicles by task (`ped_enter` / `ped_leave`); the tasks given (the
+    /// ped, the vehicle and seat getting in, None getting out). The test finishes them.
+    pub board_tasks: bool,
+    pub boardings: Vec<(GameRef, Option<(GameRef, i8)>)>,
     /// `closest_ambient` searches made.
     pub probes: u32,
     /// Time and weather: the clock (None: unknown), whether it is stopped, the weather (previous,
@@ -494,6 +498,18 @@ impl Game for StubGame {
     }
     fn suppress_population(&mut self) {
         self.suppressed += 1;
+    }
+    fn ped_enter(&mut self, ped: GameRef, vehicle: GameRef, seat: i8) -> bool {
+        if self.board_tasks {
+            self.boardings.push((ped, Some((vehicle, seat))));
+        }
+        self.board_tasks
+    }
+    fn ped_leave(&mut self, ped: GameRef, _vehicle: GameRef) -> bool {
+        if self.board_tasks {
+            self.boardings.push((ped, None));
+        }
+        self.board_tasks
     }
     fn ped_vehicle(&mut self, ped: GameRef) -> Option<(GameRef, i8)> {
         self.entities.get(&ped).and_then(|e| e.vehicle)

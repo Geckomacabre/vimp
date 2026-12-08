@@ -154,6 +154,25 @@ struct Foot {
     jump_until_ms: u64,
 }
 
+/// A remote player's ped getting into (`net` the vehicle's net id, `seat`) or out of (`leaving`)
+/// `vehicle` by the game's task since `since_ms`; put in or out at once if it takes too long.
+#[derive(Debug, Clone, Copy)]
+struct Boarding {
+    vehicle: GameRef,
+    net: u32,
+    seat: i8,
+    leaving: bool,
+    since_ms: u64,
+}
+
+/// A remote ped this near its player's vehicle walks to it and gets in (m); further, or when it
+/// takes longer than [`ENTER_MS`] or the car goes [`BOARD_LOST_M`] away, it is put in its seat.
+const BOARD_NEAR_M: f32 = 10.0;
+const BOARD_LOST_M: f32 = 15.0;
+const ENTER_MS: u64 = 6000;
+/// Getting out: put out at once if still inside after this (ms).
+const LEAVE_MS: u64 = 4000;
+
 struct Remote {
     buf: Buffer<PlayerState>,
     ped: Slot,
@@ -165,6 +184,8 @@ struct Remote {
     health: HealthTrack,
     /// Seated: the next check that it still is.
     next_seat_check_ms: u64,
+    /// Getting into or out of a vehicle by the game's own task ([`Boarding`]).
+    boarding: Option<Boarding>,
     /// What the player wears, and the replica dressed in it.
     look: RemoteLook,
     /// Its replica seen gone: when, the last few times (a guard against making it again and again).
@@ -189,6 +210,7 @@ impl Remote {
             aiming: false,
             health: HealthTrack::default(),
             next_seat_check_ms: 0,
+            boarding: None,
             look: RemoteLook::default(),
             lost_ms: std::collections::VecDeque::new(),
         }
@@ -1477,22 +1499,73 @@ impl Client {
                             continue;
                         }
                     }
-                    // In a vehicle: seated in its replica (when it exists here).
+                    // In a vehicle: seated in its replica (when it exists here), getting in and out by
+                    // the game's own tasks when it can (a player is seen walking up and opening the door).
                     let want = (target.vehicle != 0).then_some((target.vehicle, target.seat));
-                    if want != r.seated {
+                    if let Some(b) = r.boarding {
+                        let inside = g.ped_vehicle(entity).map(|(v, _)| v);
+                        let age = now_ms.saturating_sub(b.since_ms);
+                        if b.leaving {
+                            if inside.is_none() {
+                                // Out: it walks on from where it stands.
+                                r.boarding = None;
+                                r.foot.placed = true;
+                            } else if age > LEAVE_MS || want.is_some() {
+                                g.seat_ped(entity, None, 0);
+                                r.boarding = None;
+                                r.foot.placed = false;
+                            }
+                        } else if want != Some((b.net, b.seat)) {
+                            // Their player got out (or into another) before this one got in: stopped.
+                            g.seat_ped(entity, None, 0);
+                            r.boarding = None;
+                            r.foot.placed = false;
+                        } else if inside == Some(b.vehicle) {
+                            r.seated = want;
+                            r.boarding = None;
+                        } else {
+                            let far = match (g.entity_pos(entity), g.entity_pos(b.vehicle)) {
+                                (Some(p), Some(v)) => dist(p, v) > BOARD_LOST_M,
+                                _ => true,
+                            };
+                            if age > ENTER_MS || far || !g.exists(b.vehicle) {
+                                if g.exists(b.vehicle) {
+                                    g.seat_ped(entity, Some(b.vehicle), b.seat);
+                                    r.seated = want;
+                                }
+                                r.boarding = None;
+                            }
+                        }
+                    }
+                    if r.boarding.is_none() && want != r.seated {
                         let veh = want.and_then(|(v, _)| self.ents.get(&v)).and_then(|e| match e.slot {
                             Slot::Live { entity, .. } => Some(entity),
                             _ => None,
                         });
                         match (want, veh) {
-                            (Some((_, seat)), Some(v)) => {
-                                g.seat_ped(entity, Some(v), seat);
-                                r.seated = want;
+                            (Some((net, seat)), Some(v)) => {
+                                // On foot and near: walks to it and gets in; else put in its seat.
+                                let near = r.seated.is_none()
+                                    && matches!((g.entity_pos(entity), g.entity_pos(v)), (Some(p), Some(q)) if dist(p, q) < BOARD_NEAR_M);
+                                if near && g.ped_enter(entity, v, seat) {
+                                    r.boarding = Some(Boarding { vehicle: v, net, seat, leaving: false, since_ms: now_ms });
+                                } else {
+                                    g.seat_ped(entity, Some(v), seat);
+                                    r.seated = want;
+                                }
                             }
                             (None, _) => {
-                                g.seat_ped(entity, None, 0);
+                                let inside = g.ped_vehicle(entity).map(|(v, _)| v);
                                 r.seated = None;
-                                r.foot.placed = false;
+                                match inside {
+                                    Some(v) if g.ped_leave(entity, v) => {
+                                        r.boarding = Some(Boarding { vehicle: v, net: 0, seat: 0, leaving: true, since_ms: now_ms });
+                                    }
+                                    _ => {
+                                        g.seat_ped(entity, None, 0);
+                                        r.foot.placed = false;
+                                    }
+                                }
                             }
                             _ => {}
                         }
@@ -1516,7 +1589,7 @@ impl Client {
                             g.seat_ped(entity, Some(ve), seat);
                         }
                     }
-                    if r.seated.is_none() && !dead {
+                    if r.seated.is_none() && r.boarding.is_none() && !dead {
                         let cur = g.entity_pos(entity);
                         let err = cur.map_or(f32::MAX, |p| dist(p, target.pos));
                         let snapped = match mc.remote_motion {

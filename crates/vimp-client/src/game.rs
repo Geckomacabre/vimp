@@ -55,6 +55,15 @@ pub trait Game {
     fn drive_ped(&mut self, ped: GameRef, target: &PlayerState, snap: bool);
     /// Puts a ped in a vehicle seat, or out of any (`None`).
     fn seat_ped(&mut self, ped: GameRef, vehicle: Option<GameRef>, seat: i8);
+    /// Tasks a ped to walk to a vehicle and get into `seat` (-1 the driver's), as a player does.
+    /// Whether it was tasked (false: the game cannot, and the caller seats it at once).
+    fn ped_enter(&mut self, _ped: GameRef, _vehicle: GameRef, _seat: i8) -> bool {
+        false
+    }
+    /// Tasks a ped to get out of its vehicle, as a player does. Whether it was tasked.
+    fn ped_leave(&mut self, _ped: GameRef, _vehicle: GameRef) -> bool {
+        false
+    }
     /// An owned entity's transform, to stream.
     fn entity_state(&mut self, entity: GameRef) -> Option<EntityState>;
     /// Moves a replica entity toward `target`.

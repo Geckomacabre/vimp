@@ -953,3 +953,48 @@ fn old_protocol_is_refused_clearly() {
 }
 
 fn _shared_is_rc(_: &Shared) {}
+
+/// A remote player getting into a car near their ped: the ped is tasked in (not put in its seat)
+/// and counts as seated once the game has it inside; getting out is tasked too and it walks on
+/// from where it got out, not teleported.
+#[test]
+fn remote_players_get_in_and_out_by_task() {
+    let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
+    let a = rig.add("Ann", [100.0, 200.0, 30.0], "");
+    let b = rig.add("Bob", [110.0, 200.0, 30.0], "");
+    rig.g(b).board_tasks = true;
+    rig.until("both joined", |r| r.c(a).phase == Phase::Ready && r.c(b).phase == Phase::Ready);
+    rig.until("Ann's ped at Bob's", |r| !r.c(b).remote_peds().is_empty());
+    let (_, ped) = rig.c(b).remote_peds()[0];
+    rig.run_for(30);
+    let car = {
+        let mut g = rig.g(a);
+        let car = g.make(EntityKind::Vehicle, CAR, [103.0, 200.0, 30.0], 0.0);
+        g.local_vehicle = Some(car);
+        car
+    };
+    rig.until("the car is networked", |r| r.c(a).entity_refs().iter().any(|(_, _, g)| *g == Some(car)));
+    rig.until("Bob's copy of Ann is tasked in", |r| !r.g(b).boardings.is_empty());
+    let (who, into) = rig.g(b).boardings[0];
+    let (copy, seat) = into.expect("getting in");
+    assert_eq!((who, seat), (ped, -1));
+    rig.run_for(30);
+    assert_eq!(rig.g(b).entities[&ped].vehicle, None, "not put in its seat while the task runs");
+    // The game has it inside: seated, and not seated again.
+    rig.g(b).entities.get_mut(&ped).unwrap().vehicle = Some((copy, -1));
+    rig.run_for(60);
+    assert_eq!(rig.g(b).boardings.len(), 1);
+    // Ann gets out where she got in.
+    rig.g(a).local_vehicle = None;
+    rig.until("Bob's copy of Ann is tasked out", |r| r.g(b).boardings.len() == 2);
+    assert_eq!(rig.g(b).boardings[1], (ped, None));
+    let snaps = rig.g(b).entities[&ped].snaps;
+    {
+        let mut g = rig.g(b);
+        let e = g.entities.get_mut(&ped).unwrap();
+        e.vehicle = None;
+        e.pos = [101.0, 200.0, 30.0];
+    }
+    rig.run_for(60);
+    assert_eq!(rig.g(b).entities[&ped].snaps, snaps, "walks on from where it got out");
+}
