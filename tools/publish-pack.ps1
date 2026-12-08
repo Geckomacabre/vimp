@@ -31,6 +31,11 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $Pack = (Resolve-Path $Pack).Path
 if (Get-Process larp -ErrorAction SilentlyContinue) { throw 'larp is running: no cargo builds while the game runs. Close it and start again.' }
+if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+    $rustup = Join-Path $env:USERPROFILE '.cargo\bin'
+    if (-not (Test-Path (Join-Path $rustup 'cargo.exe'))) { throw 'cargo not found: install Rust (rustup)' }
+    $env:PATH = "$rustup;$env:PATH"
+}
 
 Push-Location $root
 try {
