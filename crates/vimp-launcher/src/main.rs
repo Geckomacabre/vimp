@@ -1,0 +1,578 @@
+//! vimp launcher: the window. Server list (LAN, favourites, recent), direct connect, Host, the
+//! pack check and settings; the game is started through the pack's play.ps1 (see launch.rs).
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Color32, RichText};
+use vimp_launcher::browser::{Browser, Status, Verdict, key_of, resolve, verdict};
+use vimp_launcher::launch::{Console, KEEP_RAM_MAX, LaunchSpec, Mode, Outcome, Running, newest_log};
+use vimp_launcher::pack::{self, PackReport};
+use vimp_launcher::settings::{self, Settings};
+
+const REFRESH_EVERY: Duration = Duration::from_secs(20);
+const RED: Color32 = Color32::from_rgb(235, 90, 80);
+const GREEN: Color32 = Color32::from_rgb(110, 200, 120);
+const AMBER: Color32 = Color32::from_rgb(230, 180, 70);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Lan,
+    Favourites,
+    Recent,
+    Settings,
+}
+
+struct App {
+    exe_dir: PathBuf,
+    ini_path: PathBuf,
+    settings: Settings,
+    dirty: Option<Instant>,
+    browser: Browser,
+    tab: Tab,
+    selected: Option<String>,
+    direct: String,
+    password: String,
+    pack: PackReport,
+    pack_at: Instant,
+    refreshed: Option<Instant>,
+    game: Option<Running>,
+    outcome: Option<Outcome>,
+    message: Option<(String, Color32)>,
+    show_output: bool,
+}
+
+fn exe_dir() -> PathBuf {
+    std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_else(|| PathBuf::from("."))
+}
+
+impl App {
+    fn new() -> Self {
+        let exe_dir = exe_dir();
+        let ini_path = exe_dir.join(settings::FILE);
+        let settings = Settings::load(&ini_path);
+        let settings_tab = settings.tab.clone();
+        let mut browser = Browser::new(settings.port);
+        for s in settings.favourites.iter().chain(settings.recent.iter()) {
+            browser.ensure(&s.target);
+        }
+        let mut app = Self {
+            exe_dir,
+            ini_path,
+            settings,
+            dirty: None,
+            browser,
+            tab: match settings_tab.as_str() {
+                "favourites" => Tab::Favourites,
+                "recent" => Tab::Recent,
+                _ => Tab::Lan,
+            },
+            selected: None,
+            direct: String::new(),
+            password: String::new(),
+            pack: PackReport::default(),
+            pack_at: Instant::now(),
+            refreshed: None,
+            game: None,
+            outcome: None,
+            message: None,
+            show_output: false,
+        };
+        app.recheck_pack();
+        app.message = app.browser.error.clone().map(|e| (e, RED));
+        app
+    }
+
+    fn pack_dir(&self) -> PathBuf {
+        if self.settings.pack_dir.trim().is_empty() { self.exe_dir.clone() } else { pack::clean_dir(&self.settings.pack_dir) }
+    }
+
+    fn recheck_pack(&mut self) {
+        self.pack = pack::check(&self.pack_dir(), &self.settings.game_dir);
+        self.pack_at = Instant::now();
+    }
+
+    fn changed(&mut self) {
+        self.dirty = Some(Instant::now());
+    }
+
+    fn save_now(&mut self) {
+        if let Err(e) = self.settings.save(&self.ini_path) {
+            self.message = Some((format!("cannot save {}: {e}", self.ini_path.display()), RED));
+        }
+        self.dirty = None;
+    }
+
+    fn refresh(&mut self) {
+        let rv = resolve(&self.settings.rendezvous);
+        let keep: Vec<String> = self
+            .settings
+            .favourites
+            .iter()
+            .chain(self.settings.recent.iter())
+            .filter_map(|s| key_of(&s.target, self.settings.port))
+            .chain(key_of(&self.direct, self.settings.port))
+            .collect();
+        self.browser.keep_only(&keep);
+        self.browser.default_port = self.settings.port;
+        self.browser.refresh(rv, Instant::now());
+        self.refreshed = Some(Instant::now());
+    }
+
+    fn spec(&self, mode: Mode) -> LaunchSpec {
+        LaunchSpec {
+            pack_dir: self.pack.dir.clone(),
+            game_dir: self.pack.game_dir.clone(),
+            name: self.settings.name.clone(),
+            console: self.settings.console,
+            keep_ram_gb: self.settings.keep_ram_gb,
+            run_world: self.settings.run_world,
+            rendezvous: self.settings.rendezvous.clone(),
+            port: self.settings.port,
+            mode,
+        }
+    }
+
+    /// Why the game cannot start now, if it cannot.
+    fn blocked(&self) -> Option<String> {
+        if self.game.is_some() {
+            return Some("the game is running".into());
+        }
+        self.pack.problems().into_iter().next()
+    }
+
+    fn start(&mut self, mode: Mode) -> bool {
+        self.recheck_pack();
+        if let Some(why) = self.blocked() {
+            self.message = Some((why, RED));
+            return false;
+        }
+        let spec = self.spec(mode);
+        match Running::start(&spec) {
+            Ok(r) => {
+                self.game = Some(r);
+                self.outcome = None;
+                true
+            }
+            Err(e) => {
+                self.message = Some((e, RED));
+                false
+            }
+        }
+    }
+
+    fn join(&mut self, target: &str) {
+        let Some(key) = key_of(target, self.settings.port) else {
+            self.message = Some((format!("not an address or code: {}", target.trim()), RED));
+            return;
+        };
+        let entry = self.browser.get(&key).cloned();
+        let ours = self.pack.protocol();
+        let mut note = None;
+        if let Some(e) = &entry {
+            match verdict(&e.status, ours) {
+                Verdict::Mismatch { server, ours } => {
+                    self.message = Some((format!("refused: this server runs protocol {server}, your pack's vimp.asi speaks {ours}. Both need the same pack."), RED));
+                    return;
+                }
+                Verdict::Unknown => note = Some("the server did not answer the status query; trying to join anyway"),
+                Verdict::Ok => {}
+            }
+            if e.info().and_then(|i| i.password) == Some(true) && self.password.is_empty() {
+                self.message = Some(("this server needs a password: type it beside Connect".into(), AMBER));
+                return;
+            }
+        }
+        let name = entry.as_ref().and_then(|e| e.info()).map(|i| i.hostname.clone()).unwrap_or_default();
+        if self.start(Mode::Join { target: key.clone(), password: self.password.clone() }) {
+            self.settings.add_recent(&key, &name);
+            self.browser.ensure(&key);
+            self.changed();
+            let msg = format!("starting the game, joining {}{}", if name.is_empty() { key.clone() } else { format!("{name} ({key})") }, note.map(|n| format!(" ({n})")).unwrap_or_default());
+            self.message = Some((msg, GREEN));
+        }
+    }
+
+    fn host(&mut self) {
+        if self.start(Mode::Host) {
+            self.message = Some((format!("starting the game as host on UDP {}", self.settings.port), GREEN));
+        }
+    }
+
+    fn tick(&mut self) {
+        let now = Instant::now();
+        if let Some(g) = self.game.as_mut()
+            && let Some(mut o) = g.poll()
+        {
+            if o.log.is_none() && !o.ok() {
+                o.log = newest_log(&self.pack.dir);
+            }
+            self.message = Some((o.summary(), if o.ok() { GREEN } else { RED }));
+            self.outcome = Some(o);
+            self.game = None;
+        }
+        for (target, name) in self.browser.poll(now) {
+            if self.settings.rename(&target, &name) {
+                self.changed();
+            }
+        }
+        if self.refreshed.is_none_or(|t| now.saturating_duration_since(t) >= REFRESH_EVERY) && self.tab != Tab::Settings {
+            self.refresh();
+        }
+        if now.saturating_duration_since(self.pack_at) >= Duration::from_secs(5) {
+            self.recheck_pack();
+        }
+        if self.dirty.is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_millis(600)) {
+            self.save_now();
+        }
+    }
+
+    fn top(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.heading(RichText::new("vimp").strong());
+            ui.separator();
+            let before = self.tab;
+            ui.selectable_value(&mut self.tab, Tab::Lan, "LAN");
+            ui.selectable_value(&mut self.tab, Tab::Favourites, format!("Favourites ({})", self.settings.favourites.len()));
+            ui.selectable_value(&mut self.tab, Tab::Recent, format!("Recent ({})", self.settings.recent.len()));
+            ui.selectable_value(&mut self.tab, Tab::Settings, "Settings");
+            if before != self.tab && self.tab != Tab::Settings {
+                self.refresh();
+                self.settings.tab = match self.tab {
+                    Tab::Favourites => "favourites",
+                    Tab::Recent => "recent",
+                    _ => "lan",
+                }
+                .into();
+                self.changed();
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Refresh").clicked() {
+                    self.refresh();
+                }
+                if self.browser.waiting() {
+                    ui.spinner();
+                }
+            });
+        });
+    }
+
+    fn rows(&self) -> Vec<vimp_launcher::browser::Entry> {
+        let port = self.settings.port;
+        let keys = |list: &[settings::Saved]| list.iter().filter_map(|s| key_of(&s.target, port)).collect::<Vec<_>>();
+        match self.tab {
+            Tab::Lan => self.browser.entries.iter().filter(|e| e.lan).cloned().collect(),
+            Tab::Favourites => keys(&self.settings.favourites).iter().filter_map(|k| self.browser.get(k).cloned()).collect(),
+            Tab::Recent => keys(&self.settings.recent).iter().filter_map(|k| self.browser.get(k).cloned()).collect(),
+            Tab::Settings => Vec::new(),
+        }
+    }
+
+    fn saved_name(&self, target: &str) -> String {
+        self.settings.favourites.iter().chain(self.settings.recent.iter()).find(|s| s.target.eq_ignore_ascii_case(target)).map(|s| s.name.clone()).unwrap_or_default()
+    }
+
+    fn server_list(&mut self, ui: &mut egui::Ui) {
+        let rows = self.rows();
+        let ours = self.pack.protocol();
+        if rows.is_empty() {
+            ui.add_space(20.0);
+            ui.weak(match self.tab {
+                Tab::Lan => "No servers found on your network yet. A game that hosts (F7 > Host, or Host below) shows up here.",
+                Tab::Favourites => "No favourites. Select a server and press Favourite, or type an address below.",
+                _ => "Servers you join show up here.",
+            });
+            return;
+        }
+        let mut join = None;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            egui::Grid::new("servers").striped(true).num_columns(7).min_col_width(40.0).spacing([14.0, 6.0]).show(ui, |ui| {
+                for h in ["", "Name", "Players", "Ping", "Lock", "Protocol", "Address"] {
+                    ui.label(RichText::new(h).strong());
+                }
+                ui.end_row();
+                for e in &rows {
+                    let fav = self.settings.is_favourite(&e.target);
+                    ui.label(if fav { RichText::new("*").color(AMBER).strong() } else { RichText::new(" ") });
+                    let v = verdict(&e.status, ours);
+                    let (name, players, ping, lock, proto) = match &e.status {
+                        Status::Up { info, ping_ms } => (
+                            if info.hostname.is_empty() { "(no name)".to_string() } else { info.hostname.clone() },
+                            format!("{}/{}", info.clients, info.max_clients),
+                            format!("{ping_ms} ms"),
+                            match info.password {
+                                Some(true) => "password",
+                                Some(false) => "open",
+                                None => "?",
+                            }
+                            .to_string(),
+                            info.protocol.map_or("?".into(), |p| p.to_string()),
+                        ),
+                        Status::Asking => (self.saved_name(&e.target), "...".into(), "...".into(), String::new(), String::new()),
+                        Status::NoAnswer(why) => (format!("{} ({why})", self.saved_name(&e.target)).trim().to_string(), "-".into(), "-".into(), String::new(), String::new()),
+                        Status::NotAsked => (
+                            format!("{} (room code: needs a rendezvous service to be asked)", self.saved_name(&e.target)).trim().to_string(),
+                            "-".into(),
+                            "-".into(),
+                            String::new(),
+                            String::new(),
+                        ),
+                    };
+                    let selected = self.selected.as_deref() == Some(e.target.as_str());
+                    let name_text = match v {
+                        Verdict::Mismatch { .. } => RichText::new(name).color(RED),
+                        _ if matches!(e.status, Status::Up { .. }) => RichText::new(name),
+                        _ => RichText::new(name).weak(),
+                    };
+                    let r = ui.selectable_label(selected, name_text);
+                    if r.clicked() {
+                        self.selected = Some(e.target.clone());
+                    }
+                    if r.double_clicked() {
+                        join = Some(e.target.clone());
+                    }
+                    ui.label(players);
+                    ui.label(ping);
+                    ui.label(if lock == "password" { RichText::new(lock).color(AMBER) } else { RichText::new(lock) });
+                    match v {
+                        Verdict::Mismatch { server, ours } => {
+                            ui.label(RichText::new(format!("{server} (yours {ours}): can't join")).color(RED).strong());
+                        }
+                        _ => {
+                            ui.label(proto);
+                        }
+                    }
+                    ui.monospace(&e.target);
+                    ui.end_row();
+                }
+            });
+        });
+        if let Some(t) = join {
+            self.join(&t);
+        }
+    }
+
+    fn side(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Server");
+        let sel = self.selected.clone().and_then(|t| self.browser.get(&t).cloned());
+        match &sel {
+            None => {
+                ui.weak("Select a server in the list.");
+            }
+            Some(e) => {
+                let info = e.info();
+                ui.label(RichText::new(info.map_or_else(|| self.saved_name(&e.target), |i| i.hostname.clone())).strong());
+                ui.monospace(&e.target);
+                if let Some(i) = info {
+                    ui.label(format!("{} of {} players", i.clients, i.max_clients));
+                    if !i.version.is_empty() {
+                        ui.label(format!("vimp {}", i.version));
+                    }
+                }
+                let v = verdict(&e.status, self.pack.protocol());
+                if let Verdict::Mismatch { server, ours } = v {
+                    ui.label(RichText::new(format!("Protocol {server}: your pack speaks {ours}. You need the same pack as the host.")).color(RED));
+                }
+                ui.horizontal(|ui| {
+                    let blocked = self.blocked();
+                    let can = blocked.is_none() && !matches!(v, Verdict::Mismatch { .. });
+                    let r = ui.add_enabled(can, egui::Button::new(RichText::new("Connect").strong()));
+                    let r = match (&blocked, v) {
+                        (Some(b), _) => r.on_disabled_hover_text(b.clone()),
+                        (None, Verdict::Mismatch { .. }) => r.on_disabled_hover_text("protocol mismatch"),
+                        _ => r,
+                    };
+                    if r.clicked() {
+                        self.join(&e.target.clone());
+                    }
+                    let fav = self.settings.is_favourite(&e.target);
+                    if ui.button(if fav { "Unfavourite" } else { "Favourite" }).clicked() {
+                        let name = info.map(|i| i.hostname.clone()).unwrap_or_else(|| self.saved_name(&e.target));
+                        self.settings.toggle_favourite(&e.target, &name);
+                        self.changed();
+                    }
+                });
+                if info.and_then(|i| i.password) == Some(true) {
+                    ui.label(RichText::new("Needs a password (type it below).").color(AMBER));
+                }
+            }
+        }
+        ui.separator();
+        ui.heading("Pack");
+        ui.small(self.pack.dir.display().to_string());
+        let problems = self.pack.problems();
+        if problems.is_empty() {
+            ui.label(RichText::new("Ready").color(GREEN));
+            ui.small(format!("protocol {}{}", self.pack.protocol(), if self.pack.protocol.is_none() { " (assumed)" } else { "" }));
+        }
+        for p in problems {
+            ui.label(RichText::new(p).color(RED));
+        }
+        for n in self.pack.notes() {
+            ui.small(RichText::new(n).color(AMBER));
+        }
+        ui.separator();
+        ui.heading("Game");
+        if let Some(g) = &self.game {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("running");
+            });
+            if let Some(l) = g.output.last() {
+                ui.small(l.clone());
+            }
+        } else if let Some(o) = &self.outcome {
+            ui.label(RichText::new(o.summary()).color(if o.ok() { GREEN } else { RED }));
+            if let Some(log) = o.log.clone()
+                && ui.button("Show the log").clicked()
+            {
+                // Explorer with the file selected; nothing else is started.
+                let _ = std::process::Command::new("explorer.exe").arg(format!("/select,{}", log.display())).spawn();
+            }
+        } else {
+            ui.weak("not running");
+        }
+        let has_output = self.game.as_ref().is_some_and(|g| !g.output.is_empty()) || self.outcome.as_ref().is_some_and(|o| !o.tail.is_empty());
+        if has_output {
+            ui.checkbox(&mut self.show_output, "Show the start script's output");
+        }
+        if self.show_output {
+            let lines: Vec<String> = match (&self.game, &self.outcome) {
+                (Some(g), _) => g.output.iter().rev().take(25).rev().cloned().collect(),
+                (None, Some(o)) => o.tail.clone(),
+                _ => Vec::new(),
+            };
+            egui::ScrollArea::vertical().id_salt("output").max_height(220.0).stick_to_bottom(true).show(ui, |ui| {
+                for l in lines {
+                    ui.small(RichText::new(l).monospace());
+                }
+            });
+        }
+    }
+
+    fn bottom(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label("Direct connect");
+            let r = ui.add(egui::TextEdit::singleline(&mut self.direct).hint_text("ip:port, address code XXXXX-XXXXX or room code").desired_width(300.0));
+            ui.label("Password");
+            ui.add(egui::TextEdit::singleline(&mut self.password).password(true).desired_width(120.0));
+            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let blocked = self.blocked();
+            let go = ui.add_enabled(blocked.is_none(), egui::Button::new(RichText::new("Connect").strong()));
+            let go = match &blocked {
+                Some(b) => go.on_disabled_hover_text(b.clone()),
+                None => go,
+            };
+            let typed = self.direct.trim().to_string();
+            if (go.clicked() || (enter && blocked.is_none())) && !typed.is_empty() {
+                if let Some(k) = key_of(&typed, self.settings.port) {
+                    self.selected = Some(k.clone());
+                    self.browser.ensure(&k);
+                }
+                self.join(&typed);
+            } else if go.clicked() && self.selected.is_some() {
+                let t = self.selected.clone().unwrap_or_default();
+                self.join(&t);
+            }
+            if r.changed()
+                && let Some(k) = key_of(&typed, self.settings.port)
+            {
+                self.browser.ensure(&k);
+                self.browser.ask(&k, resolve(&self.settings.rendezvous), Instant::now());
+            }
+            ui.separator();
+            let host = ui.add_enabled(blocked.is_none(), egui::Button::new(RichText::new("Host").strong()));
+            let host = host.on_hover_text(format!("Start the game hosting on UDP {} (F7 shows your code). Others need UDP {} open.", self.settings.port, self.settings.port));
+            if host.clicked() {
+                self.host();
+            }
+        });
+        if !self.direct.trim().is_empty() && key_of(&self.direct, self.settings.port).is_none() {
+            ui.small(RichText::new("not an address or code").color(AMBER));
+        }
+        if let Some((m, c)) = &self.message {
+            ui.label(RichText::new(m).color(*c));
+        }
+        ui.add_space(4.0);
+    }
+
+    fn settings_tab(&mut self, ui: &mut egui::Ui) {
+        let mut changed = false;
+        egui::Grid::new("settings").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
+            ui.label("Your name");
+            changed |= ui.add(egui::TextEdit::singleline(&mut self.settings.name).desired_width(240.0)).changed();
+            ui.end_row();
+            ui.label("Pack folder");
+            changed |= ui.add(egui::TextEdit::singleline(&mut self.settings.pack_dir).hint_text(self.exe_dir.display().to_string()).desired_width(420.0)).changed();
+            ui.end_row();
+            ui.label("");
+            ui.small("The folder with play.bat and play.ps1. Empty: the launcher's own folder.");
+            ui.end_row();
+            ui.label("Game folder");
+            let hint = if self.pack.game_dir.as_os_str().is_empty() { "the folder with game_scarlett_master.exe".to_string() } else { self.pack.game_dir.display().to_string() };
+            changed |= ui.add(egui::TextEdit::singleline(&mut self.settings.game_dir).hint_text(hint).desired_width(420.0)).changed();
+            ui.end_row();
+            ui.label("");
+            ui.small("Empty: the folder play.bat remembered (game-dir.txt).");
+            ui.end_row();
+            ui.label("Console profile");
+            let before = self.settings.console;
+            egui::ComboBox::from_id_salt("console").selected_text(self.settings.console.arg()).show_ui(ui, |ui| {
+                ui.selectable_value(&mut self.settings.console, Console::SeriesX, "series-x (default)");
+                ui.selectable_value(&mut self.settings.console, Console::SeriesS, "series-s (1080p, lighter)");
+            });
+            changed |= before != self.settings.console;
+            ui.end_row();
+            ui.label("Keep RAM (GB)");
+            changed |= ui.add(egui::DragValue::new(&mut self.settings.keep_ram_gb).range(0..=KEEP_RAM_MAX)).on_hover_text("0: no RAM floor (PCs with 16 GB)").changed();
+            ui.end_row();
+            ui.label("Shared world");
+            changed |= ui.checkbox(&mut self.settings.run_world, "this PC runs the shared peds and traffic (-RunWorld)").changed();
+            ui.end_row();
+            ui.label("Host port (UDP)");
+            changed |= ui.add(egui::DragValue::new(&mut self.settings.port).range(1024..=65535)).changed();
+            ui.end_row();
+            ui.label("Rendezvous service");
+            changed |= ui.add(egui::TextEdit::singleline(&mut self.settings.rendezvous).hint_text("host:port, for room codes (empty: vimp.ini's)").desired_width(300.0)).changed();
+            ui.end_row();
+        });
+        ui.add_space(8.0);
+        ui.small(format!("Saved in {}", self.ini_path.display()));
+        if changed {
+            self.changed();
+            self.recheck_pack();
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.tick();
+        egui::Panel::top("top").show(ui, |ui| self.top(ui));
+        egui::Panel::bottom("bottom").show(ui, |ui| self.bottom(ui));
+        if self.tab != Tab::Settings {
+            egui::Panel::right("side").default_size(300.0).min_size(240.0).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("side").show(ui, |ui| self.side(ui));
+            });
+        }
+        egui::CentralPanel::default_margins().show(ui, |ui| match self.tab {
+            Tab::Settings => self.settings_tab(ui),
+            _ => self.server_list(ui),
+        });
+        let busy = self.game.is_some() || self.browser.waiting();
+        ui.ctx().request_repaint_after(if busy { Duration::from_millis(100) } else { Duration::from_millis(500) });
+        if ui.input(|i| i.viewport().close_requested()) && self.dirty.is_some() {
+            self.save_now();
+        }
+    }
+}
+
+fn main() -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_title("vimp launcher").with_inner_size([1120.0, 680.0]).with_min_inner_size([820.0, 480.0]),
+        ..Default::default()
+    };
+    eframe::run_native("vimp launcher", options, Box::new(|_cc| Ok(Box::new(App::new()))))
+}

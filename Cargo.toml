@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/vimp-proto", "crates/vimp-net", "crates/vimp-script", "crates/vimp-server", "crates/vimp-client", "crates/vimp-asi"]
+members = ["crates/vimp-proto", "crates/vimp-net", "crates/vimp-script", "crates/vimp-server", "crates/vimp-client", "crates/vimp-asi", "crates/vimp-launcher"]
 
 [workspace.package]
 version = "0.1.0"

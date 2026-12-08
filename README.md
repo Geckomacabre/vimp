@@ -17,6 +17,7 @@ Larp only (title build b99f876b74d4a77f).
 | `crates/vimp-script` | the Lua runtime: one Lua state per resource, the FiveM API (`prelude.lua`), manifests, NUI-lite pages, natives by name |
 | `crates/vimp-server` | the server: handshake, players, snapshots, events, state bags, server-authoritative entity ownership, deferrals, `server.cfg`, ACEs, resource manager and console; `vimp-server.exe` |
 | `crates/vimp-client` | the client core, independent of the game (`Game` trait): join, download and hash check, local player streaming, remote players and entities with interpolation, overlay UI (menu, chat), client resources; `StubGame` for tests |
+| `crates/vimp-launcher` | `vimp-launcher.exe`: a FiveM-style launcher, the server browser (LAN, favourites, recent, direct connect, codes) and the game started through the pack's `play.ps1` |
 | `crates/vimp-asi` | `vimp.asi`: the client and listen server inside Larp, the `Game` trait on Script Hook VI natives and Larp's `script_call` |
 | `resources/` | default resources (original code): spawnmanager, mapmanager, sessionmanager, chat, playernames, basic-gamemode, hardcap, rconlog, and `example` |
 | `server.cfg` | the default config for those resources |
@@ -75,6 +76,7 @@ cargo build --release
 - `target\release\vimp.dll` is the plugin: copy it as `vimp.asi` (a release build is staged
   at `dist\vimp.asi`; `dist\` is not committed).
 - `target\release\vimp-server.exe` is the dedicated server.
+- `target\release\vimp-launcher.exe` is the launcher (see Launcher under Playing).
 
 Tests (all offline, no game): `cargo test --workspace`. They include a loopback test with a
 real server and simulated clients over UDP (`crates/vimp-client/tests/loopback.rs`), the
@@ -101,6 +103,29 @@ default resources end to end with two and three clients (`tests/resources.rs`), 
   rendezvous service (`vimp-server --rendezvous 0.0.0.0:30199` on any public machine;
   `rendezvous=` in `vimp.ini` and `sv_rendezvous` in `server.cfg`), which punches through
   most home NATs.
+
+### Launcher
+
+`vimp-launcher.exe` goes in the pack's folder, beside `play.bat` (or set the pack folder in its
+Settings). It keeps its settings, favourites and recent servers in `vimp-launcher.ini` beside
+itself; passwords are not saved.
+
+- **Servers.** LAN: found by a broadcast status query on UDP 30120-30123 (and the host port).
+  Favourites, Recent, and Direct connect (`ip:port`, an IP, an address code or a room code;
+  room codes need a rendezvous service in Settings). Each server shows its name, players/max,
+  ping, password lock and protocol. A server on another protocol than the pack's `vimp.asi` is
+  shown in red and cannot be joined.
+- **Connect / Host.** The launcher checks the pack (`play.ps1`, `larp\larp.exe`,
+  `shvi\scripts\vimp.asi` and its protocol, the game folder), then starts `play.ps1` with
+  `-GameDir`, `-Name`, `-Console`, `-KeepRamGB` and `-RunWorld` from its settings, and
+  `VIMP_JOIN`, `VIMP_HOST`, `VIMP_PASSWORD`, `VIMP_PORT` and `VIMP_RENDEZVOUS` in the environment.
+  It shows how the game ended and, if it failed, the log's path.
+- **Status query.** Out of band on the server's own port, Quake/FiveM style:
+  `\xFF\xFF\xFF\xFF getinfo <challenge>` (the launcher pads it to 240 bytes) is answered with
+  `infoResponse\n\hostname\..\clients\..\sv_maxclients\..\protocol\..\challenge\..\needpass\0|1\vimp\<build>`.
+  Dedicated and listen servers answer alike; older servers leave out the last two keys.
+- `VIMP_LAUNCHER_BIND` (e.g. `127.0.0.1:0` or one adapter's address) sets the address the
+  launcher's query socket binds.
 
 ### vimp.ini
 
@@ -253,3 +278,7 @@ well beyond a plugin table slot.
 
 GPL-3.0-or-later. The default resources are original code following the shape of FiveM's
 cfx-server-data resources (MIT) without copying them.
+
+Credits for ideas (no code copied): the launcher pads its status query so an answer is never
+larger than the question, as RDR2 Co-op's LAN query does (github.com/BigCheeseThe3st/rdr2-coop,
+GPL-3.0); the status query follows Quake's and FiveM's `getinfo`.

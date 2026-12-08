@@ -1,0 +1,19 @@
+[package]
+name = "vimp-launcher"
+description = "vimp's launcher: a server browser (LAN, favourites, recent, direct connect, codes) that starts the game through the pack's play.ps1"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+vimp-proto.workspace = true
+vimp-net.workspace = true
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow"] }
+
+[dev-dependencies]
+vimp-server.workspace = true
+
+[[bin]]
+name = "vimp-launcher"
+path = "src/main.rs"
