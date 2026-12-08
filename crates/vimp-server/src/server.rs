@@ -141,6 +141,8 @@ pub struct Server {
     pub rendezvous: Option<SocketAddr>,
     /// The room code the service gave.
     pub room_code: Option<String>,
+    /// Also on the service's public server list (`sv_public 1`).
+    pub public: bool,
     rv_secret: String,
     rv_sent: Option<Instant>,
 }
@@ -178,6 +180,7 @@ impl Server {
             rcon_password: String::new(),
             rendezvous: None,
             room_code: None,
+            public: false,
             rv_secret: {
                 let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
                 format!("{:016x}", (t as u64) ^ (u64::from(std::process::id()) << 32) ^ 0x9E37_79B9_7F4A_7C15)
@@ -320,7 +323,7 @@ impl Server {
             && self.rv_sent.is_none_or(|t| now.saturating_duration_since(t) >= vimp_net::punch::REFRESH)
         {
             self.rv_sent = Some(now);
-            let msg = format!("rv register {}", self.rv_secret);
+            let msg = format!("rv register {}{}", self.rv_secret, if self.public { " public" } else { "" });
             self.net.send_oob(rv, msg.as_bytes());
         }
         let now_ms = self.now_ms();

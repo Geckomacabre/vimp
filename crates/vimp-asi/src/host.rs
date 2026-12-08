@@ -21,7 +21,8 @@ pub struct ListenServer {
 
 impl ListenServer {
     /// Boots `cfg` (or defaults with no resources if it is missing) on UDP `port`.
-    pub fn start(cfg: &Path, port: u16, rendezvous: Option<String>) -> Result<Self, String> {
+    /// `public`: also list it on the rendezvous service's public list (or server.cfg's sv_public).
+    pub fn start(cfg: &Path, port: u16, rendezvous: Option<String>, public: bool) -> Result<Self, String> {
         let stop = Arc::new(AtomicBool::new(false));
         let (log_tx, log_rx) = mpsc::channel::<String>();
         let (cmd_tx, cmd_rx) = mpsc::channel::<String>();
@@ -31,7 +32,7 @@ impl ListenServer {
         let thread = std::thread::Builder::new()
             .name("vimp-server".into())
             .spawn(move || {
-                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| serve(&cfg, port, rendezvous, &stop2, &log_tx, &cmd_rx, &ready_tx, &room2)));
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| serve(&cfg, port, rendezvous, public, &stop2, &log_tx, &cmd_rx, &ready_tx, &room2)));
                 if r.is_err() {
                     let _ = log_tx.send("vimp: the listen server stopped on an internal error (panic)".into());
                     let _ = ready_tx.send(Err("internal error".into()));
@@ -74,6 +75,7 @@ fn serve(
     cfg: &Path,
     port: u16,
     rendezvous: Option<String>,
+    public: bool,
     stop: &AtomicBool,
     log: &mpsc::Sender<String>,
     commands: &mpsc::Receiver<String>,
@@ -96,6 +98,7 @@ fn serve(
     if rendezvous.is_some() {
         boot.rendezvous = rendezvous;
     }
+    boot.public |= public;
     let mut server = match vimp_server::boot(&boot, &[]) {
         Ok(s) => s,
         Err(e) => {

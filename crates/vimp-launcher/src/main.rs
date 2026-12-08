@@ -18,6 +18,7 @@ const AMBER: Color32 = Color32::from_rgb(230, 180, 70);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
+    Public,
     Lan,
     Favourites,
     Recent,
@@ -66,6 +67,7 @@ impl App {
             tab: match settings_tab.as_str() {
                 "favourites" => Tab::Favourites,
                 "recent" => Tab::Recent,
+                "public" => Tab::Public,
                 _ => Tab::Lan,
             },
             selected: None,
@@ -116,7 +118,7 @@ impl App {
             .collect();
         self.browser.keep_only(&keep);
         self.browser.default_port = self.settings.port;
-        self.browser.refresh(rv, Instant::now());
+        self.browser.refresh(rv, self.settings.show_public, Instant::now());
         self.refreshed = Some(Instant::now());
     }
 
@@ -130,6 +132,7 @@ impl App {
             run_world: self.settings.run_world,
             rendezvous: self.settings.rendezvous.clone(),
             port: self.settings.port,
+            public: self.settings.list_my_server,
             mode,
         }
     }
@@ -233,6 +236,12 @@ impl App {
             ui.heading(RichText::new("vimp").strong());
             ui.separator();
             let before = self.tab;
+            if self.settings.show_public {
+                let n = self.browser.entries.iter().filter(|e| e.public).count();
+                ui.selectable_value(&mut self.tab, Tab::Public, format!("Public ({n})"));
+            } else if self.tab == Tab::Public {
+                self.tab = Tab::Lan;
+            }
             ui.selectable_value(&mut self.tab, Tab::Lan, "LAN");
             ui.selectable_value(&mut self.tab, Tab::Favourites, format!("Favourites ({})", self.settings.favourites.len()));
             ui.selectable_value(&mut self.tab, Tab::Recent, format!("Recent ({})", self.settings.recent.len()));
@@ -242,6 +251,7 @@ impl App {
                 self.settings.tab = match self.tab {
                     Tab::Favourites => "favourites",
                     Tab::Recent => "recent",
+                    Tab::Public => "public",
                     _ => "lan",
                 }
                 .into();
@@ -263,6 +273,7 @@ impl App {
         let keys = |list: &[settings::Saved]| list.iter().filter_map(|s| key_of(&s.target, port)).collect::<Vec<_>>();
         match self.tab {
             Tab::Lan => self.browser.entries.iter().filter(|e| e.lan).cloned().collect(),
+            Tab::Public => self.browser.entries.iter().filter(|e| e.public).cloned().collect(),
             Tab::Favourites => keys(&self.settings.favourites).iter().filter_map(|k| self.browser.get(k).cloned()).collect(),
             Tab::Recent => keys(&self.settings.recent).iter().filter_map(|k| self.browser.get(k).cloned()).collect(),
             Tab::Settings => Vec::new(),
@@ -281,6 +292,8 @@ impl App {
             ui.weak(match self.tab {
                 Tab::Lan => "No servers found on your network yet. A game that hosts (F7 > Host, or Host below) shows up here.",
                 Tab::Favourites => "No favourites. Select a server and press Favourite, or type an address below.",
+                Tab::Public if self.settings.rendezvous.trim().is_empty() => "The public list comes from the rendezvous service: set one in Settings.",
+                Tab::Public => "No public servers listed right now.",
                 _ => "Servers you join show up here.",
             });
             return;
@@ -343,7 +356,10 @@ impl App {
                             ui.label(proto);
                         }
                     }
-                    ui.monospace(&e.target);
+                    ui.monospace(match (&e.room, e.addr) {
+                        (Some(code), Some(addr)) => format!("{code}  {addr}"),
+                        _ => e.target.clone(),
+                    });
                     ui.end_row();
                 }
             });
@@ -536,6 +552,14 @@ impl App {
             ui.end_row();
             ui.label("Rendezvous service");
             changed |= ui.add(egui::TextEdit::singleline(&mut self.settings.rendezvous).hint_text("host:port, for room codes (empty: vimp.ini's)").desired_width(300.0)).changed();
+            ui.end_row();
+            ui.label("Public list");
+            changed |= ui.checkbox(&mut self.settings.show_public, "show the rendezvous service's public server list").changed();
+            ui.end_row();
+            ui.label("");
+            changed |= ui
+                .checkbox(&mut self.settings.list_my_server, "when I host, put my server on that list (anyone can see its name and address)")
+                .changed();
             ui.end_row();
         });
         ui.add_space(8.0);

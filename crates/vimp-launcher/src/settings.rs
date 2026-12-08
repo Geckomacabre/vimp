@@ -29,9 +29,9 @@ pub struct Settings {
     pub rendezvous: String,
     /// The UDP port this PC hosts on.
     pub port: u16,
-    /// A public server list (`http://host:port`); empty: off.
-    pub public_list: String,
-    /// Put this PC's server on the public list when hosting.
+    /// Show the rendezvous service's public server list (off by default).
+    pub show_public: bool,
+    /// Hosting: put this PC's server on that list (off by default).
     pub list_my_server: bool,
     /// The list shown last (lan, favourites, recent).
     pub tab: String,
@@ -50,7 +50,7 @@ impl Default for Settings {
             run_world: false,
             rendezvous: String::new(),
             port: 30120,
-            public_list: String::new(),
+            show_public: false,
             list_my_server: false,
             tab: "lan".into(),
             favourites: Vec::new(),
@@ -93,7 +93,7 @@ impl Settings {
                 "run_world" => s.run_world = v == "1",
                 "rendezvous" => s.rendezvous = v.to_string(),
                 "port" => s.port = v.parse().ok().filter(|p| *p != 0).unwrap_or(s.port),
-                "public_list" => s.public_list = v.to_string(),
+                "show_public" => s.show_public = v == "1",
                 "list_my_server" => s.list_my_server = v == "1",
                 "tab" => s.tab = v.to_ascii_lowercase(),
                 "favourite" => s.favourites.extend(parse_saved(v)),
@@ -116,7 +116,7 @@ impl Settings {
         t += &one("run_world", if self.run_world { "1" } else { "0" });
         t += &one("rendezvous", &self.rendezvous);
         t += &one("port", &self.port.to_string());
-        t += &one("public_list", &self.public_list);
+        t += &one("show_public", if self.show_public { "1" } else { "0" });
         t += &one("list_my_server", if self.list_my_server { "1" } else { "0" });
         t += &one("tab", &self.tab);
         t += "\n[servers]\n";

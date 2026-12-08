@@ -46,6 +46,8 @@ pub struct Entry {
     pub addr: Option<SocketAddr>,
     pub room: Option<String>,
     pub lan: bool,
+    /// On the rendezvous service's public list (joined by its room code).
+    pub public: bool,
     pub status: Status,
     asked: Option<Instant>,
 }
@@ -56,7 +58,7 @@ impl Entry {
             JoinTarget::Addr(a) => (a.to_string(), Some(a), None),
             JoinTarget::Room(c) => (c.clone(), None, Some(c)),
         };
-        Some(Self { target, addr, room, lan: false, status: Status::NotAsked, asked: None })
+        Some(Self { target, addr, room, lan: false, public: false, status: Status::NotAsked, asked: None })
     }
 
     pub fn info(&self) -> Option<&ServerInfo> {
@@ -126,9 +128,13 @@ impl Browser {
         e.asked = Some(now);
     }
 
-    /// Asks every entry, and the LAN. LAN servers that do not answer again go away.
-    pub fn refresh(&mut self, rendezvous: Option<SocketAddr>, now: Instant) {
-        self.entries.retain(|e| !e.lan);
+    /// Asks every entry, and the LAN (and the public list if `public`). LAN and public servers
+    /// that are not found again go away.
+    pub fn refresh(&mut self, rendezvous: Option<SocketAddr>, public: bool, now: Instant) {
+        self.entries.retain(|e| !e.lan && !e.public);
+        if let (true, Some(rv), Some(p)) = (public, rendezvous, self.prober.as_mut()) {
+            p.list_public(rv, now);
+        }
         let targets: Vec<String> = self.entries.iter().map(|e| e.target.clone()).collect();
         for t in targets {
             self.ask(&t, rendezvous, now);
@@ -144,7 +150,7 @@ impl Browser {
 
     /// Drops entries no longer saved, typed or found on the LAN.
     pub fn keep_only(&mut self, keep: &[String]) {
-        self.entries.retain(|e| e.lan || keep.contains(&e.target));
+        self.entries.retain(|e| e.lan || e.public || keep.contains(&e.target));
     }
 
     /// Takes answers in; returns (target, server name) for each answer (to rename saved ones).
@@ -170,7 +176,7 @@ impl Browser {
                                     e.lan = true;
                                     e.status = status;
                                 }
-                                None => self.entries.push(Entry { target: key, addr: Some(a.from), room: None, lan: true, status, asked: Some(now) }),
+                                None => self.entries.push(Entry { target: key, addr: Some(a.from), room: None, lan: true, public: false, status, asked: Some(now) }),
                             }
                         }
                     }
@@ -179,6 +185,27 @@ impl Browser {
                     for e in self.entries.iter_mut().filter(|e| e.room.as_deref() == Some(code.as_str())) {
                         e.addr = Some(host);
                         e.asked = Some(now);
+                    }
+                }
+                Reply::Public { rooms } => {
+                    for (code, host) in rooms {
+                        match self.entries.iter_mut().find(|e| e.target == code) {
+                            Some(e) => {
+                                e.public = true;
+                                e.addr = Some(host);
+                                e.status = Status::Asking;
+                                e.asked = Some(now);
+                            }
+                            None => self.entries.push(Entry {
+                                target: code.clone(),
+                                addr: Some(host),
+                                room: Some(code),
+                                lan: false,
+                                public: true,
+                                status: Status::Asking,
+                                asked: Some(now),
+                            }),
+                        }
                     }
                 }
                 Reply::RoomUnknown { code } => {
@@ -231,6 +258,59 @@ mod tests {
     }
 
     #[test]
+    fn public_list_through_a_real_rendezvous_service() {
+        use std::time::Duration;
+        let mut rv_host = vimp_net::Host::server("127.0.0.1:0".parse().unwrap(), 0).unwrap();
+        let rv_addr = rv_host.local_addr().unwrap();
+        let mut rv = vimp_net::punch::Rendezvous::new(5);
+        let server = |name: &str, public: bool| {
+            let mut s = vimp_server::Server::new(
+                vimp_server::ServerConfig { endpoint: "127.0.0.1:0".parse().unwrap(), hostname: name.into(), ..Default::default() },
+                Box::new(vimp_server::NoScripts),
+            )
+            .unwrap();
+            s.rendezvous = Some(rv_addr);
+            s.public = public;
+            s
+        };
+        let mut listed = server("listed", true);
+        let mut private = server("private", false);
+        let mut pump = |listed: &mut vimp_server::Server, private: &mut vimp_server::Server| {
+            let now = Instant::now();
+            listed.tick(now);
+            private.tick(now);
+            rv_host.update(now);
+            while let Some(e) = rv_host.poll() {
+                if let vimp_net::Event::Oob(from, d) = e {
+                    for (to, reply) in rv.handle(from, &String::from_utf8_lossy(&d), now) {
+                        rv_host.send_oob(to, reply.as_bytes());
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let t = Instant::now();
+        while (listed.room_code.is_none() || private.room_code.is_none()) && t.elapsed() < Duration::from_secs(5) {
+            pump(&mut listed, &mut private);
+        }
+        let code = listed.room_code.clone().expect("registered");
+        let mut b = Browser::with_prober(Prober::bind("127.0.0.1:0".parse().unwrap()).unwrap(), 30120);
+        b.refresh(Some(rv_addr), true, Instant::now());
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(5) && !b.get(&code).is_some_and(|e| matches!(e.status, Status::Up { .. })) {
+            pump(&mut listed, &mut private);
+            b.poll(Instant::now());
+        }
+        let e = b.get(&code).expect("the public server is listed by its room code");
+        assert!(e.public && e.room.as_deref() == Some(code.as_str()));
+        assert_eq!(e.info().map(|i| i.hostname.as_str()), Some("listed"));
+        assert_eq!(b.entries.iter().filter(|e| e.public).count(), 1, "the private server is not listed");
+        // Off: the list is not read, and listed entries go at the next refresh.
+        b.refresh(Some(rv_addr), false, Instant::now());
+        assert!(b.get(&code).is_none());
+    }
+
+    #[test]
     fn a_real_server_answers_into_its_entry() {
         let mut server = vimp_server::Server::new(
             vimp_server::ServerConfig { endpoint: "127.0.0.1:0".parse().unwrap(), hostname: "unit".into(), password: "x".into(), ..Default::default() },
@@ -243,7 +323,7 @@ mod tests {
         b.ensure("203.0.113.1:9"); // nothing there (TEST-NET-3)
         b.ensure("QQQQQQ"); // a room with no rendezvous: not asked
         let t0 = Instant::now();
-        b.refresh(None, t0);
+        b.refresh(None, false, t0);
         let mut named = Vec::new();
         let t = Instant::now();
         while t.elapsed() < std::time::Duration::from_secs(3) && !matches!(b.get(&key).unwrap().status, Status::Up { .. }) {

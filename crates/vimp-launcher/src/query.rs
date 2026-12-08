@@ -37,7 +37,12 @@ pub enum Reply {
     /// A room code's host, from the rendezvous service (it is queried next).
     Room { code: String, host: SocketAddr },
     RoomUnknown { code: String },
+    /// Rooms on the rendezvous service's public list (their hosts are asked next).
+    Public { rooms: Vec<(String, SocketAddr)> },
 }
+
+/// Most pages of the public list read (20 rooms a page).
+pub const MAX_LIST_PAGES: u32 = 10;
 
 struct Asked {
     at: Instant,
@@ -48,6 +53,8 @@ pub struct Prober {
     sock: UdpSocket,
     asked: HashMap<String, Asked>,
     rooms: HashMap<String, (SocketAddr, Instant)>,
+    /// The public list being read: (service, next page, asked at).
+    listing: Option<(SocketAddr, u32, Instant)>,
     rng: u64,
     /// Datagrams as they arrived (time, sender, bytes), from the reader thread.
     incoming: mpsc::Receiver<(Instant, SocketAddr, Vec<u8>)>,
@@ -125,7 +132,7 @@ impl Prober {
         if let Some(ip) = lan_ip() {
             local_ips.push(IpAddr::V4(ip));
         }
-        Ok(Self { sock, asked: HashMap::new(), rooms: HashMap::new(), rng: seed, incoming, local_ips })
+        Ok(Self { sock, asked: HashMap::new(), rooms: HashMap::new(), listing: None, rng: seed, incoming, local_ips })
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -166,9 +173,15 @@ impl Prober {
         self.rooms.insert(code.to_string(), (rendezvous, now));
     }
 
+    /// Reads the rendezvous service's public server list (page by page).
+    pub fn list_public(&mut self, rendezvous: SocketAddr, now: Instant) {
+        self.send(rendezvous, &vimp_net::punch::list_query(0));
+        self.listing = Some((rendezvous, 0, now));
+    }
+
     /// Questions still waiting for an answer.
     pub fn waiting(&self) -> usize {
-        self.asked.len() + self.rooms.len()
+        self.asked.len() + self.rooms.len() + usize::from(self.listing.is_some())
     }
 
     /// Reads every answer that came in.
@@ -185,6 +198,9 @@ impl Prober {
         }
         self.asked.retain(|_, a| now.saturating_duration_since(a.at) < TIMEOUT);
         self.rooms.retain(|_, (_, t)| now.saturating_duration_since(*t) < TIMEOUT);
+        if self.listing.is_some_and(|(_, _, t)| now.saturating_duration_since(t) >= TIMEOUT) {
+            self.listing = None;
+        }
         out
     }
 
@@ -202,6 +218,21 @@ impl Prober {
             return Some(Reply::Info(Answer { from, asked: to, info, ping_ms }));
         }
         let reply = vimp_net::punch::parse_reply(text)?;
+        if let vimp_net::punch::RvReply::Servers { page, more, rooms } = reply {
+            let (rv, want, _) = self.listing?;
+            if rv != from || page != want {
+                return None;
+            }
+            self.listing = None;
+            if more && page + 1 < MAX_LIST_PAGES {
+                self.send(rv, &vimp_net::punch::list_query(page + 1));
+                self.listing = Some((rv, page + 1, at));
+            }
+            for (_, host) in &rooms {
+                self.probe(*host, at);
+            }
+            return Some(Reply::Public { rooms });
+        }
         let (code, found) = match reply {
             vimp_net::punch::RvReply::Found { code, host } => (code, Some(host)),
             vimp_net::punch::RvReply::Unknown { code } => (code, None),

@@ -19,6 +19,8 @@ join =
 host = 0
 ; A rendezvous service (host:port) for room codes and hole punching. Empty: none.
 rendezvous =
+; Hosting: also put your server on the rendezvous service's public list (1). Off by default.
+public = 0
 ; Keys (VK names: F1..F12, or a letter).
 menu_key = F7
 chat_key = T

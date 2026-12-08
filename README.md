@@ -124,6 +124,13 @@ itself; passwords are not saved.
   `\xFF\xFF\xFF\xFF getinfo <challenge>` (the launcher pads it to 240 bytes) is answered with
   `infoResponse\n\hostname\..\clients\..\sv_maxclients\..\protocol\..\challenge\..\needpass\0|1\vimp\<build>`.
   Dedicated and listen servers answer alike; older servers leave out the last two keys.
+- **Public list** (off by default). With a rendezvous service set and "show the public list"
+  ticked, a Public tab lists the servers that asked to be listed (`sv_public 1` in server.cfg,
+  or `public = 1` in vimp.ini / "put my server on that list" in the launcher when hosting). The
+  service only hands out room codes and addresses (`rv list <page>`, padded, answered with
+  `rv servers <page> <more> CODE@addr...`, 20 a page, at most 3 listed rooms per IP); the
+  launcher asks each host for its status and joins by room code, so a host without a
+  forwarded port can still be reached by hole punching.
 - `VIMP_LAUNCHER_BIND` (e.g. `127.0.0.1:0` or one adapter's address) sets the address the
   launcher's query socket binds.
 
@@ -137,6 +144,7 @@ itself; passwords are not saved.
 | `join` | | join this on load |
 | `host` | 0 | host on load |
 | `rendezvous` | | `host:port` of a rendezvous service |
+| `public` | 0 | hosting: also put your server on the rendezvous service's public list |
 | `menu_key`, `chat_key` | F7, T | |
 | `server_cfg` | `vimp-server\server.cfg` | the listen server's config |
 | `natives`, `natives_json` | the Script Hook VI folder's `native-names.txt` | native names (and optional NativeDB signatures) for scripts |
@@ -164,7 +172,7 @@ FiveM's console syntax: `endpoint_add_udp`, `sv_hostname`, `sv_maxclients`, `sv_
 (vimp's), `sv_friendlyFire 0|1`, `sv_population 0|1`, `sv_populationRange <m>` (vimp's; defaults 1, 1,
 200), `sv_worldSync host|server|off`, `sv_weather <type>`, `sv_time <h>[:<m>]`, `sv_freezeTime 0|1`,
 `sv_clockMsPerMinute <ms>`, `sv_weatherTransition <s>` (vimp's time and weather sync; defaults host, -,
--, 0, 2000, 15), `rcon_password`, `sv_rendezvous` (vimp's), `set`/`sets`/`setr` (convars; `setr` ones
+-, 0, 2000, 15), `rcon_password`, `sv_rendezvous` (vimp's), `sv_public 0|1` (vimp's: list on the rendezvous service's public list), `set`/`sets`/`setr` (convars; `setr` ones
 reach clients' `GetConvar`), `ensure`/`start`/`stop`/`restart`, `exec`, `add_ace`/`remove_ace`/
 `add_principal`/`remove_principal`. Resources are found under `resources\` next to the cfg,
 `[category]` folders included. The server console (and rcon) also has `status`, `say`,

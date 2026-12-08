@@ -73,6 +73,8 @@ pub struct Boot {
     pub lines: Vec<String>,
     /// `sv_rendezvous host:port`: register with a rendezvous service for a room code.
     pub rendezvous: Option<String>,
+    /// `sv_public 1`: list this server on the rendezvous service's public list (opt-in).
+    pub public: bool,
     pub warnings: Vec<String>,
 }
 
@@ -159,6 +161,7 @@ impl Boot {
                 },
                 "rcon_password" => self.rcon_password = arg(1),
                 "sv_rendezvous" => self.rendezvous = Some(arg(1)).filter(|s| !s.is_empty()),
+                "sv_public" => self.public = matches!(arg(1).as_str(), "1" | "true" | "yes" | "on"),
                 "exec" => {
                     let p = dir.join(arg(1));
                     if let Err(e) = self.exec(&p, depth + 1) {
@@ -201,6 +204,10 @@ mod tests {
         assert_eq!(b.rcon_password, "pw");
         assert_eq!(b.lines, ["sv_hostname \"My Server\"", "ensure chat", "set foo bar"]);
         assert_eq!(b.warnings.len(), 1);
+        assert!(!b.public, "off unless asked");
+        assert!(Boot::from_text("sv_rendezvous rv.example.net:30199
+sv_public 1
+", Path::new(".")).public);
     }
 
     #[test]

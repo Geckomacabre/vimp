@@ -57,6 +57,8 @@ pub struct LaunchSpec {
     pub rendezvous: String,
     /// The UDP port this game hosts on, and the default port for a bare IP.
     pub port: u16,
+    /// Hosting: on the rendezvous service's public list (`VIMP_PUBLIC`).
+    pub public: bool,
     pub mode: Mode,
 }
 
@@ -97,6 +99,7 @@ impl LaunchSpec {
             Mode::Host => {
                 e.push(("VIMP_HOST".into(), "1".into()));
                 e.push(("VIMP_JOIN".into(), String::new()));
+                e.push(("VIMP_PUBLIC".into(), if self.public && !self.rendezvous.trim().is_empty() { "1" } else { "0" }.into()));
             }
         }
         if !self.rendezvous.trim().is_empty() {
@@ -309,6 +312,7 @@ mod tests {
             run_world: true,
             rendezvous: String::new(),
             port: 30120,
+            public: false,
             mode,
         }
     }
@@ -350,6 +354,11 @@ mod tests {
         assert_eq!(get(&e, "VIMP_JOIN"), Some(""), "a join= in vimp.ini does not apply");
         assert_eq!(get(&e, "VIMP_PORT"), Some("30121"));
         assert_eq!(get(&e, "VIMP_PASSWORD"), None, "the host's own client keeps vimp.ini's password");
+        assert_eq!(get(&e, "VIMP_PUBLIC"), Some("0"), "not listed unless asked");
+        s.public = true;
+        assert_eq!(get(&s.env().unwrap(), "VIMP_PUBLIC"), Some("0"), "listing needs a rendezvous service");
+        s.rendezvous = "rv.example.net:30199".into();
+        assert_eq!(get(&s.env().unwrap(), "VIMP_PUBLIC"), Some("1"));
     }
 
     #[test]

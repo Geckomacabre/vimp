@@ -18,6 +18,7 @@ pub use world::{Phase, Target, World};
 pub fn boot(b: &Boot, extra_roots: &[std::path::PathBuf]) -> std::io::Result<Server> {
     let mut server = Server::new(b.cfg.clone(), Box::new(NoScripts))?;
     server.rcon_password = b.rcon_password.clone();
+    server.public = b.public;
     if let Some(rv) = &b.rendezvous {
         use std::net::ToSocketAddrs;
         match rv.to_socket_addrs().ok().and_then(|mut a| a.find(|a| a.is_ipv4())) {

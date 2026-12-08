@@ -225,7 +225,7 @@ impl App {
         let cfg = self.ini.path("server_cfg", &self.dir, self.dir.join("vimp-server").join("server.cfg"));
         let rv = Some(self.ini.get("rendezvous").to_string()).filter(|s| !s.is_empty());
         self.client.disconnect("hosting");
-        match ListenServer::start(&cfg, port, rv) {
+        match ListenServer::start(&cfg, port, rv, self.ini.flag("public")) {
             Ok(s) => {
                 ffi::log(&format!("vimp: hosting on udp {}", s.addr));
                 self.client.hosting = true;
