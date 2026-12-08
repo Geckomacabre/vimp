@@ -20,7 +20,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use vimp_client::stub::StubGame;
-use vimp_client::{Client, ClientConfig, NoClientScripts, Phase};
+use vimp_client::{Client, ClientConfig, NoClientScripts, Phase, PopulationConfig};
 use vimp_proto::{EntityKind, PlayerState};
 
 struct Args {
@@ -76,7 +76,10 @@ fn main() {
         }
     };
     let game = Rc::new(RefCell::new(StubGame::new(0, [0.0; 3])));
-    let cfg = ClientConfig { name: a.name.clone(), password: a.password.clone(), ..Default::default() };
+    // Priority 0: the ghost never runs the population (it has no game: a follower of it deleted its
+    // own NPCs and traffic and got none back, 2026-12-08); the real game shares its NPCs with it.
+    let population = PopulationConfig { priority: 0, ..Default::default() };
+    let cfg = ClientConfig { name: a.name.clone(), password: a.password.clone(), population, ..Default::default() };
     let mut c = Client::new(cfg, game.clone(), Box::new(NoClientScripts));
     c.connect(a.server);
     println!("vimp-ghost: joining {} as {} ({} s behind)", a.server, a.name, a.delay.as_secs_f32());
