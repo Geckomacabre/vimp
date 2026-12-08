@@ -208,6 +208,13 @@ impl RemoteVehicle {
         self.switches = (0, 0);
     }
 
+    /// Its owner changed: what the earlier owner said is dropped, so the next owner's first detail
+    /// is applied whole and nothing older shows until then.
+    pub fn new_owner(&mut self) {
+        self.want = None;
+        self.forget_replica();
+    }
+
     /// The changes to make now; they count as made.
     pub fn take_ops(&mut self, flags: u16, known: u16) -> Vec<VehicleOp> {
         let mut ops = switch_ops(self.switches, flags, known);
@@ -229,6 +236,18 @@ impl RemoteVehicle {
 mod tests {
     use super::*;
     use VehicleOp::*;
+
+    #[test]
+    fn a_new_owner_drops_the_old_owners_detail() {
+        let mut v = RemoteVehicle::default();
+        v.set_detail(VehicleDetail { has: detail::LOCK, lock: 2, ..Default::default() });
+        assert!(!v.take_ops(0, 0).is_empty(), "the first owner's lock is applied");
+        v.new_owner();
+        assert!(v.detail().is_none(), "nothing of the old owner is kept");
+        assert!(v.take_ops(0, 0).is_empty(), "and nothing is applied until the new owner speaks");
+        v.set_detail(VehicleDetail { has: detail::LOCK, lock: 1, ..Default::default() });
+        assert!(!v.take_ops(0, 0).is_empty(), "the new owner's detail is applied whole");
+    }
 
     fn d() -> VehicleDetail {
         VehicleDetail {

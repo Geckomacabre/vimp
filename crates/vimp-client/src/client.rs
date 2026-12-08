@@ -780,7 +780,7 @@ impl Client {
                     e.buf.adaptive = self.cfg.motion.adaptive_delay;
                     // Ours now: its detail goes out at once. Another's: its next is applied whole.
                     e.next_detail_ms = 0;
-                    e.vehicle.forget_replica();
+                    e.vehicle.new_owner();
                 }
                 if let Some(e) = self.world.borrow_mut().entities.get_mut(&net_id) {
                     e.owner = owner;
