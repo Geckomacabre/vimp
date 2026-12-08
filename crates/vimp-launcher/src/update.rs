@@ -1,10 +1,11 @@
 //! Keeping a player's pack up to date from the project's GitHub Releases.
 //!
-//! The repository is private, so the launcher carries a read-only token (baked in at build time
-//! from `VIMP_UPDATE_TOKEN`, or `update_token` in vimp-launcher.ini). The token goes to the
-//! GitHub API only: an asset download is answered with a redirect to a signed address on another
-//! host, and redirects are followed by hand, without it. It is never shown, logged or put in a
-//! message.
+//! The repository is public (since 2026-12-08): no token is needed. Launchers built while it was
+//! private carry a read-only token (baked in at build time from `VIMP_UPDATE_TOKEN`, or
+//! `update_token` in vimp-launcher.ini); a token GitHub refuses (expired, revoked) is dropped and
+//! the request made again without it. A token goes to the GitHub API only: an asset download is
+//! answered with a redirect to a signed address on another host, and redirects are followed by
+//! hand, without it. It is never shown, logged or put in a message.
 //!
 //! An update, all or nothing:
 //!   1. read `/releases/latest` and its `manifest.json`;
@@ -36,6 +37,9 @@ pub const API: &str = "https://api.github.com";
 pub const AFTER_UPDATE: &str = "--after-update";
 /// Most bytes a release's JSON or manifest may have.
 const MAX_JSON: u64 = 8 << 20;
+
+/// GitHub refused the request's token (401).
+const REFUSED: &str = "GitHub refused the update request (401)";
 
 /// The update token. It never appears in `Debug` output, messages or logs.
 #[derive(Clone, PartialEq, Eq, Default)]
@@ -176,6 +180,14 @@ impl Feed {
     /// A GET that follows up to five redirects by hand. The token is sent with the first request
     /// only, and only when it goes to the API.
     fn get(&self, url: &str, accept: &str) -> Result<ureq::http::Response<ureq::Body>, String> {
+        match self.get_as(url, accept, true) {
+            // A token GitHub refuses: the repository is public, so the same request without it.
+            Err(e) if e == REFUSED && self.has_token() => self.get_as(url, accept, false),
+            r => r,
+        }
+    }
+
+    fn get_as(&self, url: &str, accept: &str, with_token: bool) -> Result<ureq::http::Response<ureq::Body>, String> {
         let mut url = url.to_string();
         for hop in 0..6 {
             if !allowed_url(&url) {
@@ -183,6 +195,7 @@ impl Feed {
             }
             let mut req = self.agent.get(&url).header("Accept", accept).header("X-GitHub-Api-Version", "2022-11-28");
             if hop == 0
+                && with_token
                 && url.starts_with(&format!("{}/", self.api))
                 && let Some(t) = &self.token
             {
@@ -197,9 +210,9 @@ impl Feed {
             }
             return match status {
                 200..=299 => Ok(resp),
-                401 => Err("GitHub refused this launcher's update token (it may have expired): get a launcher with a new one".into()),
+                401 => Err(REFUSED.into()),
                 403 | 429 => Err("GitHub is limiting update checks right now: try again later".into()),
-                404 => Err("no release found (none published yet, or this launcher's token cannot read the releases)".into()),
+                404 => Err("no release found (none published yet, or the releases cannot be read)".into()),
                 s => Err(format!("GitHub answered {s}")),
             };
         }
@@ -328,9 +341,6 @@ pub struct Checked {
 
 pub fn check(pack: &Path, feed: &Feed) -> Result<Checked, String> {
     let installed = eligible(pack)?;
-    if !feed.has_token() {
-        return Err("updates off (no update token in this launcher build)".into());
-    }
     let release = feed.latest()?;
     let latest = feed.manifest(&release)?;
     let plan = manifest::plan(pack, Some(&installed), &latest)?;

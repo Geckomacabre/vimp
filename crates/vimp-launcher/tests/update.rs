@@ -30,6 +30,8 @@ struct Req {
 
 #[derive(Default)]
 struct State {
+    /// The repository is public: no token needed, and a wrong one is refused (401) as GitHub does.
+    public: bool,
     release_json: String,
     blobs: HashMap<u64, Vec<u8>>,
     log: Vec<Req>,
@@ -118,6 +120,10 @@ fn serve(mut c: TcpStream, st: &Mutex<State>, base: &str) {
     let mut s = st.lock().unwrap();
     s.log.push(req.clone());
     let authed = req.auth.as_deref() == Some(&format!("Bearer {TOKEN}"));
+    if s.public && req.auth.is_some() && !authed {
+        return respond(&mut c, 401, &[], br#"{"message":"Bad credentials"}"#);
+    }
+    let authed = authed || s.public;
     let api = format!("/repos/{REPO}/releases");
     if path == format!("{api}/latest") {
         if !authed {
@@ -369,8 +375,26 @@ fn a_refused_or_missing_token_is_reported_without_showing_it() {
     assert!(e.contains("no release found"), "{e}");
     assert!(!e.contains(wrong) && !e.contains(TOKEN));
     let e = update::check(&pack, &feed(&fake, None)).unwrap_err();
-    assert_eq!(e, "updates off (no update token in this launcher build)");
+    assert!(e.contains("no release found"), "a private repository without a token: {e}");
     assert!(fake.log().iter().all(|r| r.auth.as_deref() != Some(&*format!("Bearer {TOKEN}"))));
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_public_repository_updates_without_a_token_or_with_a_refused_one() {
+    let root = temp("public");
+    let fake = Fake::start();
+    fake.state.lock().unwrap().public = true;
+    let (out1, _) = release(&root, "1", &pack_v1());
+    let pack = root.join("pack");
+    install_full(&root.join("VIMP-1.zip"), &pack);
+    fake.publish("v1", &out1, None);
+    assert!(update::check(&pack, &feed(&fake, None)).is_ok(), "no token");
+    let wrong = "SENTINEL-revoked-token-1234";
+    let c = update::check(&pack, &feed(&fake, Some(wrong))).unwrap();
+    assert!(!format!("{:?}", c.release).contains(wrong));
+    let log = fake.log();
+    assert!(log.iter().any(|r| r.auth.is_none() && r.path.ends_with("/latest")), "asked again without the refused token");
     std::fs::remove_dir_all(&root).unwrap();
 }
 

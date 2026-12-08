@@ -100,8 +100,11 @@ fn build(a: &Args, files: &[Source]) -> Result<(), String> {
     // Does the launcher in this release carry an update token? (The token itself is not printed.)
     let launcher = files.iter().find(|f| f.path.eq_ignore_ascii_case(LAUNCHER_EXE));
     match launcher.and_then(|f| std::fs::read(&f.from).ok()) {
-        Some(b) if b.windows(11).any(|w| w == b"github_pat_") => println!("launcher: has a built-in update token"),
-        Some(_) => println!("launcher: NO built-in update token: players' updates stay off until a launcher built with VIMP_UPDATE_TOKEN ships"),
+        // The repository is public: launchers need no token, and one in a released exe can be read out of it.
+        Some(b) if b.windows(11).any(|w| w == b"github_pat_") => {
+            println!("launcher: WARNING: it carries an update token, which anyone can read out of a public release; build it without VIMP_UPDATE_TOKEN")
+        }
+        Some(_) => println!("launcher: no built-in token (none needed: the repository is public)"),
         None => println!("launcher: none in this pack"),
     }
     Ok(())

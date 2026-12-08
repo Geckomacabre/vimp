@@ -64,9 +64,6 @@ fn spawn_update(pack: PathBuf, token: Option<Token>, self_exe: Option<PathBuf>, 
         } else {
             update::clean_up(&pack);
         }
-        if token.is_none() {
-            return send(UpdMsg::Off("updates off (no update token in this launcher build)".into()));
-        }
         send(UpdMsg::Progress("checking for updates".into(), 0.0));
         let feed = Feed::github(token);
         let checked = match update::check(&pack, &feed) {

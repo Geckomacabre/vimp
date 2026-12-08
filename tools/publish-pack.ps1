@@ -1,8 +1,9 @@
 # Publishes a vimp pack folder as a GitHub release that vimp-launcher updates players from.
 #
 #   powershell -ExecutionPolicy Bypass -File tools\publish-pack.ps1 -Pack <pack folder> -Version 2026.12.08-a
-#       [-TokenFile <file>]      build vimp-launcher.exe with the update token read from this file and ship it
-#       [-Launcher <exe>]        ship this vimp-launcher.exe instead of the pack's (when -TokenFile is not used)
+#       [-Launcher <exe>]        ship this vimp-launcher.exe (default: one built here, without a token: the
+#                                repository is public since 2026-12-08, so updates need none)
+#       [-TokenFile <file>]      only for a private repository: build the launcher with this update token
 #       [-Set 'path=file', ...]  add or replace more pack files (a new source zip, ...)
 #       [-NoUpload]              build and check everything, print the gh command, create no release
 #       [-AllowAuditFindings]    publish although the privacy audit found something (check each one first)
@@ -43,6 +44,13 @@ try {
         if ($Launcher) { throw 'use -TokenFile or -Launcher, not both' }
         $env:VIMP_UPDATE_TOKEN = (Get-Content -Raw $TokenFile).Trim()
         try { cargo build --release -p vimp-launcher --bin vimp-launcher } finally { Remove-Item env:VIMP_UPDATE_TOKEN }
+        if ($LASTEXITCODE -ne 0) { throw 'the launcher did not build' }
+        $Launcher = Join-Path $root 'target\release\vimp-launcher.exe'
+    } elseif (-not $Launcher) {
+        Remove-Item env:VIMP_UPDATE_TOKEN -ErrorAction SilentlyContinue
+        # The token is read at compile time (option_env!): touch the file so a cached build with one is redone.
+        (Get-Item (Join-Path $root 'crates\vimp-launcher\src\update.rs')).LastWriteTime = Get-Date
+        cargo build --release -p vimp-launcher --bin vimp-launcher
         if ($LASTEXITCODE -ne 0) { throw 'the launcher did not build' }
         $Launcher = Join-Path $root 'target\release\vimp-launcher.exe'
     }
