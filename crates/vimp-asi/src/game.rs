@@ -806,6 +806,16 @@ impl LarpGame {
             if first || self.worn_checked.is_none() {
                 ffi::log(&format!("vimp: you wear {} items; your look is sent to the others", worn.len()));
             }
+            // What changed, item and slot (finding the beard and colour slots at a barber, 2026-12-08).
+            let old: Vec<Worn> = self.worn_checked.clone().unwrap_or_default();
+            let fmt = |w: &Worn| format!("{:08x}:{:08x} slot {:08x}", w.key & 0xFFFF_FFFF, w.key >> 32, w.slot);
+            let on: Vec<String> = worn.iter().filter(|w| !old.contains(w)).map(fmt).collect();
+            let off: Vec<String> = old.iter().filter(|w| !worn.contains(w)).map(fmt).collect();
+            if old.is_empty() {
+                ffi::log(&format!("vimp: worn: {}", on.join(", ")));
+            } else if !on.is_empty() || !off.is_empty() {
+                ffi::log(&format!("vimp: worn changed: on [{}] off [{}]", on.join(", "), off.join(", ")));
+            }
             self.worn_checked = Some(worn.clone());
         }
         Some(worn.iter().map(|w| w.key).collect())
