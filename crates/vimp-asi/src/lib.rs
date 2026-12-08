@@ -29,7 +29,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use vimp_client::ui::UiAction;
-use vimp_client::{Client, ClientConfig, ClientResources, CombatConfig, MotionConfig, NoClientScripts, PopulationConfig, RemoteMotion, SharedGame, WorldConfig, AppearanceConfig};
+use vimp_client::{Client, ClientConfig, ClientResources, CombatConfig, MotionConfig, NoClientScripts, PopulationConfig, RemoteMotion, SharedGame, VehicleConfig, WorldConfig, AppearanceConfig};
 use vimp_script::NativeTable;
 
 use crate::game::LarpGame;
@@ -315,6 +315,7 @@ fn run() {
         population: population_config(&ini),
         world: world_config(&ini),
         appearance: appearance_config(&ini),
+        vehicles: vehicle_config(&ini),
         ..Default::default()
     };
     let mut larp = LarpGame::new();
@@ -414,9 +415,23 @@ fn appearance_config(ini: &Ini) -> AppearanceConfig {
     }
 }
 
+/// Vehicle detail sync from vimp.ini (a missing key: on).
+fn vehicle_config(ini: &Ini) -> VehicleConfig {
+    let d = VehicleConfig::default();
+    VehicleConfig { enabled: if ini.get("vehicle_details").is_empty() { d.enabled } else { ini.flag("vehicle_details") }, ..d }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vehicle_settings() {
+        let d = VehicleConfig::default();
+        assert_eq!(vehicle_config(&Ini::parse(ini::TEMPLATE)), d);
+        assert_eq!(vehicle_config(&Ini::parse("")), d, "an old vimp.ini gets vehicle details on");
+        assert!(!vehicle_config(&Ini::parse("vehicle_details = 0\n")).enabled);
+    }
 
     #[test]
     fn population_settings() {

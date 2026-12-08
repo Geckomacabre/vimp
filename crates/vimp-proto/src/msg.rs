@@ -9,10 +9,11 @@
 //!    entities; the client starts its client scripts. A wrong hash is a `Reject`.
 
 use crate::codec::{DecodeError, Reader, Result, Writer};
+use crate::vehicle::{VehicleDetail, read_details, write_details};
 
 macro_rules! protocol_version {
     () => {
-        6
+        7
     };
 }
 /// Bumped on every incompatible change; Hello carries it and the server refuses others.
@@ -205,6 +206,10 @@ pub struct EntityState {
     /// A ped's vehicle (net id; 0 on foot or not networked) and seat (-1 the driver).
     pub vehicle: u32,
     pub seat: i8,
+    /// A vehicle's switches ([`crate::vehicle_flags`]: engine, lights, siren...), and which of
+    /// them its owner's game could read (the others are not applied).
+    pub vehicle_flags: u16,
+    pub vehicle_known: u16,
 }
 
 impl EntityState {
@@ -214,6 +219,7 @@ impl EntityState {
     fn write(&self, w: &mut Writer) {
         w.u32(self.time_ms).vec3(self.pos).vec3(self.rot).vec3(self.vel).vec3(self.ang_vel).u16(self.health).u8(self.flags);
         w.var(u64::from(self.vehicle)).u8(self.seat as u8);
+        w.var(u64::from(self.vehicle_flags)).var(u64::from(self.vehicle_known));
     }
     fn read(r: &mut Reader) -> Result<Self> {
         Ok(Self {
@@ -226,6 +232,8 @@ impl EntityState {
             flags: r.u8()?,
             vehicle: r.var()? as u32,
             seat: r.u8()? as i8,
+            vehicle_flags: r.var()? as u16,
+            vehicle_known: r.var()? as u16,
         })
     }
 }
@@ -373,6 +381,9 @@ pub enum ClientMsg {
     /// This player's look: its ped model and the appearance items it wears (clothing, hair),
     /// each a key `item | variant << 32`, in the game's order (at most [`MAX_LOOK_ITEMS`]).
     Look { model: u64, items: Vec<u64> },
+    /// Vehicles this client owns: their detail (colours, damage, lock, health...), about twice
+    /// a second each (see [`crate::vehicle`]).
+    VehicleDetails(Vec<(u32, VehicleDetail)>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -418,6 +429,9 @@ pub enum ServerMsg {
     World { source: u16, state: Option<WorldState>, transition: f32, forced: bool },
     /// Another player's look (as [`ClientMsg::Look`]): shown on its replica when the model matches.
     Look { player: u16, model: u64, items: Vec<u64> },
+    /// Vehicles' details from their owner (as [`ClientMsg::VehicleDetails`]); the last one is
+    /// kept for players who see the vehicle later.
+    VehicleDetails(Vec<(u32, VehicleDetail)>),
 }
 
 fn write_look(w: &mut Writer, model: u64, items: &[u64]) {
@@ -527,6 +541,10 @@ impl ClientMsg {
                 w.u8(16);
                 write_look(&mut w, *model, items);
             }
+            ClientMsg::VehicleDetails(d) => {
+                w.u8(17);
+                write_details(&mut w, d);
+            }
         }
         w.into_inner()
     }
@@ -561,6 +579,7 @@ impl ClientMsg {
                 let (model, items) = read_look(&mut r)?;
                 ClientMsg::Look { model, items }
             }
+            17 => ClientMsg::VehicleDetails(read_details(&mut r)?),
             t => return Err(DecodeError::BadTag("client message", u64::from(t))),
         };
         r.finish()?;
@@ -661,6 +680,10 @@ impl ServerMsg {
                 w.u8(21).u16(*player);
                 write_look(&mut w, *model, items);
             }
+            ServerMsg::VehicleDetails(d) => {
+                w.u8(22);
+                write_details(&mut w, d);
+            }
         }
         w.into_inner()
     }
@@ -731,6 +754,7 @@ impl ServerMsg {
                 let (model, items) = read_look(&mut r)?;
                 ServerMsg::Look { player, model, items }
             }
+            22 => ServerMsg::VehicleDetails(read_details(&mut r)?),
             t => return Err(DecodeError::BadTag("server message", u64::from(t))),
         };
         r.finish()?;

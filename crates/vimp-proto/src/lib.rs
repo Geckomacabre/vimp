@@ -10,6 +10,7 @@ pub mod model;
 pub mod msg;
 pub mod status;
 pub mod value;
+pub mod vehicle;
 pub mod weather;
 
 pub use codec::DecodeError;
@@ -18,6 +19,7 @@ pub use msg::{
     WorldState, entity_flags, file_hash, flags, manifest_hash,
 };
 pub use value::Value;
+pub use vehicle::{MAX_MODS, MAX_PLATE, VehicleDetail, detail, vehicle_flags};
 
 #[cfg(test)]
 mod fuzz {
@@ -74,7 +76,40 @@ mod fuzz {
             }
         }
         fn es(&mut self) -> EntityState {
-            EntityState { time_ms: self.next() as u32, pos: self.v3(), rot: self.v3(), vel: self.v3(), ang_vel: self.v3(), health: self.next() as u16, flags: self.next() as u8, vehicle: self.next() as u32, seat: self.next() as i8 }
+            EntityState {
+                time_ms: self.next() as u32,
+                pos: self.v3(),
+                rot: self.v3(),
+                vel: self.v3(),
+                ang_vel: self.v3(),
+                health: self.next() as u16,
+                flags: self.next() as u8,
+                vehicle: self.next() as u32,
+                seat: self.next() as i8,
+                vehicle_flags: self.next() as u16,
+                vehicle_known: self.next() as u16,
+            }
+        }
+        fn detail(&mut self) -> VehicleDetail {
+            VehicleDetail {
+                has: self.next() as u16,
+                colours: [self.next() as u16, self.next() as u16, self.next() as u16, self.next() as u16],
+                mods: (0..self.below(MAX_MODS as u64 + 1)).map(|_| (self.next() as u8, self.next() as i16)).collect(),
+                plate: self.s(),
+                livery: self.next() as i16,
+                lock: self.next() as u8,
+                windows_broken: self.next() as u8,
+                doors_open: self.next() as u8,
+                doors_broken: self.next() as u8,
+                tyres_burst: self.next() as u8,
+                body_health: self.f(),
+                engine_health: self.f(),
+                petrol_health: self.f(),
+            }
+            .normalized()
+        }
+        fn details(&mut self) -> Vec<(u32, VehicleDetail)> {
+            (0..self.below(6)).map(|_| (self.next() as u32, self.detail())).collect()
         }
         fn bag(&mut self) -> BagId {
             match self.below(3) {
@@ -108,7 +143,7 @@ mod fuzz {
             (0..self.below(MAX_LOOK_ITEMS as u64 + 1)).map(|_| self.next()).collect()
         }
         fn client(&mut self) -> ClientMsg {
-            match self.below(17) {
+            match self.below(18) {
                 0 => ClientMsg::Hello { proto: self.next() as u16, name: self.s(), build: self.s(), password: self.s() },
                 1 => ClientMsg::ResourcesReady { manifest: [self.next() as u8; 16] },
                 2 => ClientMsg::RequestFile { resource: self.s(), path: self.s() },
@@ -125,11 +160,12 @@ mod fuzz {
                 13 => ClientMsg::Prefs { population_priority: self.next() as u8, world_sync: self.below(2) == 0 },
                 14 => ClientMsg::World(self.world()),
                 15 => ClientMsg::Look { model: self.next(), items: self.items() },
+                16 => ClientMsg::VehicleDetails(self.details()),
                 _ => ClientMsg::Bye,
             }
         }
         fn server(&mut self) -> ServerMsg {
-            match self.below(22) {
+            match self.below(23) {
                 0 => ServerMsg::Welcome {
                     proto: self.next() as u16,
                     player_id: self.next() as u16,
@@ -177,6 +213,7 @@ mod fuzz {
                     forced: self.below(2) == 0,
                 },
                 20 => ServerMsg::Look { player: self.next() as u16, model: self.next(), items: self.items() },
+                21 => ServerMsg::VehicleDetails(self.details()),
                 _ => ServerMsg::Kick { reason: self.s() },
             }
         }

@@ -1,7 +1,9 @@
 //! The game, as the client core sees it. vimp.asi implements it with Script Hook VI
 //! natives and Larp's script calls; tests implement it in memory ([`crate::stub::StubGame`]).
 
-use vimp_proto::{EntityKind, EntityState, PlayerState};
+use vimp_proto::{EntityKind, EntityState, PlayerState, VehicleDetail};
+
+use crate::vehicle::VehicleOp;
 
 /// A game entity reference: GTA VI's 16-byte handle (two script cells). Never sent on the wire.
 pub type GameRef = [u64; 2];
@@ -118,6 +120,18 @@ pub trait Game {
     fn steer_wheels(&mut self, _vehicle: GameRef, _bias: f32) {}
     /// Starts a replica vehicle's engine (lights, sound).
     fn engine_on(&mut self, _vehicle: GameRef) {}
+    /// A vehicle's switches (`vimp_proto::vehicle_flags`: engine, lights, siren...) and which of
+    /// them this game can read: (flags, known). Read with every update of a vehicle we own.
+    fn vehicle_switches(&mut self, _vehicle: GameRef) -> (u16, u16) {
+        (0, 0)
+    }
+    /// A vehicle's detail (colours, damage, lock, health...): the fields this game can read,
+    /// named in `has`. None: none now.
+    fn vehicle_detail(&mut self, _vehicle: GameRef) -> Option<VehicleDetail> {
+        None
+    }
+    /// Makes one change to a replica vehicle (one this game cannot make is skipped).
+    fn vehicle_op(&mut self, _vehicle: GameRef, _op: &VehicleOp) {}
 
     // ---- population (`population = 1`). The defaults find nothing and suppress nothing.
 

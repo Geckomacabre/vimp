@@ -11,6 +11,7 @@ pub mod population;
 pub mod scripted;
 pub mod stub;
 pub mod ui;
+pub mod vehicle;
 pub mod world;
 pub mod worldsync;
 
@@ -22,4 +23,5 @@ pub use motion::{MotionConfig, RemoteMotion};
 pub use game::{Game, GameRef, LocalPlayer, LocalVehicle, SpawnStatus, Ticket};
 pub use world::{ClientWorld, ScriptRequest};
 pub use look::AppearanceConfig;
+pub use vehicle::{VehicleConfig, VehicleOp};
 pub use worldsync::WorldConfig;

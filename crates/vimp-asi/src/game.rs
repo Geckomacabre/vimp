@@ -20,9 +20,9 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::CString;
 use std::time::Instant;
 
-use vimp_client::{Game, GameRef, LocalPlayer, LocalVehicle, SpawnStatus, Ticket};
+use vimp_client::{Game, GameRef, LocalPlayer, LocalVehicle, SpawnStatus, Ticket, VehicleOp};
 use vimp_client::combat;
-use vimp_proto::{EntityKind, EntityState, PlayerState, entity_flags, flags};
+use vimp_proto::{EntityKind, EntityState, PlayerState, VehicleDetail, detail, entity_flags, flags};
 use vimp_script::natives::{c2f, f2c, pack_xy, sdk_hash, vec_of};
 
 use crate::ffi;
@@ -36,6 +36,12 @@ const VEHICLE_WRAPPER: u32 = 0xFFFF_FF01;
 /// Larp holds at most this many pins; vimp keeps well under.
 const RETRIES: u32 = 30;
 const SPAWN_TIMEOUT_MS: u128 = 20_000;
+/// Vehicle details: the windows, doors and wheels read (the indices the title's scripts use).
+const WINDOWS: [u8; 4] = [0, 1, 2, 3];
+const DOORS: [u8; 6] = [0, 1, 2, 3, 4, 5];
+const TYRES: [u8; 6] = [0, 1, 2, 3, 4, 5];
+/// The damage natives, all needed to read damage.
+const DAMAGE_READERS: [&str; 4] = ["IS_VEHICLE_WINDOW_INTACT", "_IS_VEHICLE_DOOR_BROKEN", "IS_VEHICLE_DOOR_FULLY_OPEN", "IS_VEHICLE_TYRE_BURST"];
 
 /// Native hashes by name, and whether this build's table has them.
 struct Natives {
@@ -995,6 +1001,105 @@ impl Game for LarpGame {
     /// SET_VEHICLE_ENGINE_ON(v, 1, 1, 0): the game's scripts.
     fn engine_on(&mut self, vehicle: GameRef) {
         self.n.call("SET_VEHICLE_ENGINE_ON", &[vehicle[0], vehicle[1], 1, 1, 0]);
+    }
+
+    // ---- vehicle details (vimp_client::vehicle, RageCoop's design). Only fields this build's
+    // native-names.txt has both a reader and a writer for, layouts from the title's scripts:
+    // - lock: GET_VEHICLE_DOOR_LOCK_STATUS(v) -> int (compared with 3 and 7 in the scripts);
+    //   SET_VEHICLE_DOORS_LOCKED(v, status) (the scripts pass 1, 2, 3, 5 most);
+    // - windows: IS_VEHICLE_WINDOW_INTACT(v, i) (0..3); REMOVE_VEHICLE_WINDOW(v, i) (0..3): a
+    //   broken window is taken out (there is no SMASH_VEHICLE_WINDOW in the table);
+    // - doors: _IS_VEHICLE_DOOR_BROKEN(v, i), IS_VEHICLE_DOOR_FULLY_OPEN(v, i);
+    //   SET_VEHICLE_DOOR_BROKEN(v, i, 1), SET_VEHICLE_DOOR_OPEN(v, i, 0, 0),
+    //   SET_VEHICLE_DOOR_SHUT(v, i, 0) (no GET_VEHICLE_DOOR_ANGLE_RATIO: fully open or not);
+    // - tyres: IS_VEHICLE_TYRE_BURST(v, i, 0); SET_VEHICLE_TYRE_BURST(v, i, 0, 1000.0),
+    //   SET_VEHICLE_TYRE_FIXED(v, i) (wheels 0, 1, 4, 5 in the scripts);
+    // - health: GET/SET_VEHICLE_BODY_HEALTH, _ENGINE_HEALTH, _PETROL_TANK_HEALTH (floats; the
+    //   scripts set body and engine to 0..1, the tank to 1000.0); a repair: SET_VEHICLE_FIXED(v).
+    // Not synced, no pair in the table: colours (GET_VEHICLE_COLOURS only), mods
+    // (SET_VEHICLE_MOD_KIT only), plate text, livery (neither); switches: engine running, lights,
+    // full beam, indicators (setters only), siren (IS_VEHICLE_SIREN_ON only), horn (neither).
+    // Writers run only on vehicles another player owns: replicas vimp made and holds as its own
+    // mission entities (a car of ours someone else now drives keeps its maker's script).
+
+    fn vehicle_detail(&mut self, v: GameRef) -> Option<VehicleDetail> {
+        let mut d = VehicleDetail::default();
+        if let Some(r) = self.n.call("GET_VEHICLE_DOOR_LOCK_STATUS", &[v[0], v[1]]) {
+            d.has |= detail::LOCK;
+            d.lock = (r[0] as u32).min(255) as u8;
+        }
+        if DAMAGE_READERS.iter().all(|n| self.n.get(n).is_some()) {
+            d.has |= detail::DAMAGE;
+            let yes = |r: Option<[u64; 4]>| r.is_some_and(|r| r[0] & 0xFF != 0);
+            for i in WINDOWS {
+                if !yes(self.n.call("IS_VEHICLE_WINDOW_INTACT", &[v[0], v[1], u64::from(i)])) {
+                    d.windows_broken |= 1 << i;
+                }
+            }
+            for i in DOORS {
+                if yes(self.n.call("_IS_VEHICLE_DOOR_BROKEN", &[v[0], v[1], u64::from(i)])) {
+                    d.doors_broken |= 1 << i;
+                } else if yes(self.n.call("IS_VEHICLE_DOOR_FULLY_OPEN", &[v[0], v[1], u64::from(i)])) {
+                    d.doors_open |= 1 << i;
+                }
+            }
+            for i in TYRES {
+                if yes(self.n.call("IS_VEHICLE_TYRE_BURST", &[v[0], v[1], u64::from(i), 0])) {
+                    d.tyres_burst |= 1 << i;
+                }
+            }
+        }
+        for (name, bit) in [("GET_VEHICLE_BODY_HEALTH", detail::BODY_HEALTH), ("GET_VEHICLE_ENGINE_HEALTH", detail::ENGINE_HEALTH), ("GET_VEHICLE_PETROL_TANK_HEALTH", detail::PETROL_HEALTH)] {
+            let Some(h) = self.n.call(name, &[v[0], v[1]]).map(|r| c2f(r[0])).filter(|h| h.is_finite()) else { continue };
+            d.has |= bit;
+            match bit {
+                detail::BODY_HEALTH => d.body_health = h,
+                detail::ENGINE_HEALTH => d.engine_health = h,
+                _ => d.petrol_health = h,
+            }
+        }
+        (d.has != 0).then_some(d)
+    }
+
+    fn vehicle_op(&mut self, v: GameRef, op: &VehicleOp) {
+        let (a, b) = (v[0], v[1]);
+        match *op {
+            VehicleOp::Lock(s) => {
+                self.n.call("SET_VEHICLE_DOORS_LOCKED", &[a, b, u64::from(s)]);
+            }
+            VehicleOp::BreakWindow(i) => {
+                self.n.call("REMOVE_VEHICLE_WINDOW", &[a, b, u64::from(i)]);
+            }
+            VehicleOp::BreakDoor(i) => {
+                self.n.call("SET_VEHICLE_DOOR_BROKEN", &[a, b, u64::from(i), 1]);
+            }
+            VehicleOp::OpenDoor(i) => {
+                self.n.call("SET_VEHICLE_DOOR_OPEN", &[a, b, u64::from(i), 0, 0]);
+            }
+            VehicleOp::ShutDoor(i) => {
+                self.n.call("SET_VEHICLE_DOOR_SHUT", &[a, b, u64::from(i), 0]);
+            }
+            VehicleOp::BurstTyre(i) => {
+                self.n.call("SET_VEHICLE_TYRE_BURST", &[a, b, u64::from(i), 0, f2c(1000.0)]);
+            }
+            VehicleOp::FixTyre(i) => {
+                self.n.call("SET_VEHICLE_TYRE_FIXED", &[a, b, u64::from(i)]);
+            }
+            VehicleOp::Repair => {
+                self.n.call("SET_VEHICLE_FIXED", &[a, b]);
+            }
+            VehicleOp::BodyHealth(h) => {
+                self.n.call("SET_VEHICLE_BODY_HEALTH", &[a, b, f2c(h)]);
+            }
+            VehicleOp::EngineHealth(h) => {
+                self.n.call("SET_VEHICLE_ENGINE_HEALTH", &[a, b, f2c(h)]);
+            }
+            VehicleOp::PetrolHealth(h) => {
+                self.n.call("SET_VEHICLE_PETROL_TANK_HEALTH", &[a, b, f2c(h)]);
+            }
+            // No native on this build (see above): never sent by a VI game either.
+            VehicleOp::Switch { .. } | VehicleOp::Colours(_) | VehicleOp::Mod { .. } | VehicleOp::Plate(_) | VehicleOp::Livery(_) => {}
+        }
     }
 
     // ---- time and weather (`world_sync = 1`)

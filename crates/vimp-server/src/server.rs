@@ -579,6 +579,30 @@ impl Server {
                     });
                 }
             }
+            ClientMsg::VehicleDetails(details) => {
+                // Only its owner's, only vehicles; kept (merged) for players who see it later.
+                let mut w = self.world.borrow_mut();
+                let mut relay = Vec::new();
+                for (net_id, d) in details {
+                    if let Some(e) = w.entities.get_mut(&net_id)
+                        && e.owner == id
+                        && e.kind == EntityKind::Vehicle
+                    {
+                        e.detail = Some(match &e.detail {
+                            Some(old) => old.merged(&d),
+                            None => d.clone(),
+                        });
+                        relay.push((net_id, d));
+                    }
+                }
+                for chunk in relay.chunks(16) {
+                    w.out.push(crate::world::Outgoing {
+                        to: Target::AllExcept(id),
+                        lane: Lane::Unreliable,
+                        msg: ServerMsg::VehicleDetails(chunk.to_vec()),
+                    });
+                }
+            }
             ClientMsg::Command { line } => {
                 if !self.scripts.command(&self.world, id, &line) {
                     let cmd = line.split_whitespace().next().unwrap_or("").to_string();
@@ -803,6 +827,10 @@ impl Server {
             }
             for e in w.entities.values() {
                 msgs.push(World::entity_created_msg(e, 0));
+                if let Some(d) = &e.detail {
+                    // Shown as it is now, not as it was made.
+                    msgs.push(ServerMsg::VehicleDetails(vec![(e.net_id, d.clone())]));
+                }
             }
             if w.sync.mode != crate::worldsync::WorldMode::Off {
                 // Not forced: a joining player is never the one a script's change was for.

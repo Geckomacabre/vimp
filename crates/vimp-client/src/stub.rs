@@ -3,9 +3,10 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use vimp_proto::{EntityKind, EntityState, PlayerState};
+use vimp_proto::{EntityKind, EntityState, PlayerState, VehicleDetail, detail};
 
 use crate::game::{Game, GameRef, LocalPlayer, LocalVehicle, SpawnStatus, Ticket};
+use crate::vehicle::VehicleOp;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct StubEntity {
@@ -40,6 +41,11 @@ pub struct StubEntity {
     /// Appearance: what it wears (keys), and looks applied to it.
     pub look: Vec<u64>,
     pub looks_applied: u32,
+    /// Vehicles: their switches (flags, known: what this game "can read" of them), their detail
+    /// (None: not readable), and the changes vimp made to it.
+    pub switches: (u16, u16),
+    pub detail: Option<VehicleDetail>,
+    pub vehicle_ops: Vec<VehicleOp>,
 }
 
 #[derive(Debug, Default)]
@@ -117,6 +123,9 @@ impl StubGame {
                 engine: false,
                 look: Vec::new(),
                 looks_applied: 0,
+                switches: (0, 0),
+                detail: None,
+                vehicle_ops: Vec::new(),
             },);
         r
     }
@@ -277,6 +286,8 @@ impl Game for StubGame {
             vehicle: 0,
             seat: 0,
             ang_vel: [0.0; 3],
+            vehicle_flags: 0,
+            vehicle_known: 0,
         })
     }
     fn drive_entity(&mut self, entity: GameRef, target: &EntityState, snap: bool) {
@@ -364,6 +375,89 @@ impl Game for StubGame {
     fn engine_on(&mut self, vehicle: GameRef) {
         if let Some(e) = self.entities.get_mut(&vehicle) {
             e.engine = true;
+        }
+    }
+    fn vehicle_switches(&mut self, vehicle: GameRef) -> (u16, u16) {
+        self.entities.get(&vehicle).map_or((0, 0), |e| e.switches)
+    }
+    fn vehicle_detail(&mut self, vehicle: GameRef) -> Option<VehicleDetail> {
+        self.entities.get(&vehicle).and_then(|e| e.detail.clone())
+    }
+    /// Each change is logged and shown on the record, as the game would show it.
+    fn vehicle_op(&mut self, vehicle: GameRef, op: &VehicleOp) {
+        let Some(e) = self.entities.get_mut(&vehicle) else { return };
+        e.vehicle_ops.push(op.clone());
+        let d = e.detail.get_or_insert_with(VehicleDetail::default);
+        let damage = |d: &mut VehicleDetail| d.has |= detail::DAMAGE;
+        match op {
+            VehicleOp::Switch { flag, on } => {
+                e.switches.1 |= flag;
+                if *on { e.switches.0 |= flag } else { e.switches.0 &= !flag }
+            }
+            VehicleOp::Repair => {
+                (d.windows_broken, d.doors_open, d.doors_broken, d.tyres_burst) = (0, 0, 0, 0);
+                (d.body_health, d.engine_health, d.petrol_health) = (1.0, 1.0, 1.0);
+            }
+            VehicleOp::Colours(c) => {
+                d.has |= detail::COLOURS;
+                d.colours = *c;
+            }
+            VehicleOp::Mod { slot, index } => {
+                d.has |= detail::MODS;
+                d.mods.retain(|m| m.0 != *slot);
+                if *index >= 0 {
+                    d.mods.push((*slot, *index));
+                    d.mods.sort_by_key(|m| m.0);
+                }
+            }
+            VehicleOp::Plate(p) => {
+                d.has |= detail::PLATE;
+                d.plate = p.clone();
+            }
+            VehicleOp::Livery(l) => {
+                d.has |= detail::LIVERY;
+                d.livery = *l;
+            }
+            VehicleOp::Lock(l) => {
+                d.has |= detail::LOCK;
+                d.lock = *l;
+            }
+            VehicleOp::BreakWindow(i) => {
+                damage(d);
+                d.windows_broken |= 1 << i;
+            }
+            VehicleOp::BreakDoor(i) => {
+                damage(d);
+                d.doors_broken |= 1 << i;
+            }
+            VehicleOp::OpenDoor(i) => {
+                damage(d);
+                d.doors_open |= 1 << i;
+            }
+            VehicleOp::ShutDoor(i) => {
+                damage(d);
+                d.doors_open &= !(1 << i);
+            }
+            VehicleOp::BurstTyre(i) => {
+                damage(d);
+                d.tyres_burst |= 1 << i;
+            }
+            VehicleOp::FixTyre(i) => {
+                damage(d);
+                d.tyres_burst &= !(1 << i);
+            }
+            VehicleOp::BodyHealth(h) => {
+                d.has |= detail::BODY_HEALTH;
+                d.body_health = *h;
+            }
+            VehicleOp::EngineHealth(h) => {
+                d.has |= detail::ENGINE_HEALTH;
+                d.engine_health = *h;
+            }
+            VehicleOp::PetrolHealth(h) => {
+                d.has |= detail::PETROL_HEALTH;
+                d.petrol_health = *h;
+            }
         }
     }
     fn suppress_population(&mut self) {

@@ -843,4 +843,113 @@ fn looks_reach_replicas() {
     assert!(rig.c(d).remote_peds().iter().all(|(_, p)| rig.g(d).entities.get(p).is_none_or(|e| e.looks_applied == 0)));
 }
 
+/// Detailed vehicle sync (RageCoop's design): a VI Menu spawn's lock, damage, health and
+/// switches show on Bob's copy; nothing is re-applied while nothing changes; a change is applied
+/// once; a player who joins later sees the car as it is now, from the server's copy of its detail.
+#[test]
+fn vehicle_details_reach_replicas_and_late_joiners() {
+    use vimp_client::VehicleOp;
+    use vimp_proto::{VehicleDetail, detail, vehicle_flags};
+    let mut rig = Rig::new(Box::new(OneResource { data: b"print('hi')".to_vec(), lie: false }), ServerConfig::default());
+    let a = rig.add("Ann", [100.0, 200.0, 30.0], "");
+    let b = rig.add("Bob", [110.0, 200.0, 30.0], "");
+    let car = rig.g(a).make(EntityKind::Vehicle, CAR, [104.0, 200.0, 30.0], 1.5);
+    let state = VehicleDetail {
+        has: detail::LOCK | detail::DAMAGE | detail::BODY_HEALTH | detail::ENGINE_HEALTH,
+        lock: 2,
+        windows_broken: 0b10,
+        doors_open: 0b1,
+        doors_broken: 0b1_0000,
+        tyres_burst: 0b10_0000,
+        body_health: 0.8,
+        engine_health: 0.4,
+        ..Default::default()
+    };
+    {
+        let mut g = rig.g(a);
+        let e = g.entities.get_mut(&car).unwrap();
+        e.detail = Some(state.clone());
+        // Ann's game reads the engine (off) and the lights (on).
+        e.switches = (vehicle_flags::LIGHTS, vehicle_flags::LIGHTS | vehicle_flags::ENGINE);
+    }
+    rig.until("both joined", |r| r.c(a).phase == Phase::Ready && r.c(b).phase == Phase::Ready);
+    assert!(rig.clients[a].0.network_entity(car, EntityKind::Vehicle));
+    let copy_of = |r: &Rig, i: usize| -> Option<vimp_client::GameRef> {
+        let net = r.c(a).entity_refs().into_iter().find(|(_, _, g)| *g == Some(car))?.0;
+        r.c(i).entity_refs().into_iter().find(|(id, _, _)| *id == net)?.2
+    };
+    let shows = |r: &Rig, i: usize, d: &VehicleDetail| copy_of(r, i).is_some_and(|c| r.g(i).entities.get(&c).is_some_and(|e| e.detail.as_ref() == Some(d)));
+    rig.until("Bob's copy shows the car as it is", |r| shows(r, b, &state));
+    let cb = copy_of(&rig, b).unwrap();
+    assert_eq!(rig.g(b).entities[&cb].switches, (vehicle_flags::LIGHTS, vehicle_flags::LIGHTS | vehicle_flags::ENGINE), "lights on, engine off");
+    assert!(!rig.g(b).entities[&cb].engine, "the engine is known off: not started by guess");
+    let ops = rig.g(b).entities[&cb].vehicle_ops.clone();
+    assert!(ops.contains(&VehicleOp::BreakWindow(1)) && ops.contains(&VehicleOp::BurstTyre(5)) && ops.contains(&VehicleOp::BreakDoor(4)) && ops.contains(&VehicleOp::OpenDoor(0)), "{ops:?}");
+
+    // Details keep coming twice a second; nothing changed, so nothing is applied again.
+    rig.run_for(1500);
+    assert_eq!(rig.g(b).entities[&cb].vehicle_ops.len(), ops.len(), "{:?}", rig.g(b).entities[&cb].vehicle_ops);
+
+    // Ann unlocks it and turns the engine on: one change each.
+    let mut now = state.clone();
+    now.lock = 1;
+    {
+        let mut g = rig.g(a);
+        let e = g.entities.get_mut(&car).unwrap();
+        e.detail = Some(now.clone());
+        e.switches.0 |= vehicle_flags::ENGINE;
+    }
+    rig.until("Bob's copy is unlocked", |r| shows(r, b, &now));
+    rig.run_for(300);
+    let after = rig.g(b).entities[&cb].vehicle_ops[ops.len()..].to_vec();
+    assert_eq!(after.iter().filter(|o| matches!(o, VehicleOp::Lock(1))).count(), 1, "{after:?}");
+    assert_eq!(after.iter().filter(|o| matches!(o, VehicleOp::Switch { flag: vehicle_flags::ENGINE, on: true })).count(), 1, "{after:?}");
+    assert_eq!(after.len(), 2, "{after:?}");
+
+    // Ann's game stops reading it: Cat, joining now, still sees it as it was last sent.
+    rig.g(a).entities.get_mut(&car).unwrap().detail = None;
+    rig.run_for(300);
+    let c = rig.add("Cat", [104.0, 210.0, 30.0], "");
+    rig.until("Cat's copy shows the car as it is", |r| r.c(c).phase == Phase::Ready && shows(r, c, &now));
+}
+
+/// A client of another protocol (an old vimp.asi saying 6) gets the clear refusal, never a
+/// half-joined session: Hello's layout is the same in every protocol, so the server reads it and
+/// answers with a Reject that names both protocols.
+#[test]
+fn old_protocol_is_refused_clearly() {
+    use vimp_net::{Channel, Event};
+    use vimp_proto::{ClientMsg, PROTOCOL_VERSION, ServerMsg};
+    assert_eq!(PROTOCOL_VERSION, 7);
+    let mut rig = Rig::new(Box::new(OneResource { data: Vec::new(), lie: false }), ServerConfig::default());
+    let mut old = vimp_net::Host::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    let conn = old.connect(rig.server.local_addr(), Instant::now());
+    let hello = ClientMsg::Hello { proto: 6, name: "Old".into(), build: "b99f876b74d4a77f".into(), password: String::new() };
+    let mut said = false;
+    let mut answers = Vec::new();
+    let t = Instant::now();
+    while answers.is_empty() && t.elapsed() < Duration::from_secs(5) {
+        rig.step();
+        let now = Instant::now();
+        old.update(now);
+        while let Some(e) = old.poll() {
+            match e {
+                Event::Connected(..) if !said => {
+                    old.send(conn, Channel::Reliable, &hello.encode());
+                    said = true;
+                }
+                Event::Message(_, _, data) => answers.push(ServerMsg::decode(&data)),
+                _ => {}
+            }
+        }
+        old.flush(now);
+    }
+    assert!(said, "connected");
+    match answers.first() {
+        Some(Ok(ServerMsg::Reject { reason })) => assert!(reason.contains("protocol 6") && reason.contains("(7)"), "{reason}"),
+        other => panic!("expected a Reject, got {other:?}"),
+    }
+    assert!(rig.server.take_log().iter().all(|l| !l.contains("joined: Old")));
+}
+
 fn _shared_is_rc(_: &Shared) {}

@@ -13,7 +13,7 @@ use vimp_net::{Channel, ConnId, Event, Host};
 use vimp_proto::joincode::{JoinTarget, parse_join};
 use vimp_proto::{
     BagId, ClientMsg, EntityKind, EntityState, FileInfo, PROTOCOL_VERSION, PlayerState, ResourceInfo, SERVER_ID, ServerMsg,
-    Value, Victim, entity_flags, file_hash, flags, manifest_hash,
+    Value, VehicleDetail, Victim, entity_flags, file_hash, flags, manifest_hash, vehicle_flags,
 };
 
 use crate::combat::{self, CombatConfig, HealthTrack};
@@ -25,6 +25,7 @@ use crate::motion::{self, JumpDetector, MotionConfig, RemoteMotion};
 use crate::ui::{Status, Ui, UiAction};
 use crate::world::{ClientWorld, EntityInfo, PlayerInfo, ScriptRequest};
 use crate::look::{AppearanceConfig, LookSender, RemoteLook};
+use crate::vehicle::{RemoteVehicle, VehicleConfig};
 use crate::worldsync::{WorldClient, WorldConfig};
 
 pub type CShared = Rc<RefCell<ClientWorld>>;
@@ -94,6 +95,8 @@ pub struct ClientConfig {
     pub world: WorldConfig,
     /// Other players' clothing and hair on their replicas (vimp.ini: appearance...).
     pub appearance: AppearanceConfig,
+    /// Vehicles' switches and details: colours, damage, lock, health (vimp.ini: vehicle_details).
+    pub vehicles: VehicleConfig,
 }
 
 impl Default for ClientConfig {
@@ -112,6 +115,7 @@ impl Default for ClientConfig {
             population: PopulationConfig::default(),
             world: WorldConfig::default(),
             appearance: AppearanceConfig::default(),
+            vehicles: VehicleConfig::default(),
         }
     }
 }
@@ -206,6 +210,10 @@ struct NetEnt {
     /// and whether its engine was started here.
     last_drive_ms: Option<u64>,
     engine: bool,
+    /// A replica vehicle: its owner's detail and what its replica shows. Owned: when its detail
+    /// is next read and sent.
+    vehicle: RemoteVehicle,
+    next_detail_ms: u64,
 }
 
 struct Partial {
@@ -735,6 +743,8 @@ impl Client {
                         ang_vel: [0.0; 3],
                         last_drive_ms: None,
                         engine: false,
+                        vehicle: RemoteVehicle::default(),
+                        next_detail_ms: 0,
                     },
                 );
                 let game = if let Slot::Live { entity, .. } = slot { Some(entity) } else { None };
@@ -768,6 +778,9 @@ impl Client {
                     // Fresh samples from the new owner only.
                     e.buf = Buffer::new(self.cfg.interp_delay_ms);
                     e.buf.adaptive = self.cfg.motion.adaptive_delay;
+                    // Ours now: its detail goes out at once. Another's: its next is applied whole.
+                    e.next_detail_ms = 0;
+                    e.vehicle.forget_replica();
                 }
                 if let Some(e) = self.world.borrow_mut().entities.get_mut(&net_id) {
                     e.owner = owner;
@@ -777,6 +790,17 @@ impl Client {
                 for (id, s) in states {
                     if let Some(e) = self.ents.get_mut(&id) {
                         e.buf.push(s, now_ms);
+                    }
+                }
+            }
+            ServerMsg::VehicleDetails(details) => {
+                let me = self.world.borrow().me;
+                for (id, d) in details {
+                    if let Some(e) = self.ents.get_mut(&id)
+                        && e.owner != me
+                        && e.kind == EntityKind::Vehicle
+                    {
+                        e.vehicle.set_detail(d);
                     }
                 }
             }
@@ -1019,6 +1043,9 @@ impl Client {
         // Entities we own; shared spawns that are gone here (deleted by the plugin that made them)
         // are deleted for everyone.
         let mut states = Vec::new();
+        let mut details: Vec<(u32, VehicleDetail)> = Vec::new();
+        let vc = self.cfg.vehicles;
+        let mut detail_budget = vc.per_frame;
         let mut gone = Vec::new();
         {
             // Others' positions: entities far from everyone are sent less often.
@@ -1064,6 +1091,18 @@ impl Client {
                     s.vehicle = *net;
                     s.seat = seat;
                 }
+                if vc.enabled && e.kind == EntityKind::Vehicle && !s.has(entity_flags::DEAD) {
+                    // Its switches with every update; its detail about twice a second (at once
+                    // the first time), a few vehicles a frame.
+                    (s.vehicle_flags, s.vehicle_known) = g.vehicle_switches(entity);
+                    if now_ms >= e.next_detail_ms && detail_budget > 0 {
+                        detail_budget -= 1;
+                        e.next_detail_ms = now_ms + vc.interval_ms.max(100);
+                        if let Some(d) = g.vehicle_detail(entity) {
+                            details.push((*id, d));
+                        }
+                    }
+                }
                 s.time_ms = now_ms as u32;
                 states.push((*id, s));
             }
@@ -1078,6 +1117,10 @@ impl Client {
         }
         for chunk in states.chunks(20) {
             self.send(Channel::Unreliable, &ClientMsg::EntityStates(chunk.to_vec()));
+        }
+        // Sent again every interval: a lost one is made good by the next.
+        for chunk in details.chunks(16) {
+            self.send(Channel::Unreliable, &ClientMsg::VehicleDetails(chunk.to_vec()));
         }
     }
 
@@ -1395,6 +1438,7 @@ impl Client {
         let mc = self.cfg.motion;
         let cc = self.cfg.combat;
         let pc = self.cfg.population;
+        let vc = self.cfg.vehicles;
         let (my_ped, my_vehicle, my_weapon, my_pos) =
             self.world.borrow().local.map_or(([0, 0], None, 0, None), |l| (l.ped, l.vehicle.map(|v| v.entity), l.state.weapon, Some(l.state.pos)));
         let mut damage = Vec::new();
@@ -1417,6 +1461,8 @@ impl Client {
                     SpawnStatus::Pending => {}
                     SpawnStatus::Done(r) => {
                         e.slot = Slot::Live { entity: r, model, ours: true };
+                        // A new replica: its vehicle detail is applied whole.
+                        e.vehicle.forget_replica();
                         drop(g);
                         if let Some(info) = self.world.borrow_mut().entities.get_mut(&id) {
                             info.game = Some(r);
@@ -1502,6 +1548,12 @@ impl Client {
                         }
                         e.placed = true;
                         continue;
+                    }
+                    if vc.enabled && e.kind == EntityKind::Vehicle {
+                        // Only what changed since it was last applied.
+                        for op in e.vehicle.take_ops(target.vehicle_flags, target.vehicle_known) {
+                            g.vehicle_op(entity, &op);
+                        }
                     }
                     let cur = g.entity_pos(entity);
                     let err = cur.map_or(f32::MAX, |p| dist(p, target.pos));
@@ -1909,7 +1961,8 @@ fn steer_vehicle(g: &mut dyn Game, mc: &MotionConfig, e: &mut NetEnt, entity: Ga
     } else {
         e.off_since = None;
     }
-    if !e.engine && motion::horizontal_speed(t.vel) > 1.0 {
+    // Started when it moves, unless its owner's game says whether it runs (vehicle_flags).
+    if !e.engine && t.vehicle_known & vehicle_flags::ENGINE == 0 && motion::horizontal_speed(t.vel) > 1.0 {
         g.engine_on(entity);
         e.engine = true;
     }

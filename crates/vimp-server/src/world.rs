@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use vimp_proto::{BagId, EntityKind, EntityState, PlayerState, SERVER_ID, ServerMsg, Value};
+use vimp_proto::{BagId, EntityKind, EntityState, PlayerState, SERVER_ID, ServerMsg, Value, VehicleDetail};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
@@ -56,6 +56,8 @@ pub struct Entity {
     /// An ambient ped or vehicle its owner's game made (population sync): stays with its owner
     /// (unless someone drives it) and goes when the owner does.
     pub population: bool,
+    /// A vehicle's detail as its owners last sent it (merged), for players who see it later.
+    pub detail: Option<VehicleDetail>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -199,7 +201,7 @@ impl World {
         let net_id = self.next_net_id;
         self.next_net_id = self.next_net_id.wrapping_add(1).max(1);
         let state = EntityState { time_ms: 0, pos, rot: [0.0, 0.0, heading], vel: [0.0; 3], ..Default::default() };
-        self.entities.insert(net_id, Entity { net_id, kind, model, owner, creator, state, heading, population: false });
+        self.entities.insert(net_id, Entity { net_id, kind, model, owner, creator, state, heading, population: false, detail: None });
         net_id
     }
 

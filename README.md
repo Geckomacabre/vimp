@@ -40,6 +40,18 @@ Larp only (title build b99f876b74d4a77f).
   Copies are steered by physics (velocity and rotation, eased the same at any frame rate),
   extrapolated along the turn when updates are late, their wheels turned to match the turn
   rate and their engine running; passengers sit in their real seat, re-checked every second.
+- **Vehicle details** (RageCoop's vehicle sync, protocol 7). Every update of a vehicle carries
+  its switches (engine, lights, high beams, siren, horn, indicators) with a mask of those its
+  owner's game could read; about twice a second (at once for a new spawn, VI Menu's shared ones
+  included) the owner sends its detail: colours, mods, plate, livery, lock, broken windows, open
+  and broken doors, burst tyres, body/engine/tank health, each field only when it could be read.
+  The server keeps the last detail of each vehicle for players who join later. A copy is
+  changed only where the detail differs from what was last applied to it (no call while nothing
+  changes); a repaired car (windows or doors whole again) is fixed and given its state anew, as
+  is a copy made anew. On this build the lock, windows (taken out when broken), doors, tyres
+  and the three healths are synced; colours, mods, plate, livery and the switches are carried by
+  the protocol but this build's native table has no reader and writer pair for them (see
+  `crates/vimp-asi/src/game.rs`), so a VI Menu car's paint and styling stay local.
 - **Entities.** Networked vehicles/peds/objects have net ids from the server and one owner
   that simulates and streams them. The server decides ownership: a vehicle's driver owns it;
   an entity whose owner left goes to the nearest player in range (client-made ones with nobody
@@ -161,6 +173,7 @@ itself; passwords are not saved.
 | `population_cleanup` | 1 | showing another player's population removes your game's own ambient peds/cars near you |
 | `cull_range` | 400 | others' entities further than this are not made in your game (0: all) |
 | `appearance`, `appearance_interval_ms` | 1, 1000 | your clothes and hair are sent and others' shown on their peds; how often yours are read |
+| `vehicle_details` | 1 | others' cars show their lock, damage (windows, doors, tyres) and health as their owner's game does |
 | `world_sync` | 1 | your game shows the server's time and weather (and may be the source others follow); 0: your own |
 
 Every key can be set by an environment variable `VIMP_<KEY>` (`VIMP_NAME`, `VIMP_PORT`,
@@ -287,6 +300,8 @@ well beyond a plugin table slot.
 GPL-3.0-or-later. The default resources are original code following the shape of FiveM's
 cfx-server-data resources (MIT) without copying them.
 
-Credits for ideas (no code copied): the launcher pads its status query so an answer is never
+Credits for ideas (no code copied): vehicle detail sync follows RageCoop's design (switches with
+every update, a full state twice a second, applied only on change; github.com/RAGECOOP/RAGECOOP-V,
+MIT, Copyright (c) 2022 github.com/RAGECOOP); the launcher pads its status query so an answer is never
 larger than the question, as RDR2 Co-op's LAN query does (github.com/BigCheeseThe3st/rdr2-coop,
 GPL-3.0); the status query follows Quake's and FiveM's `getinfo`.
