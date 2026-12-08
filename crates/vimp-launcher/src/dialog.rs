@@ -84,6 +84,21 @@ mod tests {
         }
     }
 
+    /// The whole pipeline (encoded script, hidden PowerShell, UTF-8 output) with a stand-in dialog
+    /// that answers OK at once: no window is shown.
+    #[cfg(windows)]
+    #[test]
+    fn a_chosen_path_comes_back() {
+        let path = "C:\\some folder\\Säves ü.zip";
+        let body = format!(
+            "$d = [pscustomobject]@{{ FileName = {} }}\n$d | Add-Member -MemberType ScriptMethod -Name ShowDialog -Value {{ param($o) [System.Windows.Forms.DialogResult]::OK }}",
+            quote(path)
+        );
+        assert_eq!(run(&body), Some(PathBuf::from(path)));
+        let cancel = "$d = [pscustomobject]@{ FileName = 'x' }\n$d | Add-Member -MemberType ScriptMethod -Name ShowDialog -Value { param($o) [System.Windows.Forms.DialogResult]::Cancel }";
+        assert_eq!(run(cancel), None);
+    }
+
     #[test]
     fn quotes_are_doubled() {
         assert_eq!(quote("it's"), "'it''s'");
