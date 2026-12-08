@@ -1,0 +1,189 @@
+//! vimp-ghost: a second player for testing with one game.
+//!
+//! It joins a vimp server like any player, with no game behind it (vimp's `StubGame`), and plays
+//! back another player's movement `--delay` seconds later: on foot as their model, and in a car of
+//! the same model when they drive (its pitch and roll as theirs). Hosting in your game and running
+//!
+//!     vimp-ghost.exe --follow Gecko
+//!
+//! shows a second player walking and driving your own path a few seconds behind you: remote cars
+//! (smoothness, shaking at rest), map blips, shooting a player and population sharing can be
+//! tried with one game.
+//!
+//!     vimp-ghost [--server 127.0.0.1:30120] [--name Ghost] [--follow NAME] [--delay 3]
+//!                [--password X]
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::net::{SocketAddr, ToSocketAddrs};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use vimp_client::stub::StubGame;
+use vimp_client::{Client, ClientConfig, NoClientScripts, Phase};
+use vimp_proto::{EntityKind, PlayerState};
+
+struct Args {
+    server: SocketAddr,
+    name: String,
+    follow: Option<String>,
+    delay: Duration,
+    password: String,
+}
+
+fn args() -> Result<Args, String> {
+    let mut a = Args {
+        server: "127.0.0.1:30120".parse().expect("literal"),
+        name: "Ghost".into(),
+        follow: None,
+        delay: Duration::from_secs(3),
+        password: String::new(),
+    };
+    let mut it = std::env::args().skip(1);
+    while let Some(k) = it.next() {
+        let mut v = || it.next().ok_or_else(|| format!("{k} needs a value"));
+        match k.as_str() {
+            "--server" => {
+                let s = v()?;
+                let s = if s.contains(':') { s } else { format!("{s}:30120") };
+                a.server = s.to_socket_addrs().map_err(|e| format!("--server {s}: {e}"))?.next().ok_or("--server: no address")?;
+            }
+            "--name" => a.name = v()?,
+            "--follow" => a.follow = Some(v()?),
+            "--delay" => a.delay = Duration::from_secs_f32(v()?.parse::<f32>().map_err(|e| format!("--delay: {e}"))?.clamp(0.0, 60.0)),
+            "--password" => a.password = v()?,
+            "-h" | "--help" => return Err("usage: vimp-ghost [--server 127.0.0.1:30120] [--name Ghost] [--follow NAME] [--delay 3] [--password X]".into()),
+            _ => return Err(format!("unknown option {k} (--help)")),
+        }
+    }
+    Ok(a)
+}
+
+/// One moment of the followed player: their state, and their car's model and rotation if driving.
+#[derive(Clone, Copy)]
+struct Moment {
+    at: Instant,
+    state: PlayerState,
+    car: Option<(u64, [f32; 3])>,
+}
+
+fn main() {
+    let a = match args() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    };
+    let game = Rc::new(RefCell::new(StubGame::new(0, [0.0; 3])));
+    let cfg = ClientConfig { name: a.name.clone(), password: a.password.clone(), ..Default::default() };
+    let mut c = Client::new(cfg, game.clone(), Box::new(NoClientScripts));
+    c.connect(a.server);
+    println!("vimp-ghost: joining {} as {} ({} s behind)", a.server, a.name, a.delay.as_secs_f32());
+
+    let mut seen: VecDeque<Moment> = VecDeque::new();
+    let mut target: Option<u16> = None;
+    let mut car: Option<(u64, vimp_client::GameRef)> = None;
+    let mut ready_said = false;
+    let mut last_log = Instant::now();
+    loop {
+        let frame = Instant::now();
+        c.tick();
+        game.borrow_mut().step();
+        match &c.phase {
+            Phase::Failed(why) => {
+                eprintln!("vimp-ghost: {why}");
+                std::process::exit(1);
+            }
+            Phase::Ready if !ready_said => {
+                println!("vimp-ghost: in, as player {}", c.me());
+                ready_said = true;
+            }
+            _ => {}
+        }
+        if ready_said {
+            let now = Instant::now();
+            // Who to follow: the named player, else the first other one.
+            {
+                let w = c.world.borrow();
+                let me = w.me;
+                let found = w.players.iter().find(|(id, p)| **id != me && a.follow.as_deref().is_none_or(|n| p.name.eq_ignore_ascii_case(n)));
+                let id = found.map(|(id, _)| *id);
+                if id != target {
+                    match found {
+                        Some((id, p)) => println!("vimp-ghost: following {} [{id}]", p.name),
+                        None => println!("vimp-ghost: nobody to follow yet"),
+                    }
+                    target = id;
+                    seen.clear();
+                }
+                if let Some(state) = target.and_then(|t| w.players.get(&t)).and_then(|p| p.state) {
+                    // Their car: its model, and its rotation as this client's copy of it shows it.
+                    let car = (state.vehicle != 0)
+                        .then(|| w.entities.get(&state.vehicle))
+                        .flatten()
+                        .filter(|e| e.kind == EntityKind::Vehicle)
+                        .map(|e| (e.model, e.game.and_then(|r| game.borrow().entities.get(&r).map(|x| x.rot)).unwrap_or([0.0, 0.0, state.heading])));
+                    if seen.back().is_none_or(|m| m.state.time_ms != state.time_ms) {
+                        seen.push_back(Moment { at: now, state, car });
+                    }
+                }
+            }
+            // Play back the moment `delay` ago.
+            let due = now.checked_sub(a.delay).unwrap_or(now);
+            while seen.len() > 1 && seen[1].at <= due {
+                seen.pop_front();
+            }
+            if let Some(m) = seen.front().copied().filter(|m| m.at <= due) {
+                let mut g = game.borrow_mut();
+                let mut s = m.state;
+                s.vehicle = 0;
+                s.seat = 0;
+                g.local = PlayerState { time_ms: g.local.time_ms, ..s };
+                match m.car {
+                    Some((model, rot)) => {
+                        let r = match car {
+                            Some((cm, r)) if cm == model && g.entities.contains_key(&r) => r,
+                            _ => {
+                                if let Some((_, old)) = car.take() {
+                                    g.entities.remove(&old);
+                                }
+                                let r = g.make(EntityKind::Vehicle, model, s.pos, s.heading);
+                                car = Some((model, r));
+                                r
+                            }
+                        };
+                        g.local_vehicle = Some(r);
+                        g.walk(s.pos, s.heading, s.vel);
+                        if let Some(v) = g.entities.get_mut(&r) {
+                            v.rot = rot;
+                        }
+                    }
+                    None => {
+                        if let Some((_, old)) = car.take() {
+                            g.entities.remove(&old);
+                        }
+                        g.local_vehicle = None;
+                        g.walk(s.pos, s.heading, s.vel);
+                    }
+                }
+            }
+            if last_log.elapsed() > Duration::from_secs(10) {
+                last_log = Instant::now();
+                let g = game.borrow();
+                println!(
+                    "vimp-ghost: at {:.0} {:.0} {:.0}{}; {} moments buffered",
+                    g.local.pos[0],
+                    g.local.pos[1],
+                    g.local.pos[2],
+                    if g.local_vehicle.is_some() { ", driving" } else { "" },
+                    seen.len()
+                );
+            }
+        }
+        // About 60 frames a second, like a game.
+        if let Some(rest) = Duration::from_millis(16).checked_sub(frame.elapsed()) {
+            std::thread::sleep(rest);
+        }
+    }
+}
