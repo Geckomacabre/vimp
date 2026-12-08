@@ -276,18 +276,19 @@ impl Dresser {
                 for &key in &job.items {
                     let item = key & 0xFFFF_FFFF;
                     let slot = g.native("_0xDD880D8F2B9452E2", &[item]).map_or(0, |r| r[0] as u32);
-                    // _GET_ITEMSLOT_KIT_FOR_PED (VISE's name): the kit the ped's body has for the item, 0 = none. A
-                    // kit, not a bool: only its low byte was tested, and kits such as 0x100 were left off.
-                    let fits = g.native("_0x8822848B713C385E", &[ped[0], ped[1], item]).is_some_and(|r| r[0] & 0xFFFF_FFFF != 0);
-                    if slot != 0 && fits {
+                    // No fit test: _0x8822848B713C385E(ped, item) answers only for items the ped's model
+                    // has loaded (a fresh replica: none, so players showed naked; VI Menu's Clothing page
+                    // found 5 of 11171). The key sent already carries the item's variant for the sender's
+                    // model, and the replica is made with that model.
+                    if slot != 0 {
                         g.native("_0x702229C7017811F7", &[req, key]);
                         fit += 1;
                     } else {
-                        left.push(format!("{key:#x} slot {slot:#x} fits {}", u8::from(fits)));
+                        left.push(format!("{key:#x} (no slot)"));
                     }
                 }
                 if !job.again {
-                    ffi::log(&format!("vimp: dressing a player's ped: {fit} of {} items fit its body", job.items.len()));
+                    ffi::log(&format!("vimp: dressing a player's ped: {fit} of {} items put on", job.items.len()));
                     if !left.is_empty() && !self.told_left {
                         // Once a session: which items were left off (shoes missing, 2026-12-08).
                         self.told_left = true;
@@ -296,7 +297,7 @@ impl Dresser {
                 }
                 if fit == 0 && !job.items.is_empty() {
                     // Applied empty, the look would strip the ped bare.
-                    return self.fail(g, job, "none of its items fit its body yet");
+                    return self.fail(g, job, "none of its items has a slot");
                 }
                 Step::Finalize
             }
@@ -533,16 +534,17 @@ mod tests {
     }
 
     #[test]
-    fn items_that_do_not_fit_are_left_out_and_no_free_request_waits() {
+    fn items_without_a_slot_are_left_out_and_no_free_request_waits() {
         let mut f = Fake { calls: Vec::new(), req: 0x1_FFFF, fits: false, exists: true, capture_fails: 0 };
         let mut d = Dresser::default();
-        d.push([1, 2], &[0x10]);
+        d.push([1, 2], &[0xDEAD]);
         d.pump(&mut f, true);
         assert!(d.busy(), "no free request: tried again");
         assert!(!f.calls.iter().any(|c| c.0 == "_0x8D7FC24751107432"), "nothing to release");
         f.req = 0x7;
         d.pump(&mut f, true);
-        assert!(!f.calls.iter().any(|c| c.0 == "_0x702229C7017811F7"), "does not fit the body");
+        assert!(!f.calls.iter().any(|c| c.0 == "_0x702229C7017811F7"), "no slot");
+        assert!(!f.calls.iter().any(|c| c.0 == "_0x8822848B713C385E"), "no fit test: it knows only loaded items");
         // The replica went away: the request is released.
         f.exists = false;
         d.cancel(&mut f);
