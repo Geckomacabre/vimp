@@ -1,6 +1,7 @@
 //! vimp launcher: the window. Server list (LAN, favourites, recent), direct connect, Host, the
-//! pack check, pack updates and settings; the game is started through the pack's play.ps1 (see
-//! launch.rs), the pack is kept up to date from GitHub Releases (see update.rs).
+//! pack check, pack updates, saves (import, back up) and settings; the game is started through the
+//! pack's play.ps1 (see launch.rs), the pack is kept up to date from GitHub Releases (see
+//! update.rs), saves are found, imported and backed up by saves.rs.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::path::{Path, PathBuf};
@@ -12,6 +13,7 @@ use vimp_launcher::browser::{Browser, JoinDecision, Status, Verdict, join_decisi
 use vimp_launcher::query::TIMEOUT;
 use vimp_launcher::launch::{Console, KEEP_RAM_MAX, LaunchSpec, Mode, Outcome, Running, newest_log};
 use vimp_launcher::pack::{self, PackReport};
+use vimp_launcher::saves::{self, Found, Imported, Layout, When};
 use vimp_launcher::settings::{self, Settings};
 use vimp_launcher::update::{self, Applied, Feed, Token};
 
@@ -84,6 +86,34 @@ fn spawn_update(pack: PathBuf, token: Option<Token>, self_exe: Option<PathBuf>, 
     rx
 }
 
+/// What a saves job (a dialog, a search, an import, a backup) tells the window.
+enum SavesMsg {
+    /// The player closed the dialog without choosing.
+    Cancelled,
+    Progress(String),
+    Found(Result<Found, String>),
+    Imported(Result<Imported, String>),
+    BackedUp(Result<String, String>),
+}
+
+/// The saves panel and the import dialog.
+#[derive(Default)]
+struct SavesUi {
+    rx: Option<mpsc::Receiver<SavesMsg>>,
+    /// What the running job is doing.
+    busy: Option<String>,
+    /// A folder or zip typed or pasted by the player.
+    path: String,
+    /// Saves found, waiting for the player's yes.
+    found: Option<Found>,
+    bring_settings: bool,
+    bring_cache: bool,
+    /// The last result, for the player.
+    note: Option<(String, Color32)>,
+    /// Upstream larp's folder, when it has saves.
+    public_larp: Option<PathBuf>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Public,
@@ -124,6 +154,7 @@ struct App {
     restart_from: Option<String>,
     /// The installed release (the stamp's version), read with the pack check.
     installed: Option<String>,
+    saves: SavesUi,
 }
 
 fn exe_dir() -> PathBuf {
@@ -170,6 +201,7 @@ impl App {
             self_exe: std::env::current_exe().ok(),
             restart_from: None,
             installed: None,
+            saves: SavesUi { public_larp: saves::public_larp_dir(), ..Default::default() },
         };
         app.recheck_pack();
         app.message = app.browser.error.clone().map(|e| (e, RED));
@@ -387,6 +419,7 @@ impl App {
 
     fn tick(&mut self) {
         self.poll_updates();
+        self.poll_saves();
         let now = Instant::now();
         if let Some(g) = self.game.as_mut()
             && let Some(mut o) = g.poll()
@@ -616,6 +649,8 @@ impl App {
         }
         self.updates_ui(ui);
         ui.separator();
+        self.saves_ui(ui);
+        ui.separator();
         ui.heading("Game");
         if let Some(g) = &self.game {
             ui.horizontal(|ui| {
@@ -812,6 +847,261 @@ impl App {
     }
 }
 
+/// Saves: import from another folder or a zip, back up to a zip.
+impl App {
+    fn saves_job(&mut self, busy: &str, job: impl FnOnce(&mpsc::Sender<SavesMsg>) -> SavesMsg + Send + 'static) {
+        if self.saves.rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let m = job(&tx);
+            let _ = tx.send(m);
+        });
+        self.saves.rx = Some(rx);
+        self.saves.busy = Some(busy.into());
+        self.saves.note = None;
+    }
+
+    fn poll_saves(&mut self) {
+        let Some(rx) = &self.saves.rx else { return };
+        let mut finished = false;
+        loop {
+            match rx.try_recv() {
+                Ok(SavesMsg::Progress(p)) => self.saves.busy = Some(p),
+                Ok(SavesMsg::Cancelled) => finished = true,
+                Ok(SavesMsg::Found(r)) => {
+                    match r {
+                        Ok(f) => {
+                            self.saves.bring_settings = f.settings.is_some();
+                            self.saves.bring_cache = f.cache.is_some();
+                            self.saves.found = Some(f);
+                        }
+                        Err(e) => self.saves.note = Some((e, RED)),
+                    }
+                    finished = true;
+                }
+                Ok(SavesMsg::Imported(r)) => {
+                    match r {
+                        Ok(i) => {
+                            self.message = Some((format!("imported {} saves", i.containers.len()), GREEN));
+                            self.saves.note = Some((i.message(), GREEN));
+                        }
+                        Err(e) => self.saves.note = Some((format!("Nothing was imported: {e}"), RED)),
+                    }
+                    finished = true;
+                }
+                Ok(SavesMsg::BackedUp(r)) => {
+                    self.saves.note = Some(match r {
+                        Ok(m) => (m, GREEN),
+                        Err(e) => (format!("No backup was made: {e}"), RED),
+                    });
+                    finished = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    finished = true;
+                    break;
+                }
+            }
+        }
+        if finished {
+            self.saves.rx = None;
+            self.saves.busy = None;
+        }
+    }
+
+    /// Why saves cannot be imported or backed up now.
+    fn saves_blocked(&self) -> Option<String> {
+        if self.game.is_some() {
+            return Some("close the game first".into());
+        }
+        if self.upd.busy() {
+            return Some("updating the pack: wait a moment".into());
+        }
+        if self.saves.rx.is_some() {
+            return Some("busy".into());
+        }
+        None
+    }
+
+    fn look_for_saves(&mut self, pick: Option<fn() -> Option<PathBuf>>, path: Option<PathBuf>) {
+        self.saves.found = None;
+        self.saves_job("looking for saves", move |tx| {
+            let path = match (path, pick) {
+                (Some(p), _) => p,
+                (None, Some(pick)) => match pick() {
+                    Some(p) => p,
+                    None => return SavesMsg::Cancelled,
+                },
+                (None, None) => return SavesMsg::Cancelled,
+            };
+            let _ = tx.send(SavesMsg::Progress(format!("looking for saves in {}", path.display())));
+            SavesMsg::Found(saves::find(&path))
+        });
+    }
+
+    fn saves_ui(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Saves");
+        let layout = Layout::of(&self.pack.dir);
+        let have = layout.containers();
+        ui.small(format!("{} save{} in {}", have.len(), if have.len() == 1 { "" } else { "s" }, layout.saves().display()));
+        let blocked = self.saves_blocked();
+        let can = blocked.is_none();
+        let hover = |r: egui::Response| match &blocked {
+            Some(b) => r.on_disabled_hover_text(b.clone()),
+            None => r,
+        };
+        ui.horizontal_wrapped(|ui| {
+            let r = hover(ui.add_enabled(can, egui::Button::new("Import saves...")))
+                .on_hover_text("From an older VIMP pack, a larp, Darner or VIctory folder, or a folder with SARC~ and Player~ saves");
+            if r.clicked() {
+                self.look_for_saves(Some(|| vimp_launcher::dialog::pick_folder("Pick the folder with the saves: an older VIMP pack, a larp, Darner or VIctory folder, or the saves folder itself")), None);
+            }
+            if hover(ui.add_enabled(can, egui::Button::new("From a .zip..."))).clicked() {
+                self.look_for_saves(Some(|| vimp_launcher::dialog::pick_zip("Pick a zip with saves")), None);
+            }
+            let r = hover(ui.add_enabled(can && !have.is_empty(), egui::Button::new("Back up saves...")));
+            let r = if have.is_empty() && can { r.on_disabled_hover_text("no saves here yet") } else { r };
+            if r.clicked() {
+                self.back_up(layout.clone());
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut self.saves.path).hint_text("or paste a folder or .zip").desired_width(170.0));
+            let typed = pack::clean_dir(&self.saves.path);
+            if hover(ui.add_enabled(can && !typed.as_os_str().is_empty(), egui::Button::new("Look"))).clicked() {
+                self.look_for_saves(None, Some(typed));
+            }
+        });
+        if let Some(pl) = self.saves.public_larp.clone()
+            && !same_place(&pl.join("data"), &layout.data)
+        {
+            ui.horizontal_wrapped(|ui| {
+                ui.small("Saves from public larp found.");
+                if hover(ui.add_enabled(can, egui::Button::new("Import them..."))).on_hover_text(pl.display().to_string()).clicked() {
+                    self.look_for_saves(None, Some(pl));
+                }
+            });
+        }
+        if let Some(b) = &self.saves.busy {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.small(b.clone());
+            });
+        }
+        if let Some((n, c)) = &self.saves.note {
+            ui.label(RichText::new(n).color(*c).small());
+        }
+    }
+
+    fn back_up(&mut self, layout: Layout) {
+        let folder = self.pack.dir.clone();
+        self.saves_job("backing up the saves", move |tx| {
+            let name = format!("vimp-saves-{}.zip", When::now().stamp());
+            let Some(dest) = vimp_launcher::dialog::save_zip("Back up the saves to", &name) else { return SavesMsg::Cancelled };
+            if let Some(why) = saves::game_running(&folder) {
+                return SavesMsg::BackedUp(Err(format!("{why}, so the saves are complete")));
+            }
+            let _ = tx.send(SavesMsg::Progress(format!("writing {}", dest.display())));
+            SavesMsg::BackedUp(saves::backup_zip(&layout, &dest).map(|(n, size)| {
+                format!(
+                    "Saves backed up to {} ({n} files, {}). To bring them back, use Import saves > From a .zip.",
+                    dest.display(),
+                    vimp_launcher::manifest::size_text(size)
+                )
+            }))
+        });
+    }
+
+    fn start_import(&mut self, found: Found) {
+        let folder = self.pack.dir.clone();
+        let layout = Layout::of(&folder);
+        let opts = saves::Options { settings: self.saves.bring_settings && found.settings.is_some(), cache: self.saves.bring_cache && found.cache.is_some() };
+        self.saves_job("importing", move |tx| {
+            let stop = || saves::game_running(&folder);
+            let mut progress = |p: String| {
+                let _ = tx.send(SavesMsg::Progress(p));
+            };
+            let hooks = saves::Hooks { stop: &stop, fail_move: None, progress: &mut progress };
+            SavesMsg::Imported(saves::import(&layout, &found, opts, hooks, When::now()))
+        });
+    }
+
+    /// The import dialog: what was found, the options, and Import / Cancel.
+    fn import_window(&mut self, ctx: &egui::Context) {
+        let Some(found) = self.saves.found.clone() else { return };
+        let layout = Layout::of(&self.pack.dir);
+        let mut open = true;
+        let mut go = false;
+        let mut cancel = false;
+        egui::Window::new("Import saves").collapsible(false).resizable(false).default_width(560.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).open(&mut open).show(ctx, |ui| {
+            ui.label(format!("Found {} save{} in {}:", found.containers.len(), if found.containers.len() == 1 { "" } else { "s" }, found.describe()));
+            ui.small(found.location());
+            ui.add_space(4.0);
+            egui::Grid::new("found").striped(true).num_columns(3).spacing([16.0, 4.0]).show(ui, |ui| {
+                for h in ["Save", "Modified", "Size"] {
+                    ui.label(RichText::new(h).strong());
+                }
+                ui.end_row();
+                let here = layout.containers();
+                for c in &found.containers {
+                    let replaces = here.iter().any(|h| h.eq_ignore_ascii_case(&c.name));
+                    ui.monospace(&c.name).on_hover_text(if replaces { "replaces the save with this name here" } else { "new here" });
+                    ui.label(c.modified.map_or("?".into(), |m| m.to_string()));
+                    ui.label(vimp_launcher::manifest::size_text(c.size));
+                    ui.end_row();
+                }
+            });
+            ui.add_space(6.0);
+            ui.add_enabled_ui(found.settings.is_some(), |ui| {
+                ui.checkbox(&mut self.saves.bring_settings, "Also bring settings (settings.xml: the game's options)");
+            });
+            if found.settings.is_none() {
+                ui.small("(no settings.xml there)");
+            }
+            if let Some(c) = &found.cache {
+                ui.checkbox(
+                    &mut self.saves.bring_cache,
+                    format!("Also bring the shader cache ({}, so the first start does not compile shaders again)", vimp_launcher::manifest::size_text(c.size)),
+                );
+            }
+            ui.add_space(6.0);
+            let replaced = found.containers.iter().filter(|c| layout.containers().iter().any(|h| h.eq_ignore_ascii_case(&c.name))).count();
+            ui.small(format!(
+                "They go to {}. {} Your current saves are backed up first to {}. Nothing else is changed or deleted.",
+                layout.profile().display(),
+                if replaced > 0 { format!("{replaced} save(s) with the same name are replaced.") } else { "No save here has the same name.".to_string() },
+                layout.root.join("saves-backup-<date-time>").display()
+            ));
+            ui.add_space(6.0);
+            let blocked = self.saves_blocked();
+            ui.horizontal(|ui| {
+                let r = ui.add_enabled(blocked.is_none() && !found.containers.is_empty(), egui::Button::new(RichText::new("Import").strong()));
+                let r = match &blocked {
+                    Some(b) => r.on_disabled_hover_text(b.clone()),
+                    None => r,
+                };
+                go = r.clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        if go {
+            self.saves.found = None;
+            self.start_import(found);
+        } else if cancel || !open {
+            self.saves.found = None;
+        }
+    }
+}
+
+fn same_place(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => a == b,
+    }
+}
+
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.tick();
@@ -837,7 +1127,8 @@ impl eframe::App for App {
                 None => self.message = Some(("the launcher was updated; start it again".into(), AMBER)),
             }
         }
-        let busy = self.game.is_some() || self.browser.waiting() || self.pending.is_some() || self.upd.busy();
+        self.import_window(&ui.ctx().clone());
+        let busy = self.game.is_some() || self.browser.waiting() || self.pending.is_some() || self.upd.busy() || self.saves.rx.is_some();
         ui.ctx().request_repaint_after(if busy { Duration::from_millis(100) } else { Duration::from_millis(500) });
         if ui.input(|i| i.viewport().close_requested()) && self.dirty.is_some() {
             self.save_now();

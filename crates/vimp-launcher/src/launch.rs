@@ -150,7 +150,7 @@ impl LaunchSpec {
     }
 }
 
-fn powershell() -> PathBuf {
+pub fn powershell() -> PathBuf {
     if let Some(root) = std::env::var_os("SystemRoot") {
         let p = Path::new(&root).join("System32").join("WindowsPowerShell").join("v1.0").join("powershell.exe");
         if p.is_file() {
