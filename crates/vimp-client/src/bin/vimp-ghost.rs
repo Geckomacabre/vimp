@@ -10,7 +10,7 @@
 //! (smoothness, shaking at rest), map blips, shooting a player and population sharing can be
 //! tried with one game.
 //!
-//!     vimp-ghost [--server 127.0.0.1:30120] [--name Ghost] [--follow NAME] [--delay 3]
+//!     vimp-ghost [--server 127.0.0.1:30120] [--name Ghost] [--follow NAME] [--delay 8]
 //!                [--password X]
 
 use std::cell::RefCell;
@@ -37,7 +37,7 @@ fn args() -> Result<Args, String> {
         server: "127.0.0.1:30120".parse().expect("literal"),
         name: "Ghost".into(),
         follow: None,
-        delay: Duration::from_secs(3),
+        delay: Duration::from_secs(8),
         password: String::new(),
     };
     let mut it = std::env::args().skip(1);
@@ -53,7 +53,7 @@ fn args() -> Result<Args, String> {
             "--follow" => a.follow = Some(v()?),
             "--delay" => a.delay = Duration::from_secs_f32(v()?.parse::<f32>().map_err(|e| format!("--delay: {e}"))?.clamp(0.0, 60.0)),
             "--password" => a.password = v()?,
-            "-h" | "--help" => return Err("usage: vimp-ghost [--server 127.0.0.1:30120] [--name Ghost] [--follow NAME] [--delay 3] [--password X]".into()),
+            "-h" | "--help" => return Err("usage: vimp-ghost [--server 127.0.0.1:30120] [--name Ghost] [--follow NAME] [--delay 8] [--password X]".into()),
             _ => return Err(format!("unknown option {k} (--help)")),
         }
     }
@@ -161,7 +161,13 @@ fn main() {
                 s.vehicle = 0;
                 s.seat = 0;
                 g.local = PlayerState { time_ms: g.local.time_ms, ..s };
-                match m.car {
+                // Its car is made only once the followed player is well away from that spot: made
+                // where they got in, it came up inside their car (2026-12-08). Until then it walks.
+                let live = seen.back().map(|x| x.state.pos).unwrap_or(s.pos);
+                let clear = ((live[0] - s.pos[0]).powi(2) + (live[1] - s.pos[1]).powi(2)).sqrt() > 12.0;
+                let has_car = car.is_some_and(|(cm, r)| m.car.is_some_and(|(mm, _)| mm == cm) && g.entities.contains_key(&r));
+                let want = m.car.filter(|_| has_car || clear);
+                match want {
                     Some((model, rot)) => {
                         let r = match car {
                             Some((cm, r)) if cm == model && g.entities.contains_key(&r) => r,
