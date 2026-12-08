@@ -1559,6 +1559,8 @@ impl Client {
                     let err = cur.map_or(f32::MAX, |p| dist(p, target.pos));
                     if mc.vehicle_smoothing && e.kind == EntityKind::Vehicle {
                         steer_vehicle(&mut *g, &mc, e, entity, &target, cur, err, now_ms);
+                    } else if e.kind == EntityKind::Vehicle {
+                        place_vehicle(&mut *g, &mc, e, entity, &target, err);
                     } else {
                         let snap = !e.placed || err > 8.0;
                         g.drive_entity(entity, &target, snap);
@@ -1945,7 +1947,27 @@ fn drive_on_foot(g: &mut dyn Game, mc: &MotionConfig, r: &mut Foot, ped: GameRef
     r.moving = moving;
 }
 
-/// `vehicle_smoothing = 1`: a vehicle someone else drives keeps its physics (gravity, collision,
+/// `vehicle_motion = place` (default): a vehicle someone else drives is put where its owner's
+/// updates say, every frame, along the interpolation buffer (Rewind Together's prop smoothing:
+/// its updates came 112-123 ms apart and placing along a jitter buffer each frame made them
+/// glide). Its rotation (with pitch and roll when `vehicle_tilt`), velocity (wheels, sound),
+/// steering and engine follow too. Steering by velocity (below) left cars standing still under
+/// Larp and teleporting every `vehicle_snap` metres: a slide show (2026-12-08).
+fn place_vehicle(g: &mut dyn Game, mc: &MotionConfig, e: &mut NetEnt, entity: GameRef, t: &EntityState, err: f32) {
+    if !e.engine && t.vehicle_known & vehicle_flags::ENGINE == 0 && motion::horizontal_speed(t.vel) > 1.0 {
+        g.engine_on(entity);
+        e.engine = true;
+    }
+    if mc.vehicle_steer {
+        g.steer_wheels(entity, motion::steer_bias(t));
+    }
+    g.drive_entity(entity, t, !e.placed || err > mc.vehicle_snap);
+    if mc.vehicle_tilt {
+        g.steer_entity(entity, t.vel, t.rot, t);
+    }
+}
+
+/// `vehicle_motion = steer`: a vehicle someone else drives keeps its physics (gravity, collision,
 /// suspension); it gets the sender's velocity plus a capped correction toward where it should
 /// be, and its rotation eased toward the sender's (at the same pace whatever the frame rate; the
 /// target is extrapolated along the angular velocity between sparse updates). Its wheels are

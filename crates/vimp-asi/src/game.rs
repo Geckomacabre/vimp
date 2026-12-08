@@ -385,6 +385,11 @@ impl LarpGame {
             self.n.call("SET_ENTITY_INVINCIBLE", &[ped[0], ped[1], 0]);
             self.n.call("SET_ENTITY_CAN_BE_DAMAGED", &[ped[0], ped[1], 1]);
             self.n.call("SET_ENTITY_PROOFS", &[ped[0], ped[1], 0, 0]);
+            // A story protagonist's model comes up as the player's ally, and the game will not let
+            // you aim at it (the crossed-out reticle, 2026-12-08). The civilian group, as the scripts
+            // set it: SET_PED_RELATIONSHIP_GROUP_HASH(ped, 0xE884F9B9 = joaat "CIV"):
+            // the game's scripts.
+            self.n.call("SET_PED_RELATIONSHIP_GROUP_HASH", &[ped[0], ped[1], 0xFFFF_FFFF_E884_F9B9]);
         } else {
             self.n.call("SET_ENTITY_INVINCIBLE", &[ped[0], ped[1], 1]);
         }

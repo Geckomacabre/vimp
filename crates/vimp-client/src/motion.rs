@@ -42,7 +42,8 @@ pub struct MotionConfig {
     pub jumps: bool,
     /// Upward speed (m/s, on foot) that counts as a jump on the sender.
     pub jump_vz: f32,
-    /// Vehicles driven by someone else: velocity + correction (true) or placed every frame.
+    /// Vehicles driven by someone else: velocity + correction (true, `vehicle_motion = steer`) or
+    /// placed every frame along the buffer (false, the default).
     pub vehicle_smoothing: bool,
     /// Correction gain (1/s) toward the interpolated position, and its cap (m/s).
     pub vehicle_gain: f32,
@@ -71,7 +72,7 @@ impl Default for MotionConfig {
             run_max: 6.0,
             jumps: true,
             jump_vz: 2.5,
-            vehicle_smoothing: true,
+            vehicle_smoothing: false,
             vehicle_gain: 2.0,
             vehicle_max_correction: 6.0,
             vehicle_snap: 4.0,

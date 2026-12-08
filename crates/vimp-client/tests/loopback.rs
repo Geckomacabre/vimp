@@ -255,7 +255,7 @@ fn remote_motion_modes_and_jumps() {
     });
     let (cb, cc) = (copy(&rig, b).unwrap(), copy(&rig, c).unwrap());
     assert!(rig.g(b).entities[&cb].steers > 0);
-    assert_eq!(rig.g(c).entities[&cc].steers, 0, "vehicle_smoothing = 0: placed");
+    assert!(rig.g(c).entities[&cc].drives > 10, "vehicle_motion = place: put where its driver is every frame");
 }
 
 #[test]

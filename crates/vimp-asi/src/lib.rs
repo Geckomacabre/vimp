@@ -362,7 +362,9 @@ fn motion_config(ini: &Ini) -> MotionConfig {
         ped_snap: ini.num("ped_snap", d.ped_snap).clamp(0.5, 100.0),
         jumps: on("jumps", d.jumps),
         jump_vz: ini.num("jump_vz", d.jump_vz).clamp(0.5, 20.0),
-        vehicle_smoothing: on("vehicle_smoothing", d.vehicle_smoothing),
+        // vehicle_motion = place (default) | steer. The older vehicle_smoothing key is no longer read:
+        // its template wrote 1 (steer), which left cars teleporting every few metres under Larp.
+        vehicle_smoothing: ini.get("vehicle_motion").trim().eq_ignore_ascii_case("steer"),
         vehicle_snap: ini.num("vehicle_snap", d.vehicle_snap).clamp(0.5, 100.0),
         vehicle_tilt: on("vehicle_tilt", d.vehicle_tilt),
         vehicle_steer: on("vehicle_steer", d.vehicle_steer),

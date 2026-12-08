@@ -44,8 +44,9 @@ ped_snap = 3.0
 ; Jumps: sent when you rise faster than jump_vz m/s on foot, replayed as a jump (1) or not (0).
 jumps = 1
 jump_vz = 2.5
-; Cars others drive: steered by velocity on the road (1) or placed every frame (0).
-vehicle_smoothing = 1
+; Cars others drive: place (put where their driver's updates say, every frame, smoothly) or
+; steer (pushed by velocity; under Larp they can stand still and jump every few metres).
+vehicle_motion = place
 ; Teleport a car when this far off (m); follow its pitch and roll (1) or yaw only (0).
 vehicle_snap = 4.0
 vehicle_tilt = 1
