@@ -122,6 +122,8 @@ struct App {
     self_exe: Option<PathBuf>,
     /// Restart into the new launcher at the next frame.
     restart_from: Option<String>,
+    /// The installed release (the stamp's version), read with the pack check.
+    installed: Option<String>,
 }
 
 fn exe_dir() -> PathBuf {
@@ -167,6 +169,7 @@ impl App {
             upd_changes: Vec::new(),
             self_exe: std::env::current_exe().ok(),
             restart_from: None,
+            installed: None,
         };
         app.recheck_pack();
         app.message = app.browser.error.clone().map(|e| (e, RED));
@@ -242,6 +245,7 @@ impl App {
 
     fn recheck_pack(&mut self) {
         self.pack = pack::check(&self.pack_dir(), &self.settings.game_dir);
+        self.installed = vimp_launcher::manifest::Manifest::read_stamp(&self.pack.dir).and_then(Result::ok).map(|m| m.version);
         self.pack_at = Instant::now();
     }
 
@@ -651,8 +655,7 @@ impl App {
     }
 
     fn updates_ui(&mut self, ui: &mut egui::Ui) {
-        let installed = vimp_launcher::manifest::Manifest::read_stamp(&self.pack.dir).and_then(Result::ok).map(|m| m.version);
-        if let Some(v) = &installed {
+        if let Some(v) = &self.installed {
             ui.small(format!("pack version {v}"));
         }
         match self.upd.clone() {
