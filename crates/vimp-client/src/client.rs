@@ -2292,6 +2292,9 @@ fn drive_on_foot(g: &mut dyn Game, mc: &MotionConfig, r: &mut Foot, ped: GameRef
     let in_jump = now_ms < r.jump_until_ms;
     let plan = cur.map(|c| motion::foot_plan(mc, t, c));
     let err = cur.map_or(f32::MAX, |c| dist(c, t.pos));
+    if let (Some(c), Some(p)) = (cur, plan) {
+        ped_trace(now_ms, t, c, &p, r.blend);
+    }
     if err > mc.ped_snap {
         r.off_since.get_or_insert(now_ms);
     } else {
@@ -2484,6 +2487,39 @@ fn car_trace(now_ms: u64, t: &EntityState, want: [f32; 3], rot: Option<[f32; 3]>
             set.map_or(f32::NAN, |r| d(r[2])),
             vel[0].hypot(vel[1]),
             dist
+        );
+    }
+}
+
+/// `VIMP_PED_TRACE=path`: one line per tick of a remote ped on foot (ms, where it should be and where it
+/// is, its player's speed, how far behind along the path and to the side, the gait planned and the
+/// one it was last tasked at, whether the plan says teleport), to tune on-foot catch-up.
+fn ped_trace(now_ms: u64, t: &PlayerState, cur: [f32; 3], p: &motion::FootPlan, tasked: Option<f32>) {
+    use std::io::Write;
+    static OUT: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> = std::sync::OnceLock::new();
+    let out = OUT.get_or_init(|| {
+        let path = std::env::var("VIMP_PED_TRACE").ok().filter(|p| !p.is_empty())?;
+        let mut f = std::fs::File::create(path).ok()?;
+        let _ = writeln!(f, "ms,want_x,want_y,want_z,here_x,here_y,here_z,speed,behind,side,plan_gait,tasked_gait,snap");
+        Some(std::sync::Mutex::new(f))
+    });
+    let Some(m) = out else { return };
+    if let Ok(mut f) = m.lock() {
+        let _ = writeln!(
+            f,
+            "{now_ms},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{},{},{}",
+            t.pos[0],
+            t.pos[1],
+            t.pos[2],
+            cur[0],
+            cur[1],
+            cur[2],
+            motion::horizontal_speed(t.vel),
+            p.behind,
+            p.side,
+            p.blend.unwrap_or(0.0),
+            tasked.unwrap_or(0.0),
+            u8::from(p.snap)
         );
     }
 }
