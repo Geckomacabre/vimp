@@ -22,7 +22,7 @@ use std::time::Instant;
 
 use vimp_client::{Game, GameRef, LocalPlayer, LocalVehicle, SpawnStatus, Ticket, VehicleOp};
 use vimp_client::combat;
-use vimp_proto::{EntityKind, EntityState, PlayerState, VehicleDetail, detail, entity_flags, flags};
+use vimp_proto::{EntityKind, EntityState, PlayerState, VehicleDetail, detail, entity_flags, flags, vehicle_flags};
 use vimp_script::natives::{c2f, f2c, pack_xy, sdk_hash, vec_of};
 
 use crate::carlook::{self, CarLooks};
@@ -42,6 +42,23 @@ const WINDOWS: [u8; 4] = [0, 1, 2, 3];
 const DOORS: [u8; 6] = [0, 1, 2, 3, 4, 5];
 const TYRES: [u8; 6] = [0, 1, 2, 3, 4, 5];
 /// The damage natives, all needed to read damage.
+// Vehicle switches by hash (unnamed in native-names.txt; names from VISE's 1.0.2.1 table, shapes from
+// the title's scripts):
+/// GET_IS_VEHICLE_ENGINE_RUNNING(v) -> bool (handler 0x4A839C0 -> 0x4AB1900, returns a byte; 38+ calls
+/// as (v) in the scripts).
+const ENGINE_RUNNING: u64 = 0xD336_13CF_E552_CF8A;
+/// SET_VEHICLE_SIREN(v, on) (0x4A94660; the scripts pass 1).
+const SET_SIREN: u64 = 0xBF8D_B170_0AE9_3DC1;
+/// _IS_PED_PRESSING_HORN(ped) -> bool (0x4BD1390; called as (ped) in the scripts).
+const PRESSING_HORN: u64 = 0x379E_C409_C764_E2E7;
+/// _PLAY_VEHICLE_HORN_FOR_DURATION(v, ms) (0x4A8C540; the scripts pass 3000, 10000).
+const HORN_FOR: u64 = 0x7301_8455_AC00_2583;
+/// _STOP_VEHICLE_HORN(v) (0x4A95A40).
+const STOP_HORN: u64 = 0xF11E_7CCD_193A_47CC;
+/// A replica's horn sounds this long per call, and is called again before it ends while held.
+const HORN_MS: u64 = 1500;
+const HORN_AGAIN: std::time::Duration = std::time::Duration::from_millis(1000);
+
 const DAMAGE_READERS: [&str; 4] = ["IS_VEHICLE_WINDOW_INTACT", "_IS_VEHICLE_DOOR_BROKEN", "IS_VEHICLE_DOOR_FULLY_OPEN", "IS_VEHICLE_TYRE_BURST"];
 
 /// Native hashes by name, and whether this build's table has them.
@@ -75,6 +92,13 @@ impl Natives {
     fn call(&mut self, name: &'static str, args: &[u64]) -> Option<[u64; 4]> {
         let h = self.get(name)?;
         Some(ffi::call(h, args))
+    }
+    /// A native by its hash (one the table has no name for); None when this build lacks it.
+    fn call_hash(&mut self, hash: u64, args: &[u64]) -> Option<[u64; 4]> {
+        carlook::Calls::call(self, hash, args)
+    }
+    fn has_hash(&mut self, hash: u64) -> bool {
+        *self.hashes.entry(hash).or_insert_with(|| ffi::exists(hash))
     }
 }
 
@@ -135,6 +159,8 @@ pub struct LarpGame {
     pub look_marker: Option<std::path::PathBuf>,
     /// GTA VI car looks (paint, neon, tint, styling) read from owned cars and put on replicas.
     car_looks: CarLooks,
+    /// Replicas whose owner holds the horn: when it was last sounded.
+    horns: HashMap<GameRef, Instant>,
 }
 
 /// Natives for the dresser (a borrow of LarpGame's table).
@@ -156,6 +182,24 @@ impl Default for LarpGame {
 }
 
 impl LarpGame {
+    /// Held horns on replicas sound in short calls renewed while held, so a lost "off" (the
+    /// replica gone, its owner left) ends within HORN_MS.
+    fn sound_horns(&mut self) {
+        if self.horns.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let due: Vec<GameRef> = self.horns.iter().filter(|(_, t)| now.duration_since(**t) >= HORN_AGAIN).map(|(v, _)| *v).collect();
+        for v in due {
+            if !self.exists(v) {
+                self.horns.remove(&v);
+                continue;
+            }
+            self.n.call_hash(HORN_FOR, &[v[0], v[1], HORN_MS]);
+            self.horns.insert(v, now);
+        }
+    }
+
     pub fn new() -> Self {
         Self {
             n: Natives::new(),
@@ -183,6 +227,7 @@ impl LarpGame {
             worn_tried: false,
             look_marker: None,
             car_looks: CarLooks::default(),
+            horns: HashMap::new(),
         }
     }
 
@@ -657,6 +702,7 @@ impl Game for LarpGame {
     fn local_player(&mut self) -> Option<LocalPlayer> {
         // Once a frame: car look changes made two seconds ago are read back (logged).
         self.car_looks.tick(&mut self.n, Instant::now());
+        self.sound_horns();
         let ped = self.ped()?;
         let pos = self.coords(ped)?;
         let now = Instant::now();
@@ -1162,6 +1208,37 @@ impl Game for LarpGame {
     }
 
     /// SET_VEHICLE_ENGINE_ON(v, 1, 1, 0): the game's scripts.
+    /// Engine, siren and horn, as far as this build can read them: the engine from
+    /// GET_IS_VEHICLE_ENGINE_RUNNING, the siren from IS_VEHICLE_SIREN_ON, the horn from the driver
+    /// pressing it (_IS_PED_PRESSING_HORN). Lights have no reader known to be one (the candidate
+    /// 0x869C1F4818C690F1 reads a byte of the vehicle's component whose meaning is not known).
+    fn vehicle_switches(&mut self, v: GameRef) -> (u16, u16) {
+        let (mut on, mut known) = (0u16, 0u16);
+        let yes = |r: [u64; 4]| r[0] & 0xFF != 0;
+        if let Some(r) = self.n.call_hash(ENGINE_RUNNING, &[v[0], v[1]]) {
+            known |= vehicle_flags::ENGINE;
+            if yes(r) {
+                on |= vehicle_flags::ENGINE;
+            }
+        }
+        if let Some(r) = self.n.call("IS_VEHICLE_SIREN_ON", &[v[0], v[1]]) {
+            known |= vehicle_flags::SIREN;
+            if yes(r) {
+                on |= vehicle_flags::SIREN;
+            }
+        }
+        // No driver: nobody holds the horn (said, so a replica's horn stops when its driver gets out).
+        if self.n.has_hash(PRESSING_HORN) {
+            known |= vehicle_flags::HORN;
+            if let Some(d) = self.vehicle_driver(v)
+                && self.n.call_hash(PRESSING_HORN, &[d[0], d[1]]).is_some_and(yes)
+            {
+                on |= vehicle_flags::HORN;
+            }
+        }
+        (on, known)
+    }
+
     fn engine_on(&mut self, vehicle: GameRef) {
         self.n.call("SET_VEHICLE_ENGINE_ON", &[vehicle[0], vehicle[1], 1, 1, 0]);
     }
@@ -1180,9 +1257,10 @@ impl Game for LarpGame {
     // - health: GET/SET_VEHICLE_BODY_HEALTH, _ENGINE_HEALTH, _PETROL_TANK_HEALTH (floats; the
     //   scripts set body and engine to 0..1, the tank to 1000.0); a repair: SET_VEHICLE_FIXED(v).
     // - looks (paint, neon, tint, styling): recipes per category, carlook.rs.
+    // - switches (vehicle_switches): engine, siren and horn, partly by hash (see ENGINE_RUNNING).
     // Not synced, no pair in the table: colours (GET_VEHICLE_COLOURS only), mods
-    // (SET_VEHICLE_MOD_KIT only), plate text, livery (neither); switches: engine running, lights,
-    // full beam, indicators (setters only), siren (IS_VEHICLE_SIREN_ON only), horn (neither).
+    // (SET_VEHICLE_MOD_KIT only), plate text, livery (neither); switches: lights, full beam,
+    // indicators (setters only).
     // Writers run only on vehicles another player owns: replicas vimp made and holds as its own
     // mission entities (a car of ours someone else now drives keeps its maker's script).
 
@@ -1267,6 +1345,20 @@ impl Game for LarpGame {
             }
             VehicleOp::Look { category, recipe } => {
                 self.car_looks.apply(&mut self.n, v, category, recipe, Instant::now());
+            }
+            VehicleOp::Switch { flag: vehicle_flags::ENGINE, on } => {
+                self.n.call("SET_VEHICLE_ENGINE_ON", &[a, b, u64::from(on), 1, 0]);
+            }
+            VehicleOp::Switch { flag: vehicle_flags::SIREN, on } => {
+                self.n.call_hash(SET_SIREN, &[a, b, u64::from(on)]);
+            }
+            VehicleOp::Switch { flag: vehicle_flags::HORN, on } => {
+                if on {
+                    self.horns.insert(v, Instant::now() - HORN_AGAIN);
+                    self.sound_horns();
+                } else if self.horns.remove(&v).is_some() {
+                    self.n.call_hash(STOP_HORN, &[a, b]);
+                }
             }
             // No native on this build (see above): never sent by a VI game either.
             VehicleOp::Switch { .. } | VehicleOp::Colours(_) | VehicleOp::Mod { .. } | VehicleOp::Plate(_) | VehicleOp::Livery(_) => {}

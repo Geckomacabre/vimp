@@ -40,7 +40,7 @@ Larp only (title build b99f876b74d4a77f).
   Copies are steered by physics (velocity and rotation, eased the same at any frame rate),
   extrapolated along the turn when updates are late, their wheels turned to match the turn
   rate and their engine running; passengers sit in their real seat, re-checked every second.
-- **Vehicle details** (RageCoop's vehicle sync, protocol 7). Every update of a vehicle carries
+- **Vehicle details** (RageCoop's vehicle sync, protocols 7-9). Every update of a vehicle carries
   its switches (engine, lights, high beams, siren, horn, indicators) with a mask of those its
   owner's game could read; about twice a second (at once for a new spawn, VI Menu's shared ones
   included) the owner sends its detail: colours, mods, plate, livery, lock, broken windows, open
@@ -48,10 +48,12 @@ Larp only (title build b99f876b74d4a77f).
   The server keeps the last detail of each vehicle for players who join later. A copy is
   changed only where the detail differs from what was last applied to it (no call while nothing
   changes); a repaired car (windows or doors whole again) is fixed and given its state anew, as
-  is a copy made anew. On this build the lock, windows (taken out when broken), doors, tyres
-  and the three healths are synced; colours, mods, plate, livery and the switches are carried by
-  the protocol but this build's native table has no reader and writer pair for them (see
-  `crates/vimp-asi/src/game.rs`), so a VI Menu car's paint and styling stay local.
+  is a copy made anew. On this build the lock, windows (taken out when broken), doors, tyres,
+  the three healths, the engine, siren and horn, and the car's looks (paint, neon, window tint
+  and styling, as GTA VI's recipes: protocol 9, `crates/vimp-asi/src/carlook.rs`) are synced.
+  Colour indices, mods, plate, livery, lights, high beams and indicators are carried by the
+  protocol, but this build has no reader and writer pair known for them (see
+  `crates/vimp-asi/src/game.rs`). Car looks and the horn are new and not yet tested in game.
 - **Entities.** Networked vehicles/peds/objects have net ids from the server and one owner
   that simulates and streams them. The server decides ownership: a vehicle's driver owns it;
   an entity whose owner left goes to the nearest player in range (client-made ones with nobody
