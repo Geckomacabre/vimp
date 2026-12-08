@@ -7,6 +7,7 @@ pub mod game;
 pub mod interp;
 pub mod look;
 pub mod motion;
+pub mod netstats;
 pub mod population;
 pub mod scripted;
 pub mod stub;

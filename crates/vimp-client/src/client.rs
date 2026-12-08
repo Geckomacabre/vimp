@@ -281,6 +281,9 @@ pub struct Client {
     /// the next line is due.
     pop_deleted: u32,
     next_pop_report_ms: u64,
+    /// Arrivals and copy errors per player and entity, for the `vimp: net:` lines.
+    pub net_stats: crate::netstats::NetStats,
+    next_net_report_ms: u64,
     /// Time and weather: the server's, applied here (or ours, reported).
     pub sync: WorldClient,
     /// Appearance: our look as last sent.
@@ -328,6 +331,8 @@ impl Client {
             pop_doomed: Vec::new(),
             pop_deleted: 0,
             next_pop_report_ms: 0,
+            net_stats: Default::default(),
+            next_net_report_ms: 0,
             sync: WorldClient::new(),
             looks: LookSender::default(),
         }
@@ -362,6 +367,39 @@ impl Client {
             self.external.push((entity, kind));
         }
         true
+    }
+
+    /// Every 15 s: a `vimp: net:` line per other player and per entity of theirs heard from (their
+    /// update rate here, gaps, and how far our copy was from where it should be).
+    fn net_report(&mut self, now_ms: u64) {
+        if now_ms < self.next_net_report_ms {
+            return;
+        }
+        let secs = if self.next_net_report_ms == 0 { 15.0 } else { (now_ms - self.next_net_report_ms + 15_000) as f32 / 1000.0 };
+        self.next_net_report_ms = now_ms + 15_000;
+        let mut lines = Vec::new();
+        {
+            let w = self.world.borrow();
+            for (id, a) in self.net_stats.players.iter_mut() {
+                if a.is_empty() {
+                    continue;
+                }
+                let name = w.players.get(id).map_or("?", |p| p.name.as_str());
+                lines.push(format!("vimp: net: player {name} [{id}]: {}", a.report(secs)));
+            }
+            for (id, a) in self.net_stats.entities.iter_mut() {
+                if a.is_empty() {
+                    continue;
+                }
+                let (kind, owner) = w.entities.get(id).map_or((None, 0), |e| (Some(e.kind), e.owner));
+                lines.push(format!("vimp: net: {kind:?} {id} of player {owner}: {}", a.report(secs)));
+            }
+        }
+        self.net_stats.players.retain(|id, _| self.remotes.contains_key(id));
+        self.net_stats.entities.retain(|id, _| self.ents.contains_key(id));
+        for l in lines {
+            self.log(&l);
+        }
     }
 
     fn log(&self, line: &str) {
@@ -544,6 +582,7 @@ impl Client {
             self.remote_players(now_ms);
             self.net_entities(now_ms);
             self.population(now_ms);
+            self.net_report(now_ms);
             let out = std::mem::take(&mut self.world.borrow_mut().out);
             for m in out {
                 let ch = match m {
@@ -699,6 +738,9 @@ impl Client {
             ServerMsg::Snapshot { players, .. } => {
                 let mut w = self.world.borrow_mut();
                 for (id, s) in players {
+                    if id != w.me {
+                        self.net_stats.players.entry(id).or_default().arrived(s.time_ms, now_ms);
+                    }
                     if let Some(r) = self.remotes.get_mut(&id) {
                         r.buf.push(s, now_ms);
                     }
@@ -800,6 +842,7 @@ impl Client {
             }
             ServerMsg::EntityStates(states) => {
                 for (id, s) in states {
+                    self.net_stats.entities.entry(id).or_default().arrived(s.time_ms, now_ms);
                     if let Some(e) = self.ents.get_mut(&id) {
                         e.buf.push(s, now_ms);
                     }
@@ -1325,6 +1368,8 @@ impl Client {
                     }
                     if r.seated.is_none() && !dead {
                         let err = g.entity_pos(entity).map_or(f32::MAX, |p| dist(p, target.pos));
+                        let snapped = !r.foot.placed || err > if mc.remote_motion == RemoteMotion::Tasks { mc.ped_snap } else { snap };
+                        self.net_stats.players.entry(id).or_default().placed(err, snapped);
                         match mc.remote_motion {
                             RemoteMotion::Place => {
                                 let snap_now = !r.foot.placed || err > snap;
@@ -1581,6 +1626,10 @@ impl Client {
                     }
                     let cur = g.entity_pos(entity);
                     let err = cur.map_or(f32::MAX, |p| dist(p, target.pos));
+                    if e.kind == EntityKind::Vehicle {
+                        let snapped = !e.placed || err > mc.vehicle_snap;
+                        self.net_stats.entities.entry(id).or_default().placed(err, snapped);
+                    }
                     if mc.vehicle_smoothing && e.kind == EntityKind::Vehicle {
                         steer_vehicle(&mut *g, &mc, e, entity, &target, cur, err, now_ms);
                     } else if e.kind == EntityKind::Vehicle {

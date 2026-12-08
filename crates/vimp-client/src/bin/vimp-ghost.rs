@@ -30,6 +30,10 @@ struct Args {
     follow: Option<String>,
     delay: Duration,
     password: String,
+    /// Drive in a circle here (no one followed): for testing vimp with no game at all.
+    circle: Option<[f32; 3]>,
+    /// Everything printed is also written here.
+    log: Option<std::path::PathBuf>,
 }
 
 fn args() -> Result<Args, String> {
@@ -39,6 +43,8 @@ fn args() -> Result<Args, String> {
         follow: None,
         delay: Duration::from_secs(8),
         password: String::new(),
+        circle: None,
+        log: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
@@ -53,7 +59,16 @@ fn args() -> Result<Args, String> {
             "--follow" => a.follow = Some(v()?),
             "--delay" => a.delay = Duration::from_secs_f32(v()?.parse::<f32>().map_err(|e| format!("--delay: {e}"))?.clamp(0.0, 60.0)),
             "--password" => a.password = v()?,
-            "-h" | "--help" => return Err("usage: vimp-ghost [--server 127.0.0.1:30120] [--name Ghost] [--follow NAME] [--delay 8] [--password X]".into()),
+            "--circle" => {
+                let t = v()?;
+                let n: Vec<f32> = t.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                if n.len() != 3 {
+                    return Err("--circle x,y,z".into());
+                }
+                a.circle = Some([n[0], n[1], n[2]]);
+            }
+            "--log" => a.log = Some(v()?.into()),
+            "-h" | "--help" => return Err("usage: vimp-ghost [--server 127.0.0.1:30120] [--name Ghost] [--follow NAME] [--delay 8] [--password X] [--circle x,y,z] [--log FILE]".into()),
             _ => return Err(format!("unknown option {k} (--help)")),
         }
     }
@@ -68,14 +83,33 @@ struct Moment {
     car: Option<(u64, [f32; 3])>,
 }
 
+/// Prints a line and appends it to the `--log` file.
+macro_rules! say {
+    ($($t:tt)*) => {{
+        let line = format!($($t)*);
+        println!("{line}");
+        if let Some(p) = LOG.get() {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+                let _ = writeln!(f, "{} {line}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis()));
+            }
+        }
+    }};
+}
+
+static LOG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
 fn main() {
     let a = match args() {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("{e}");
+            say!("{e}");
             std::process::exit(2);
         }
     };
+    if let Some(p) = &a.log {
+        let _ = LOG.set(p.clone());
+    }
     let game = Rc::new(RefCell::new(StubGame::new(0, [0.0; 3])));
     // Priority 0: the ghost never runs the population (it has no game: a follower of it deleted its
     // own NPCs and traffic and got none back, 2026-12-08); the real game shares its NPCs with it.
@@ -83,24 +117,52 @@ fn main() {
     let cfg = ClientConfig { name: a.name.clone(), password: a.password.clone(), population, ..Default::default() };
     let mut c = Client::new(cfg, game.clone(), Box::new(NoClientScripts));
     c.connect(a.server);
-    println!("vimp-ghost: joining {} as {} ({} s behind)", a.server, a.name, a.delay.as_secs_f32());
+    say!("vimp-ghost: joining {} as {} ({} s behind)", a.server, a.name, a.delay.as_secs_f32());
 
     let mut seen: VecDeque<Moment> = VecDeque::new();
     let mut target: Option<u16> = None;
     let mut car: Option<(u64, vimp_client::GameRef)> = None;
     let mut ready_said = false;
+    let started = Instant::now();
+    let mut circle_car: Option<vimp_client::GameRef> = None;
     let mut last_log = Instant::now();
+    // Distinct states of the followed player received since the last log line (its update rate here).
+    let mut received = 0u32;
     loop {
         let frame = Instant::now();
         c.tick();
         game.borrow_mut().step();
+        let logs = std::mem::take(&mut game.borrow_mut().logs);
+        for l in logs {
+            say!("{l}");
+        }
+        if let (Some(ctr), true) = (a.circle, ready_said) {
+            // A car driving a 30 m circle at 15 m/s (model 1: whatever the other side makes of it).
+            let t = started.elapsed().as_secs_f32() * 0.5;
+            let pos = [ctr[0] + 30.0 * t.cos(), ctr[1] + 30.0 * t.sin(), ctr[2]];
+            let vel = [-15.0 * t.sin(), 15.0 * t.cos(), 0.0];
+            let heading = vel[1].atan2(vel[0]) - std::f32::consts::FRAC_PI_2;
+            let mut g = game.borrow_mut();
+            if circle_car.is_none() {
+                circle_car = Some(g.make(EntityKind::Vehicle, 1, pos, heading));
+            }
+            g.local_vehicle = circle_car;
+            g.walk(pos, heading, vel);
+            drop(g);
+            if last_log.elapsed() > Duration::from_secs(10) {
+                last_log = Instant::now();
+                say!("vimp-ghost: circling at {:.0} {:.0}", pos[0], pos[1]);
+            }
+            sleep_frame(frame);
+            continue;
+        }
         match &c.phase {
             Phase::Failed(why) => {
-                eprintln!("vimp-ghost: {why}");
+                say!("vimp-ghost: {why}");
                 std::process::exit(1);
             }
             Phase::Ready if !ready_said => {
-                println!("vimp-ghost: in, as player {}", c.me());
+                say!("vimp-ghost: in, as player {}", c.me());
                 ready_said = true;
             }
             _ => {}
@@ -115,8 +177,8 @@ fn main() {
                 let id = found.map(|(id, _)| *id);
                 if id != target {
                     match found {
-                        Some((id, p)) => println!("vimp-ghost: following {} [{id}]", p.name),
-                        None => println!("vimp-ghost: nobody to follow yet"),
+                        Some((id, p)) => say!("vimp-ghost: following {} [{id}]", p.name),
+                        None => say!("vimp-ghost: nobody to follow yet"),
                     }
                     target = id;
                     seen.clear();
@@ -130,6 +192,7 @@ fn main() {
                         .map(|e| (e.model, e.game.and_then(|r| game.borrow().entities.get(&r).map(|x| x.rot)).unwrap_or([0.0, 0.0, state.heading])));
                     if seen.back().is_none_or(|m| m.state.time_ms != state.time_ms) {
                         seen.push_back(Moment { at: now, state, car });
+                        received += 1;
                     }
                 }
             }
@@ -196,19 +259,28 @@ fn main() {
                 }
             }
             if last_log.elapsed() > Duration::from_secs(10) {
+                let rate = received as f32 / last_log.elapsed().as_secs_f32().max(0.001);
                 last_log = Instant::now();
                 let g = game.borrow();
-                println!(
-                    "vimp-ghost: at {:.0} {:.0} {:.0}{}; {} moments buffered",
+                received = 0;
+                say!(
+                    "vimp-ghost: at {:.0} {:.0} {:.0}{}; their updates arrive {:.1}/s; {} moments buffered",
                     g.local.pos[0],
                     g.local.pos[1],
                     g.local.pos[2],
                     if g.local_vehicle.is_some() { ", driving" } else { "" },
+                    rate,
                     seen.len()
                 );
             }
         }
-        // About 60 frames a second, like a game.
+        sleep_frame(frame);
+    }
+}
+
+/// About 60 frames a second, like a game.
+fn sleep_frame(frame: Instant) {
+    {
         if let Some(rest) = Duration::from_millis(16).checked_sub(frame.elapsed()) {
             std::thread::sleep(rest);
         }

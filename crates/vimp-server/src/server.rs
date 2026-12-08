@@ -340,8 +340,12 @@ impl Server {
         for (id, reason) in drops {
             self.drop_player(id, &reason);
         }
-        if now.saturating_duration_since(self.last_snapshot) >= Duration::from_millis(1000 / u64::from(self.cfg.send_rate.max(1))) {
-            self.last_snapshot = now;
+        // A fixed schedule, as the client's sends: "50 ms since the last" with Windows' 15.6 ms sleeps
+        // sent every 62.5 ms (16/s, measured with vimp-ghost on 2026-12-08); behind by more than one
+        // interval, it starts again from now.
+        let interval = Duration::from_millis(1000 / u64::from(self.cfg.send_rate.max(1)));
+        if now >= self.last_snapshot + interval {
+            self.last_snapshot = if now.saturating_duration_since(self.last_snapshot) > interval * 2 { now } else { self.last_snapshot + interval };
             self.send_snapshots();
         }
         let mut elect = false;
