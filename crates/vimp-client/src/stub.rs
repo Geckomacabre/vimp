@@ -454,6 +454,12 @@ impl Game for StubGame {
                 d.has |= detail::LIVERY;
                 d.livery = *l;
             }
+            VehicleOp::Look { category, recipe } => {
+                d.has |= detail::LOOKS;
+                d.looks.retain(|l| l.0 != *category);
+                d.looks.push((*category, *recipe));
+                d.looks.sort_by_key(|l| l.0);
+            }
             VehicleOp::Lock(l) => {
                 d.has |= detail::LOCK;
                 d.lock = *l;

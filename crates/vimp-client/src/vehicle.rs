@@ -49,6 +49,8 @@ pub enum VehicleOp {
     BodyHealth(f32),
     EngineHealth(f32),
     PetrolHealth(f32),
+    /// GTA VI: wear `recipe` in look `category` (0: nothing there).
+    Look { category: u32, recipe: u32 },
 }
 
 /// A health counts as changed past 1% of its size (at least 0.01): the owner's car losing a
@@ -93,6 +95,9 @@ fn full_ops(d: &VehicleDetail) -> Vec<VehicleOp> {
     }
     if d.carries(detail::PETROL_HEALTH) {
         ops.push(VehicleOp::PetrolHealth(d.petrol_health));
+    }
+    if d.carries(detail::LOOKS) {
+        ops.extend(d.looks.iter().map(|&(category, recipe)| VehicleOp::Look { category, recipe }));
     }
     ops
 }
@@ -149,6 +154,23 @@ pub fn detail_ops(last: Option<&VehicleDetail>, new: &VehicleDetail) -> (Vec<Veh
         ops.extend(bits(was_open & !open & !new.doors_broken).map(VehicleOp::ShutDoor));
         ops.extend(bits(new.tyres_burst & !tb).map(VehicleOp::BurstTyre));
         ops.extend(bits(tb & !new.tyres_burst).map(VehicleOp::FixTyre));
+    }
+    // Looks: a category the owner could not read this time keeps what it had.
+    if new.carries(detail::LOOKS) {
+        let before = |c: u32| if had(detail::LOOKS) { last.looks.iter().find(|l| l.0 == c).map(|l| l.1) } else { None };
+        for &(category, recipe) in &new.looks {
+            if before(category) != Some(recipe) {
+                ops.push(VehicleOp::Look { category, recipe });
+            }
+        }
+        if had(detail::LOOKS) {
+            for &l in &last.looks {
+                if !new.looks.iter().any(|n| n.0 == l.0) {
+                    merged.looks.push(l);
+                }
+            }
+            merged.looks.sort_by_key(|l| l.0);
+        }
     }
     // Healths: applied (and remembered) only when they moved enough.
     for (bit, before, now, op, slot) in [
@@ -366,5 +388,22 @@ mod tests {
         assert_eq!(v.take_ops(0, ENGINE), vec![]);
         assert_eq!(v.take_ops(LIGHTS, ENGINE | LIGHTS), vec![]);
         assert_eq!(v.take_ops(0, ENGINE | LIGHTS), vec![Switch { flag: LIGHTS, on: false }]);
+    }
+
+    #[test]
+    fn looks_apply_per_category_on_change() {
+        let mut v = RemoteVehicle::default();
+        let looks = |l: &[(u32, u32)]| VehicleDetail { has: detail::LOOKS, looks: l.to_vec(), ..Default::default() };
+        v.set_detail(looks(&[(1, 10), (2, 0)]));
+        assert_eq!(v.take_ops(0, 0), vec![Look { category: 1, recipe: 10 }, Look { category: 2, recipe: 0 }], "all, on a new replica");
+        v.set_detail(looks(&[(1, 10), (2, 0)]));
+        assert_eq!(v.take_ops(0, 0), vec![]);
+        v.set_detail(looks(&[(1, 11), (2, 0)]));
+        assert_eq!(v.take_ops(0, 0), vec![Look { category: 1, recipe: 11 }], "only the category that changed");
+        // A category the owner could not read this time is left as it is, and not re-applied later.
+        v.set_detail(looks(&[(2, 0)]));
+        assert_eq!(v.take_ops(0, 0), vec![]);
+        v.set_detail(looks(&[(1, 11), (2, 0)]));
+        assert_eq!(v.take_ops(0, 0), vec![]);
     }
 }

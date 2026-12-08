@@ -3,7 +3,8 @@
 //! - every update ([`crate::EntityState`]) carries the vehicle's switches ([`vehicle_flags`]:
 //!   engine, lights, siren, horn, indicators...) and which of them its owner's game could read;
 //! - about twice a second its owner sends the rest as a [`VehicleDetail`]: colours, mods, plate,
-//!   livery, lock, broken windows, open and broken doors, burst tyres, body/engine/tank health.
+//!   livery, lock, broken windows, open and broken doors, burst tyres, body/engine/tank health,
+//!   and (GTA VI) its looks: the recipe it wears in each look category (paint, neon, tint, styling).
 //!
 //! Every field is optional (`has`): a field the owner's game cannot read is left out and never
 //! applied as a zero. Receivers apply only what changed (see vimp-client's `vehicle` module).
@@ -14,6 +15,8 @@ use crate::codec::{DecodeError, Reader, Result, Writer};
 pub const MAX_MODS: usize = 64;
 /// Longest plate text (bytes).
 pub const MAX_PLATE: usize = 16;
+/// Most look categories in one detail.
+pub const MAX_LOOKS: usize = 32;
 
 /// [`crate::EntityState::vehicle_flags`] bits: a vehicle's switches, sent with every update.
 /// [`crate::EntityState::vehicle_known`] has the same bits for those its owner's game could read.
@@ -46,6 +49,8 @@ pub mod detail {
     pub const BODY_HEALTH: u16 = 64;
     pub const ENGINE_HEALTH: u16 = 128;
     pub const PETROL_HEALTH: u16 = 256;
+    /// GTA VI looks: [`super::VehicleDetail::looks`].
+    pub const LOOKS: u16 = 512;
 }
 
 /// A vehicle's full state beyond its transform. Fields outside `has` are left at their default.
@@ -74,6 +79,10 @@ pub struct VehicleDetail {
     pub body_health: f32,
     pub engine_health: f32,
     pub petrol_health: f32,
+    /// GTA VI looks, (category, recipe) sorted by category: the recipe (a joaat hash) the vehicle
+    /// wears in each look category its owner's game could read, 0 for none. A category left out
+    /// is not known and is left as it is.
+    pub looks: Vec<(u32, u32)>,
 }
 
 fn finite(v: f32) -> f32 {
@@ -125,6 +134,13 @@ impl VehicleDetail {
         for (bit, v) in [(detail::BODY_HEALTH, &mut self.body_health), (detail::ENGINE_HEALTH, &mut self.engine_health), (detail::PETROL_HEALTH, &mut self.petrol_health)] {
             *v = if self.has & bit != 0 { finite(*v) } else { 0.0 };
         }
+        if self.carries(detail::LOOKS) {
+            self.looks.sort_by_key(|l| l.0);
+            self.looks.dedup_by_key(|l| l.0);
+            self.looks.truncate(MAX_LOOKS);
+        } else {
+            self.looks.clear();
+        }
         self
     }
 
@@ -158,6 +174,9 @@ impl VehicleDetail {
         }
         if newer.carries(detail::PETROL_HEALTH) {
             m.petrol_health = newer.petrol_health;
+        }
+        if newer.carries(detail::LOOKS) {
+            m.looks = newer.looks.clone();
         }
         m
     }
@@ -196,6 +215,13 @@ impl VehicleDetail {
         }
         if self.carries(detail::PETROL_HEALTH) {
             w.f32(self.petrol_health);
+        }
+        if self.carries(detail::LOOKS) {
+            let n = self.looks.len().min(MAX_LOOKS);
+            w.var(n as u64);
+            for (category, recipe) in self.looks.iter().take(n) {
+                w.var(u64::from(*category)).var(u64::from(*recipe));
+            }
         }
     }
 
@@ -243,6 +269,18 @@ impl VehicleDetail {
         if d.carries(detail::PETROL_HEALTH) {
             d.petrol_health = finite(r.f32()?);
         }
+        if d.carries(detail::LOOKS) {
+            let n = r.list_len()?;
+            if n > MAX_LOOKS {
+                return Err(DecodeError::TooLong(n));
+            }
+            let mut looks = Vec::with_capacity(n);
+            for _ in 0..n {
+                let hash = |v: u64| u32::try_from(v).map_err(|_| DecodeError::BadTag("look hash", v));
+                looks.push((hash(r.var()?)?, hash(r.var()?)?));
+            }
+            d.looks = looks;
+        }
         Ok(d.normalized())
     }
 }
@@ -271,7 +309,7 @@ mod tests {
 
     fn full() -> VehicleDetail {
         VehicleDetail {
-            has: 0x1FF,
+            has: 0x3FF,
             colours: [12, 0, 111, 156],
             mods: vec![(0, 2), (11, 3), (48, -1)],
             plate: "VICE 42".into(),
@@ -284,6 +322,7 @@ mod tests {
             body_health: 0.75,
             engine_health: 0.5,
             petrol_health: 1000.0,
+            looks: vec![(0x1234_5678, 0x9ABC_DEF0), (0xFFFF_FFFF, 0)],
         }
     }
 
@@ -343,5 +382,22 @@ mod tests {
         assert_eq!(m.has, a.has);
         let c = VehicleDetail::default().merged(&b);
         assert_eq!(c.has, detail::LOCK);
+    }
+
+    #[test]
+    fn looks_are_sorted_capped_and_refused_when_too_many() {
+        let d = VehicleDetail { has: detail::LOOKS, looks: vec![(9, 1), (3, 2), (9, 5)], ..Default::default() };
+        let ClientMsg::VehicleDetails(back) = ClientMsg::decode(&ClientMsg::VehicleDetails(vec![(1, d)]).encode()).unwrap() else { panic!() };
+        assert_eq!(back[0].1.looks, vec![(3, 2), (9, 1)]);
+        let mut w = Writer::new();
+        w.u8(17).var(1).var(1).var(u64::from(detail::LOOKS)).var(MAX_LOOKS as u64 + 1);
+        for i in 0..=MAX_LOOKS {
+            w.var(i as u64).var(0);
+        }
+        assert!(matches!(ClientMsg::decode(&w.buf), Err(DecodeError::TooLong(_))));
+        // A hash past 32 bits is refused.
+        let mut w = Writer::new();
+        w.u8(17).var(1).var(1).var(u64::from(detail::LOOKS)).var(1).var(1 << 40).var(0);
+        assert!(ClientMsg::decode(&w.buf).is_err());
     }
 }

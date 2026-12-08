@@ -2265,6 +2265,11 @@ impl Client {
         self.ents.get(&id).and_then(|e| e.buf.latest().copied())
     }
 
+    /// A vehicle's detail as last received from its owner (looks, damage, lock...), if any.
+    pub fn vehicle_detail_of(&self, id: u32) -> Option<&VehicleDetail> {
+        self.ents.get(&id).and_then(|e| e.vehicle.detail())
+    }
+
     /// Another player's look as last received (model, worn items), if any.
     pub fn look_of(&self, player: u16) -> Option<(u64, &[u64])> {
         self.remotes.get(&player).filter(|r| r.look.generation != 0).map(|r| (r.look.model, r.look.items.as_slice()))

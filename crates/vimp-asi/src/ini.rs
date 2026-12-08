@@ -86,8 +86,9 @@ world_sync = 1
 ; model's default look (0). Your worn items are read this often (ms).
 appearance = 1
 appearance_interval_ms = 1000
-; Vehicle details: others' cars show their lock, broken windows, open and broken doors, burst
-; tyres and body/engine health as their owner's game does (1), or as made (0).
+; Vehicle details: others' cars show their looks (paint, neon, tint, styling), lock, broken
+; windows, open and broken doors, burst tyres and body/engine health as their owner's game does
+; (1), or as made (0).
 vehicle_details = 1
 ";
 

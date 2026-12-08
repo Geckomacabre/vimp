@@ -83,6 +83,9 @@ struct Moment {
     car: Option<Car>,
 }
 
+/// The followed player's car detail (its looks, lock, damage), sent on as the ghost car's own.
+type CarDetail = Option<vimp_proto::VehicleDetail>;
+
 /// The followed player's car: its model, its rotation as this client's copy shows it, and the
 /// steering and pedals they sent (replayed as the ghost's own, so its followers get them too).
 #[derive(Clone, Copy)]
@@ -138,6 +141,7 @@ fn main() {
     let mut last_log = Instant::now();
     // Distinct states of the followed player received since the last log line (its update rate here).
     let mut received = 0u32;
+    let mut their_detail: CarDetail = None;
     loop {
         let frame = Instant::now();
         c.tick();
@@ -226,6 +230,9 @@ fn main() {
                             let _ = writeln!(f, "{},{},{},{:.1},{:.1},{:.2},{:.1}", state.time_ms, state.vehicle, es.time_ms, es.rot[2].to_degrees(), mv, sp, state.heading.to_degrees());
                         }
                     }
+                    if state.vehicle != 0 {
+                        their_detail = c.vehicle_detail_of(state.vehicle).cloned();
+                    }
                     if seen.back().is_none_or(|m| m.state.time_ms != state.time_ms) {
                         seen.push_back(Moment { at: now, state, car });
                         received += 1;
@@ -309,6 +316,9 @@ fn main() {
                             v.rot = rot;
                             v.steering = steering;
                             v.pedals = pedals;
+                            if their_detail.is_some() && v.detail != their_detail {
+                                v.detail = their_detail.clone();
+                            }
                         }
                     }
                     None => {

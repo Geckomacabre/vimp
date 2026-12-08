@@ -25,6 +25,7 @@ use vimp_client::combat;
 use vimp_proto::{EntityKind, EntityState, PlayerState, VehicleDetail, detail, entity_flags, flags};
 use vimp_script::natives::{c2f, f2c, pack_xy, sdk_hash, vec_of};
 
+use crate::carlook::{self, CarLooks};
 use crate::ffi;
 use crate::look::{Dresser, LookNatives, Worn, guarded_read, parse_worn};
 
@@ -46,11 +47,23 @@ const DAMAGE_READERS: [&str; 4] = ["IS_VEHICLE_WINDOW_INTACT", "_IS_VEHICLE_DOOR
 /// Native hashes by name, and whether this build's table has them.
 struct Natives {
     known: HashMap<&'static str, (u64, bool)>,
+    /// Natives called by hash (unnamed in the table), and whether this build has them.
+    hashes: HashMap<u64, bool>,
+}
+
+/// The car look code's view of the game (natives by hash, the log).
+impl carlook::Calls for Natives {
+    fn call(&mut self, hash: u64, args: &[u64]) -> Option<[u64; 4]> {
+        self.hashes.entry(hash).or_insert_with(|| ffi::exists(hash)).then(|| ffi::call(hash, args))
+    }
+    fn log(&mut self, line: &str) {
+        ffi::log(line);
+    }
 }
 
 impl Natives {
     fn new() -> Self {
-        Self { known: HashMap::new() }
+        Self { known: HashMap::new(), hashes: HashMap::new() }
     }
     fn get(&mut self, name: &'static str) -> Option<u64> {
         let e = *self.known.entry(name).or_insert_with(|| {
@@ -120,6 +133,8 @@ pub struct LarpGame {
     worn_off: bool,
     worn_tried: bool,
     pub look_marker: Option<std::path::PathBuf>,
+    /// GTA VI car looks (paint, neon, tint, styling) read from owned cars and put on replicas.
+    car_looks: CarLooks,
 }
 
 /// Natives for the dresser (a borrow of LarpGame's table).
@@ -167,6 +182,7 @@ impl LarpGame {
             worn_off: false,
             worn_tried: false,
             look_marker: None,
+            car_looks: CarLooks::default(),
         }
     }
 
@@ -639,6 +655,8 @@ impl LarpGame {
 
 impl Game for LarpGame {
     fn local_player(&mut self) -> Option<LocalPlayer> {
+        // Once a frame: car look changes made two seconds ago are read back (logged).
+        self.car_looks.tick(&mut self.n, Instant::now());
         let ped = self.ped()?;
         let pos = self.coords(ped)?;
         let now = Instant::now();
@@ -1161,6 +1179,7 @@ impl Game for LarpGame {
     //   SET_VEHICLE_TYRE_FIXED(v, i) (wheels 0, 1, 4, 5 in the scripts);
     // - health: GET/SET_VEHICLE_BODY_HEALTH, _ENGINE_HEALTH, _PETROL_TANK_HEALTH (floats; the
     //   scripts set body and engine to 0..1, the tank to 1000.0); a repair: SET_VEHICLE_FIXED(v).
+    // - looks (paint, neon, tint, styling): recipes per category, carlook.rs.
     // Not synced, no pair in the table: colours (GET_VEHICLE_COLOURS only), mods
     // (SET_VEHICLE_MOD_KIT only), plate text, livery (neither); switches: engine running, lights,
     // full beam, indicators (setters only), siren (IS_VEHICLE_SIREN_ON only), horn (neither).
@@ -1203,6 +1222,10 @@ impl Game for LarpGame {
                 _ => d.petrol_health = h,
             }
         }
+        if let Some(looks) = self.car_looks.read(&mut self.n, v, Instant::now()) {
+            d.has |= detail::LOOKS;
+            d.looks = looks;
+        }
         (d.has != 0).then_some(d)
     }
 
@@ -1241,6 +1264,9 @@ impl Game for LarpGame {
             }
             VehicleOp::PetrolHealth(h) => {
                 self.n.call("SET_VEHICLE_PETROL_TANK_HEALTH", &[a, b, f2c(h)]);
+            }
+            VehicleOp::Look { category, recipe } => {
+                self.car_looks.apply(&mut self.n, v, category, recipe, Instant::now());
             }
             // No native on this build (see above): never sent by a VI game either.
             VehicleOp::Switch { .. } | VehicleOp::Colours(_) | VehicleOp::Mod { .. } | VehicleOp::Plate(_) | VehicleOp::Livery(_) => {}

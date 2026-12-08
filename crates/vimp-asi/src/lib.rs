@@ -14,6 +14,7 @@
 //! Everything runs on vimp's script fiber, once a frame; keys are queued by the key handler and
 //! read there. Every entry from the host catches panics: a vimp bug stops vimp, not the game.
 
+pub mod carlook;
 pub mod ffi;
 pub mod game;
 pub mod host;

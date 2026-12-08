@@ -13,7 +13,7 @@ use crate::vehicle::{VehicleDetail, read_details, write_details};
 
 macro_rules! protocol_version {
     () => {
-        8
+        9
     };
 }
 /// Bumped on every incompatible change; Hello carries it and the server refuses others.
