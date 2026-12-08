@@ -175,12 +175,12 @@ with **Check for updates** (Pack panel).
   missing. `shvi\scripts\vimp-server\server.cfg` takes updates only while it is unedited.
 - **Protocol.** After an update the Pack panel shows the new `vimp.asi`'s protocol. A server on
   another protocol says whether this pack or the host's is behind the newest release.
-- **Token.** The repository is private: the launcher carries a fine-grained token that can only
-  read it (Contents: read-only). It is built in from `VIMP_UPDATE_TOKEN`
-  (`option_env!`), or set as `update_token = ...` in `vimp-launcher.ini`, which wins. It is
-  sent only to `api.github.com` (asset downloads are redirected elsewhere, without it) and is
-  never shown or logged. A launcher built without one shows "updates off (no update token in
-  this launcher build)". Never commit it.
+- **Token.** The repository is public (since 2026-12-08): updates need no token, and release
+  launchers are built without one. A token can still be built in from `VIMP_UPDATE_TOKEN`
+  (`option_env!`) or set as `update_token = ...` in `vimp-launcher.ini` (for a private fork);
+  one GitHub refuses is dropped and the request made again without it. It is sent only to
+  `api.github.com` (asset downloads are redirected elsewhere, without it) and is never shown or
+  logged. Never commit it.
 - **Publishing.** `tools\publish-pack.ps1 -Pack <pack folder> -Version <version>
   [-TokenFile <file>] [-Set 'path=file']` runs `vimp-pack` (the privacy audit: player files,
   logs, saves, the DLSS 5 / ReShade kit, IP addresses and personal paths in text files and in
@@ -346,4 +346,6 @@ Credits for ideas (no code copied): vehicle detail sync follows RageCoop's desig
 every update, a full state twice a second, applied only on change; github.com/RAGECOOP/RAGECOOP-V,
 MIT, Copyright (c) 2022 github.com/RAGECOOP); the launcher pads its status query so an answer is never
 larger than the question, as RDR2 Co-op's LAN query does (github.com/BigCheeseThe3st/rdr2-coop,
-GPL-3.0); the status query follows Quake's and FiveM's `getinfo`.
+GPL-3.0); the status query follows Quake's and FiveM's `getinfo`. Native names for the
+switches read and set by hash (engine running, siren, horn) come from VISE's 1.0.2.1 native table
+(github.com/letilav0/VISE, MIT), checked against the title's scripts.
