@@ -89,6 +89,9 @@ mod fuzz {
                 vehicle_flags: self.next() as u16,
                 vehicle_known: self.next() as u16,
                 steer: self.next() as i8,
+                throttle: self.next() as i8,
+                brake: self.next() as u8,
+                handbrake: self.next() & 1 != 0,
             }
         }
         fn detail(&mut self) -> VehicleDetail {

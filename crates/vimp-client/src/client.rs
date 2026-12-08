@@ -1248,6 +1248,12 @@ impl Client {
                         s.steer = (v.clamp(-1.0, 1.0) * 127.0).round() as i8;
                         s.vehicle_known |= vehicle_flags::STEER;
                     }
+                    if let Some([throttle, brake, handbrake]) = g.pedals(entity) {
+                        s.throttle = (throttle.clamp(-1.0, 1.0) * 127.0).round() as i8;
+                        s.brake = (brake.clamp(0.0, 1.0) * 255.0).round() as u8;
+                        s.handbrake = handbrake > 0.0;
+                        s.vehicle_known |= vehicle_flags::PEDALS;
+                    }
                     if now_ms >= e.next_detail_ms && detail_budget > 0 {
                         detail_budget -= 1;
                         e.next_detail_ms = now_ms + vc.interval_ms.max(100);
@@ -2405,6 +2411,11 @@ const SPIN_MS: i64 = 150;
 /// A replica's front wheels: its owner's steering when the state carries it (written into the
 /// game's own steering control), else the steering its turn rate implies (`motion::steer_bias`).
 fn steer(g: &mut dyn Game, entity: GameRef, t: &EntityState) {
+    // Its pedals too, so its own engine and brakes carry it between ticks (without them it coasted
+    // and lost about 5% of its speed a tick, so it fell behind and was put back: stutter).
+    if t.vehicle_known & vehicle_flags::PEDALS != 0 {
+        g.set_pedals(entity, [f32::from(t.throttle) / 127.0, f32::from(t.brake) / 255.0, if t.handbrake { 1.0 } else { 0.0 }]);
+    }
     if t.vehicle_known & vehicle_flags::STEER != 0 && g.set_steering(entity, f32::from(t.steer) / 127.0) {
         return;
     }

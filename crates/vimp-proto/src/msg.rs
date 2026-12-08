@@ -213,6 +213,11 @@ pub struct EntityState {
     /// A vehicle's steering as its owner's game holds it, -127 (right) .. 127 (left) of full lock;
     /// valid when `vehicle_known` has [`crate::vehicle_flags::STEER`].
     pub steer: i8,
+    /// A vehicle's pedals as its owner's game holds them: throttle -127 (reverse) .. 127, brake
+    /// 0 .. 255, handbrake on; valid when `vehicle_known` has [`crate::vehicle_flags::PEDALS`].
+    pub throttle: i8,
+    pub brake: u8,
+    pub handbrake: bool,
 }
 
 impl EntityState {
@@ -223,7 +228,7 @@ impl EntityState {
         w.u32(self.time_ms).vec3(self.pos).vec3(self.rot).vec3(self.vel).vec3(self.ang_vel).u16(self.health).u8(self.flags);
         w.var(u64::from(self.vehicle)).u8(self.seat as u8);
         w.var(u64::from(self.vehicle_flags)).var(u64::from(self.vehicle_known));
-        w.u8(self.steer as u8);
+        w.u8(self.steer as u8).u8(self.throttle as u8).u8(self.brake).u8(u8::from(self.handbrake));
     }
     fn read(r: &mut Reader) -> Result<Self> {
         Ok(Self {
@@ -239,6 +244,9 @@ impl EntityState {
             vehicle_flags: r.var()? as u16,
             vehicle_known: r.var()? as u16,
             steer: r.u8()? as i8,
+            throttle: r.u8()? as i8,
+            brake: r.u8()?,
+            handbrake: r.u8()? != 0,
         })
     }
 }

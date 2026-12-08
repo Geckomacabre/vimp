@@ -28,6 +28,8 @@ pub mod vehicle_flags {
     pub const BRAKE_LIGHTS: u16 = 128;
     /// Not a switch: [`crate::EntityState::steer`] holds the owner's steering.
     pub const STEER: u16 = 256;
+    /// Not a switch: [`crate::EntityState::throttle`], `brake` and `handbrake` hold its pedals.
+    pub const PEDALS: u16 = 512;
     /// Every bit above, in order.
     pub const ALL: [u16; 8] = [ENGINE, LIGHTS, HIGH_BEAMS, SIREN, HORN, INDICATOR_LEFT, INDICATOR_RIGHT, BRAKE_LIGHTS];
 }

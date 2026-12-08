@@ -833,6 +833,16 @@ impl Game for LarpGame {
         crate::vehctl::get(vehicle)
     }
 
+    /// The title's own throttle, brake and handbrake (`crate::vehctl`).
+    fn pedals(&mut self, vehicle: GameRef) -> Option<[f32; 3]> {
+        crate::vehctl::pedals(vehicle)
+    }
+
+    /// Written into the title's pedal controls each frame (`crate::vehctl`).
+    fn set_pedals(&mut self, vehicle: GameRef, pedals: [f32; 3]) -> bool {
+        crate::vehctl::set_pedals(vehicle, pedals)
+    }
+
     /// Written into the title's steering control each frame (`crate::vehctl`), as its driver tasks do.
     fn set_steering(&mut self, vehicle: GameRef, v: f32) -> bool {
         crate::vehctl::set(vehicle, v, false)

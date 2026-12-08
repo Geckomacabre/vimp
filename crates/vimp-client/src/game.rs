@@ -102,6 +102,16 @@ pub trait Game {
     }
     /// Writes a replica vehicle's steering (-1 .. 1) for this frame, as the game's own driver
     /// tasks do. Whether it was written.
+    /// A vehicle's pedals as the game holds them (throttle -1 reverse .. 1, brake 0 .. 1, handbrake
+    /// 0 .. 1), if readable.
+    fn pedals(&mut self, _vehicle: GameRef) -> Option<[f32; 3]> {
+        None
+    }
+    /// Writes a replica vehicle's pedals for this frame, as the game's own driver tasks do.
+    /// Whether they were written.
+    fn set_pedals(&mut self, _vehicle: GameRef, _pedals: [f32; 3]) -> bool {
+        false
+    }
     fn set_steering(&mut self, _vehicle: GameRef, _v: f32) -> bool {
         false
     }

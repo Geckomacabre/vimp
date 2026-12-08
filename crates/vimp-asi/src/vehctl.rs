@@ -22,18 +22,25 @@ const LOCK_OBJECT: usize = 0xAAD_44E0;
 const VEHICLE: usize = 0xD3_5050;
 const STORE: usize = 0x4EC_2D10;
 const READ: usize = 0x549_43E0;
+/// The generic keyed read: `0x4EC2DA0(store, &{f32, tag}, key)`; the value counts when tag is 0
+/// (what the throttle, brake and handbrake getters 0x4EC2D60, 0x4EC2F00, 0x4FCF9D0 do).
+const READ_KEY: usize = 0x4EC_2DA0;
 const WRITE: usize = 0x529_9A50;
 const STEERING: u64 = 0x74D5_E091 << 32;
+const THROTTLE: u64 = 0xEA01_51DC << 32;
+const BRAKE: u64 = 0x0E83_633C << 32;
+const HANDBRAKE: u64 = 0x281E_61A5 << 32;
 /// Priority, as the game's driver tasks write; [`set`] escalates to lock (0x20000) if asked.
 const PRIORITY: u32 = 1;
 
-const PROLOGUES: [(usize, [u8; 16]); 6] = [
+const PROLOGUES: [(usize, [u8; 16]); 7] = [
     (LOCK, *b"\x41\x57\x41\x56\x56\x57\x55\x53\x48\x83\xec\x28\x8b\x69\x1c\x48"),
     (UNLOCK, *b"\x48\x8b\x01\xff\x49\x10\x75\x2a\x49\xb8\x00\x00\x00\x00\xff\xff"),
     (VEHICLE, *b"\x56\x48\x83\xec\x20\xe8\x76\x22\x70\xff\x48\x85\xc0\x74\x1e\x48"),
     (STORE, *b"\x89\xc8\x25\x00\x00\x3e\x00\x3d\x00\x00\x04\x00\x75\x3a\x81\xe1"),
     (READ, *b"\x56\x57\x53\x48\x83\xec\x30\x48\x89\xcf\x8b\x49\x1c\x48\xbe\x00"),
     (WRITE, *b"\x48\x83\xec\x38\x8b\x44\x24\x60\x4d\x8b\x10\x4c\x8d\x44\x24\x30"),
+    (READ_KEY, *b"\x41\x56\x56\x57\x53\x48\x83\xec\x28\x48\x89\xd6\x4c\x89\xc2\x4c"),
 ];
 
 /// The title image's base in this process, if this build's image is loaded.
@@ -73,6 +80,7 @@ type Vehicle = unsafe extern "C" fn(*const [u64; 2]) -> usize;
 type Store = unsafe extern "C" fn(u32) -> usize;
 type Read = unsafe extern "C" fn(usize) -> f32;
 type Write = unsafe extern "C" fn(usize, u64, *const u64, u32, u32) -> u64;
+type ReadKey = unsafe extern "C" fn(usize, *mut u64, u64);
 
 /// Runs `f` with the vehicle's control store, under the script lock.
 fn with_store<R>(vehicle: [u64; 2], f: impl FnOnce(usize, usize) -> R) -> Option<R> {
@@ -110,6 +118,34 @@ pub fn set(vehicle: [u64; 2], v: f32, lock: bool) -> bool {
         // SAFETY: as in `with_store`; `value` is the {f32, tag 0} pair the setter reads.
         let write: Write = unsafe { std::mem::transmute(base + WRITE) };
         unsafe { write(store, STEERING, &value, if lock { PRIORITY | 0x20000 } else { PRIORITY }, 0) };
+    })
+    .is_some()
+}
+
+/// The vehicle's throttle (-1 reverse .. 1), brake (0 .. 1) and handbrake (0 .. 1).
+pub fn pedals(vehicle: [u64; 2]) -> Option<[f32; 3]> {
+    with_store(vehicle, |base, store| {
+        // SAFETY: as in `with_store`; the reader fills an {f32, u32 tag} pair.
+        let read: ReadKey = unsafe { std::mem::transmute(base + READ_KEY) };
+        [THROTTLE, BRAKE, HANDBRAKE].map(|key| {
+            let mut out = 0u64;
+            unsafe { read(store, &mut out, key) };
+            let (v, tag) = (f32::from_bits(out as u32), (out >> 32) as u32);
+            if tag == 0 && v.is_finite() { v } else { 0.0 }
+        })
+    })
+}
+
+/// Writes the vehicle's throttle, brake and handbrake for this frame (zeros too, so they hold
+/// against anything else). Whether the store was found.
+pub fn set_pedals(vehicle: [u64; 2], [throttle, brake, handbrake]: [f32; 3]) -> bool {
+    with_store(vehicle, |base, store| {
+        // SAFETY: as in `with_store`.
+        let write: Write = unsafe { std::mem::transmute(base + WRITE) };
+        for (key, v) in [(THROTTLE, throttle.clamp(-1.0, 1.0)), (BRAKE, brake.clamp(0.0, 1.0)), (HANDBRAKE, handbrake.clamp(0.0, 1.0))] {
+            let value = u64::from(v.to_bits());
+            unsafe { write(store, key, &value, PRIORITY, 0) };
+        }
     })
     .is_some()
 }

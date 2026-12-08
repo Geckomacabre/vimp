@@ -38,6 +38,10 @@ pub struct StubEntity {
     /// Vehicles: the last steering bias given, and whether the engine was started.
     pub steer: Option<f32>,
     pub engine: bool,
+    /// Vehicles: the steering (-1 .. 1) and pedals (throttle, brake, handbrake) the game holds:
+    /// None unreadable; set by `set_steering` / `set_pedals` and by a test or the ghost.
+    pub steering: Option<f32>,
+    pub pedals: Option<[f32; 3]>,
     /// Appearance: what it wears (keys), and looks applied to it.
     pub look: Vec<u64>,
     pub looks_applied: u32,
@@ -120,6 +124,8 @@ impl StubGame {
                 aiming_at: None,
                 ambient: false,
                 steer: None,
+                steering: None,
+                pedals: None,
                 engine: false,
                 look: Vec::new(),
                 looks_applied: 0,
@@ -289,6 +295,9 @@ impl Game for StubGame {
             vehicle_flags: 0,
             vehicle_known: 0,
             steer: 0,
+            throttle: 0,
+            brake: 0,
+            handbrake: false,
         })
     }
     fn drive_entity(&mut self, entity: GameRef, target: &EntityState, snap: bool) {
@@ -377,6 +386,18 @@ impl Game for StubGame {
     fn is_ambient_near(&mut self, e: GameRef, _kind: EntityKind, centres: &[[f32; 3]], radius: f32) -> bool {
         let near = |p: [f32; 3]| centres.iter().any(|c| ((p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2) + (p[2] - c[2]).powi(2)).sqrt() <= radius);
         self.entities.get(&e).is_some_and(|x| x.ambient && x.health > 0 && near(x.pos))
+    }
+    fn steering(&mut self, vehicle: GameRef) -> Option<f32> {
+        self.entities.get(&vehicle).and_then(|e| e.steering)
+    }
+    fn set_steering(&mut self, vehicle: GameRef, v: f32) -> bool {
+        self.entities.get_mut(&vehicle).map(|e| e.steering = Some(v)).is_some()
+    }
+    fn pedals(&mut self, vehicle: GameRef) -> Option<[f32; 3]> {
+        self.entities.get(&vehicle).and_then(|e| e.pedals)
+    }
+    fn set_pedals(&mut self, vehicle: GameRef, pedals: [f32; 3]) -> bool {
+        self.entities.get_mut(&vehicle).map(|e| e.pedals = Some(pedals)).is_some()
     }
     fn steer_wheels(&mut self, vehicle: GameRef, bias: f32) {
         if let Some(e) = self.entities.get_mut(&vehicle) {

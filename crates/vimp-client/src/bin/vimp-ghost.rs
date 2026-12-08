@@ -75,12 +75,22 @@ fn args() -> Result<Args, String> {
     Ok(a)
 }
 
-/// One moment of the followed player: their state, and their car's model and rotation if driving.
+/// One moment of the followed player: their state, and their car if driving.
 #[derive(Clone, Copy)]
 struct Moment {
     at: Instant,
     state: PlayerState,
-    car: Option<(u64, [f32; 3])>,
+    car: Option<Car>,
+}
+
+/// The followed player's car: its model, its rotation as this client's copy shows it, and the
+/// steering and pedals they sent (replayed as the ghost's own, so its followers get them too).
+#[derive(Clone, Copy)]
+struct Car {
+    model: u64,
+    rot: [f32; 3],
+    steering: Option<f32>,
+    pedals: Option<[f32; 3]>,
 }
 
 /// Prints a line and appends it to the `--log` file.
@@ -189,7 +199,18 @@ fn main() {
                         .then(|| w.entities.get(&state.vehicle))
                         .flatten()
                         .filter(|e| e.kind == EntityKind::Vehicle)
-                        .map(|e| (e.model, c.entity_latest(state.vehicle).map(|s| s.rot).unwrap_or([0.0, 0.0, state.heading])));
+                        .map(|e| {
+                            let latest = c.entity_latest(state.vehicle);
+                            let known = |f: u16| latest.filter(|s| s.vehicle_known & f != 0);
+                            Car {
+                                model: e.model,
+                                rot: latest.map(|s| s.rot).unwrap_or([0.0, 0.0, state.heading]),
+                                steering: known(vimp_proto::vehicle_flags::STEER).map(|s| f32::from(s.steer) / 127.0),
+                                pedals: known(vimp_proto::vehicle_flags::PEDALS).map(|s| {
+                                    [f32::from(s.throttle) / 127.0, f32::from(s.brake) / 255.0, if s.handbrake { 1.0 } else { 0.0 }]
+                                }),
+                            }
+                        });
                     if seen.back().is_none_or(|m| m.state.time_ms != state.time_ms)
                         && state.vehicle != 0
                         && let Some(path) = std::env::var_os("VIMP_GHOST_CAR_TRACE")
@@ -223,8 +244,21 @@ fn main() {
                     let t = (due - m0.at).as_secs_f32() / (m1.at - m0.at).as_secs_f32();
                     let t = t.clamp(0.0, 1.0);
                     let car = match (m0.car, m1.car) {
-                        (Some((model, r0)), Some((m1model, r1))) if model == m1model => {
-                            Some((model, [lerp_angle(r0[0], r1[0], t), lerp_angle(r0[1], r1[1], t), lerp_angle(r0[2], r1[2], t)]))
+                        (Some(c0), Some(c1)) if c0.model == c1.model => {
+                            let (r0, r1) = (c0.rot, c1.rot);
+                            let mix = |a: f32, b: f32| a + (b - a) * t;
+                            Some(Car {
+                                rot: [lerp_angle(r0[0], r1[0], t), lerp_angle(r0[1], r1[1], t), lerp_angle(r0[2], r1[2], t)],
+                                steering: match (c0.steering, c1.steering) {
+                                    (Some(a), Some(b)) => Some(mix(a, b)),
+                                    (a, b) => if t < 0.5 { a } else { b },
+                                },
+                                pedals: match (c0.pedals, c1.pedals) {
+                                    (Some(a), Some(b)) => Some([mix(a[0], b[0]), mix(a[1], b[1]), if t < 0.5 { a[2] } else { b[2] }]),
+                                    (a, b) => if t < 0.5 { a } else { b },
+                                },
+                                ..c0
+                            })
                         }
                         (c0, c1) => if t < 0.5 { c0 } else { c1 },
                     };
@@ -254,10 +288,10 @@ fn main() {
                 // where they got in, it came up inside their car (2026-12-08). Until then it walks.
                 let live = seen.back().map(|x| x.state.pos).unwrap_or(s.pos);
                 let clear = ((live[0] - s.pos[0]).powi(2) + (live[1] - s.pos[1]).powi(2)).sqrt() > 12.0;
-                let has_car = car.is_some_and(|(cm, r)| m.car.is_some_and(|(mm, _)| mm == cm) && g.entities.contains_key(&r));
+                let has_car = car.is_some_and(|(cm, r)| m.car.is_some_and(|mc| mc.model == cm) && g.entities.contains_key(&r));
                 let want = m.car.filter(|_| has_car || clear);
                 match want {
-                    Some((model, rot)) => {
+                    Some(Car { model, rot, steering, pedals }) => {
                         let r = match car {
                             Some((cm, r)) if cm == model && g.entities.contains_key(&r) => r,
                             _ => {
@@ -273,6 +307,8 @@ fn main() {
                         g.walk(s.pos, s.heading, s.vel);
                         if let Some(v) = g.entities.get_mut(&r) {
                             v.rot = rot;
+                            v.steering = steering;
+                            v.pedals = pedals;
                         }
                     }
                     None => {
