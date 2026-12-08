@@ -120,6 +120,10 @@ pub trait Game {
     fn steer_wheels(&mut self, _vehicle: GameRef, _bias: f32) {}
     /// Starts a replica vehicle's engine (lights, sound).
     fn engine_on(&mut self, _vehicle: GameRef) {}
+    /// A copy of a vehicle someone else owns takes no damage here (`on`): its health and death
+    /// are its owner's. Placed every frame, a copy scraped the ground or the local traffic and blew
+    /// up on one screen only (a bike, 2026-12-08). Off again when we come to own it.
+    fn guard_replica(&mut self, _vehicle: GameRef, _on: bool) {}
     /// A vehicle's switches (`vimp_proto::vehicle_flags`: engine, lights, siren...) and which of
     /// them this game can read: (flags, known). Read with every update of a vehicle we own.
     fn vehicle_switches(&mut self, _vehicle: GameRef) -> (u16, u16) {

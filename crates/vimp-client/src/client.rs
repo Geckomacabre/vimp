@@ -214,6 +214,10 @@ struct NetEnt {
     /// is next read and sent.
     vehicle: RemoteVehicle,
     next_detail_ms: u64,
+    /// A replica vehicle made undamageable here (`Game::guard_replica`).
+    guarded: bool,
+    /// A placed replica vehicle left alone because it stands where its owner's does.
+    resting: bool,
 }
 
 struct Partial {
@@ -273,6 +277,10 @@ pub struct Client {
     pop_listed: bool,
     /// A follower's own ambient entities listed near it, deleted a few a frame.
     pop_doomed: Vec<(GameRef, EntityKind)>,
+    /// Population status for the log every 15 s: own ambient entities deleted (follower), and when
+    /// the next line is due.
+    pop_deleted: u32,
+    next_pop_report_ms: u64,
     /// Time and weather: the server's, applied here (or ours, reported).
     pub sync: WorldClient,
     /// Appearance: our look as last sent.
@@ -318,6 +326,8 @@ impl Client {
             next_pop_pass_ms: 0,
             pop_listed: true,
             pop_doomed: Vec::new(),
+            pop_deleted: 0,
+            next_pop_report_ms: 0,
             sync: WorldClient::new(),
             looks: LookSender::default(),
         }
@@ -745,6 +755,8 @@ impl Client {
                         engine: false,
                         vehicle: RemoteVehicle::default(),
                         next_detail_ms: 0,
+                        guarded: false,
+                        resting: false,
                     },
                 );
                 let game = if let Slot::Live { entity, .. } = slot { Some(entity) } else { None };
@@ -1463,6 +1475,10 @@ impl Client {
                         e.slot = Slot::Live { entity: r, model, ours: true };
                         // A new replica: its vehicle detail is applied whole.
                         e.vehicle.forget_replica();
+                        e.guarded = e.kind == EntityKind::Vehicle && e.owner != me;
+                        if e.guarded {
+                            g.guard_replica(r, true);
+                        }
                         drop(g);
                         if let Some(info) = self.world.borrow_mut().entities.get_mut(&id) {
                             info.game = Some(r);
@@ -1473,7 +1489,15 @@ impl Client {
                 },
                 Slot::Live { entity, ours, .. } => {
                     if e.owner == me {
+                        if e.guarded {
+                            g.guard_replica(entity, false);
+                            e.guarded = false;
+                        }
                         continue;
+                    }
+                    if !e.guarded && e.kind == EntityKind::Vehicle && ours {
+                        g.guard_replica(entity, true);
+                        e.guarded = true;
                     }
                     if culled && ours && my_vehicle != Some(entity) {
                         // Too far to matter: removed here until it comes near again.
@@ -1610,6 +1634,19 @@ impl Client {
             return;
         }
         let Some(local) = self.world.borrow().local else { return };
+        if now_ms >= self.next_pop_report_ms {
+            self.next_pop_report_ms = now_ms + 15_000;
+            let replicas = self.ents.values().filter(|e| e.owner != self.world.borrow().me && matches!(e.slot, Slot::Live { .. })).count();
+            let line = format!(
+                "vimp: population status: {:?}, listing {}, networked here {}, others' copies shown {}, own ambient deleted {}",
+                self.role,
+                if self.pop_listed { "yes" } else { "no (sampling)" },
+                self.pop_live.len(),
+                replicas,
+                self.pop_deleted
+            );
+            self.log(&line);
+        }
         match self.role.clone() {
             Role::Solo => {}
             Role::Follower(_) => {
@@ -1642,6 +1679,7 @@ impl Client {
                             g.delete(d);
                         }
                         g.delete(e);
+                        self.pop_deleted += 1;
                     }
                 } else if pc.cleanup {
                     // Our game's own ambient peds and cars near us go: what we see is the host's.
@@ -1665,6 +1703,7 @@ impl Client {
                                 g.delete(d);
                             }
                             g.delete(e);
+                            self.pop_deleted += 1;
                         }
                     }
                 }
@@ -1958,10 +1997,37 @@ fn place_vehicle(g: &mut dyn Game, mc: &MotionConfig, e: &mut NetEnt, entity: Ga
         g.engine_on(entity);
         e.engine = true;
     }
+    let snap = !e.placed || err > mc.vehicle_snap;
+    // At rest where its owner's stands: left alone, as the game's own network blender leaves a car
+    // whose error is under its thresholds (FiveM raised the rotation one to 0.08 rad, about 4.6
+    // degrees, for 20 Hz updates). Placed every frame at rest, a car shook: its suspension settled
+    // it and it was put back, frame after frame (2026-12-08).
+    let rot = g.entity_rot(entity);
+    let yaw_err = rot.map_or(f32::MAX, |r| crate::interp::lerp_angle(0.0, t.rot[2] - r[2], 1.0).abs());
+    let still = motion::horizontal_speed(t.vel) < 0.5;
+    // Hysteresis: it settles within tighter limits than it leaves.
+    let (max_err, max_yaw) = if e.resting { (0.6, 0.08) } else { (0.3, 0.04) };
+    if !snap && still && err < max_err && yaw_err < max_yaw {
+        if !e.resting {
+            g.steer_entity(entity, [0.0; 3], rot.unwrap_or(t.rot), t);
+            e.resting = true;
+        }
+        return;
+    }
+    e.resting = false;
     if mc.vehicle_steer {
         g.steer_wheels(entity, motion::steer_bias(t));
     }
-    g.drive_entity(entity, t, !e.placed || err > mc.vehicle_snap);
+    // Moving: the height is its own (suspension on this game's ground) while near its owner's, so
+    // it does not bob between the two.
+    let mut at = *t;
+    if !snap
+        && let Some(c) = g.entity_pos(entity)
+        && (c[2] - t.pos[2]).abs() < 0.5
+    {
+        at.pos[2] = c[2];
+    }
+    g.drive_entity(entity, &at, snap);
     if mc.vehicle_tilt {
         g.steer_entity(entity, t.vel, t.rot, t);
     }

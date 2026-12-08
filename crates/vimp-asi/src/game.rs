@@ -823,6 +823,8 @@ impl Game for LarpGame {
     fn set_health(&mut self, entity: GameRef, health: i32, killer: GameRef) {
         let vehicle = self.kinds.get(&entity) == Some(&EntityKind::Vehicle) || self.flag("IS_ENTITY_A_VEHICLE", entity);
         if health <= 0 && vehicle {
+            // A guarded replica (guard_replica) dies when its owner's does.
+            self.n.call("SET_ENTITY_INVINCIBLE", &[entity[0], entity[1], 0]);
             self.n.call("EXPLODE_VEHICLE", &[entity[0], entity[1], 1, 0, killer[0], killer[1]]);
             return;
         }
@@ -999,6 +1001,11 @@ impl Game for LarpGame {
         let r = self.n.call("GET_PED_IN_VEHICLE_SEAT", &[vehicle[0], vehicle[1], (-1i64) as u64])?;
         let d = [r[0], r[1]];
         (d != [0, 0]).then_some(d)
+    }
+
+    /// SET_ENTITY_INVINCIBLE(v, on): as `tame` sets it on peds.
+    fn guard_replica(&mut self, vehicle: GameRef, on: bool) {
+        self.n.call("SET_ENTITY_INVINCIBLE", &[vehicle[0], vehicle[1], u64::from(on)]);
     }
 
     /// SET_VEHICLE_STEER_BIAS(v, f32): the game's scripts (0.25) and :168488 (-0.25).
