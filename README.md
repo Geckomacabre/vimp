@@ -1,76 +1,82 @@
-# vimp
+<div align="center">
 
-Multiplayer for GTA VI on PC, in the style of FiveM. It runs on **larp**, the emulator that plays
-GTA VI's Xbox Series build (title build b99f876b74d4a77f) on Windows, as a Script Hook VI plugin
-(`vimp.asi`).
+# 🌐 vimp
 
-- One player hosts (a server inside their game) or a dedicated `vimp-server.exe` runs; everyone
-  joins it over UDP.
-- Servers run FiveM-style Lua 5.4 resources (`fxmanifest.lua`, events, exports, commands, state
-  bags, natives by name). Clients download the server's client resources when they join.
-- A launcher (`vimp-launcher.exe`) finds servers, starts the game and keeps a player's pack up
-  to date from this repository's releases.
+**Multiplayer for GTA VI on PC, in the style of FiveM**
 
-This is an early, rough project. GTA VI was never built for multiplayer, and every synced thing
-below is put together from the game's own functions.
+Runs on **larp** (the emulator that plays GTA VI's Xbox Series build b99f876b on Windows) as a Script Hook VI plugin
 
-## Status
+[**⬇️ Download the latest pack**](https://github.com/Geckomacabre/vimp/releases/latest) · GPL-3.0-or-later
 
-What was actually seen in a two-player session (2026-12-08, two PCs, release v) is kept apart
-from what is only written. Nothing below "In the code" has been seen working.
+</div>
 
-**Seen working in game**
+---
 
-- Hosting and joining; other players walking and driving.
-- Cars other players drive: they move smoothly, their front wheels steer, and throttle, brake
-  and handbrake follow the driver's.
-- Explosions from another player's rockets show and hurt you.
-- Walking into another player's parked bike stops you (it has collision).
+- 🖥️ **Host from your game,** or run a dedicated `vimp-server.exe`. Everyone joins over UDP.
+- 📜 **FiveM-style Lua 5.4 resources** with `fxmanifest.lua`, events, exports, commands, state bags and natives by name. Clients download them on join.
+- 🚀 **A launcher** that finds servers, starts the game and keeps your pack up to date.
+- 🌴 **[VI Menu](https://github.com/Geckomacabre/VIMenu)**, the trainer menu, ships alongside it (**F5**).
 
-**Seen not working in game** (2026-12-08)
+> ⚠️ **Early and rough.** GTA VI was never built for multiplayer; everything synced here is put together from the game's own functions.
 
-- **Shared NPCs and traffic: not working.** Each game still ran its own traffic and NPCs; the
-  two players saw different cars and people around them.
-- **Clothes on other players:** one player showed fully naked on the other's screen, and shoes
-  were missing on the other. Release x puts on every item the other player wears (the fit test that
-  dropped them is gone); not yet seen in game.
-- **Weapons in other players' hands:** shots and rockets arrive, but the gun or fishing rod was
-  not in their hand. Release w gives the weapon to the copy first; not yet seen in game.
-- **Standing on another player's moving boat** knocked you over. Release w keeps you from
-  falling; the boat can still jerk under you.
+## 🚦 Status
 
-**In the code, not yet confirmed in game**
+What was **seen in a real two-player game** is kept apart from what is only written.
 
-- Damage and deaths between players beyond explosions; aiming poses.
-- Time and weather following the host.
-- Car damage, lock, doors, windows, tyres and health.
-- Car looks: paint, neon, window tint and styling (protocol 9).
-- Car switches: engine, headlights, full beam, siren, horn.
-- Getting into and out of cars with the game's own animations.
-- Running players catching up by gait instead of teleporting.
+| | Feature | State |
+|---|---|---|
+| ✅ | Hosting and joining | Seen working |
+| ✅ | Other players walking and driving | Seen working |
+| ✅ | Others' cars: smooth movement, steering, throttle, brake, handbrake | Seen working |
+| ✅ | Explosions from others' rockets show and hurt you | Seen working |
+| ✅ | Collision with another player's parked bike | Seen working |
+| 🔧 | Clothes on other players | Were naked / missing shoes; fix in release x, not yet seen |
+| 🔧 | Weapons in other players' hands | Were empty-handed; fix in release w, not yet seen |
+| 🔧 | Standing on another player's moving boat | Knocked you over; fix in release w, the boat can still jerk |
+| 🔧 | Another player's car showing twice | Fix in release y (your game uses the car it already has), not yet seen |
+| 🧪 | Shared NPCs and traffic | Didn't work; reworked in release y, **off by default** (`shared_population = 1` on both PCs) |
+| 📝 | Damage and deaths beyond explosions, aiming poses | In the code, not yet confirmed |
+| 📝 | Time and weather following the host | In the code, not yet confirmed |
+| 📝 | Car damage, lock, doors, windows, tyres, health, looks and switches | In the code, not yet confirmed |
+| 📝 | Entering and leaving cars with the game's animations | In the code, not yet confirmed |
+| ❌ | Car colour indices, mods, plate text, livery, indicators | No way found yet on this build |
+| ❌ | Custom streamed assets; HTML NUI | Not possible yet (see NUI-lite) |
 
-**Not possible yet on this build** (no way found to read or set them): car colour indices, mods,
-plate text, livery, indicators; custom streamed assets; HTML NUI (see NUI-lite).
+<sub>✅ seen working · 🔧 fixed, waiting for a test · 🧪 testing, off by default · 📝 in the code, unconfirmed · ❌ not possible yet</sub>
 
-`vimp-ghost` (see Testing) is a stand-in second player inside one game. It only shows how your
-game draws another player; it cannot show what the other player's game does, so it does not
-replace a test with two people.
+## 🎮 Quick start
 
-## Quick start (players)
+1. Download `VIMP-<version>.zip` from [Releases](https://github.com/Geckomacabre/vimp/releases), unpack it to its own folder and start **`vimp-launcher.exe`**.
+2. Set your name and game folder in the launcher's settings.
+3. **Host**, or pick a server and **Connect**. LAN servers show up by themselves.
 
-1. Unpack a pack release (`VIMP-<version>.zip` from the
-   [Releases](https://github.com/Geckomacabre/vimp/releases)) and start `vimp-launcher.exe`.
-2. Set your name and the game folder in the launcher's settings.
-3. **Host**, or pick a server and **Connect**. On a LAN, servers show up by themselves.
-4. In game: **F7** opens the vimp menu, **T** opens chat (`/command` runs a command).
+| Key | In game |
+|---|---|
+| **F7** | vimp menu |
+| **T** | Chat (`/command` runs a command) |
+| **F5** | VI Menu |
 
-Both players need the same protocol: the launcher shows it, and updates itself and the pack.
+> 🌍 **Over the internet:** forward the host's UDP port **30120**, or have both sides use a rendezvous service, which punches through most home routers. The host's menu shows an address code (e.g. `7ZQ3M-0FV8K`) you can type instead of `ip:port`.
 
-**Joining over the internet** needs the host's UDP port (30120) forwarded, or both sides set
-to a rendezvous service (below), which punches through most home routers. The host's menu shows
-an address code (e.g. `7ZQ3M-0FV8K`) that can be typed instead of `ip:port`.
+Both players need the same protocol. The launcher shows it and updates everything by itself.
 
-## Repository layout
+## 🛠️ Building
+
+```
+cargo build --release
+```
+
+| Output | What |
+|---|---|
+| `target\release\vimp.dll` | The plugin: copy it to Script Hook VI's `scripts` folder as `vimp.asi` (and `server.cfg` + `resources\` to `scripts\vimp-server\` for hosting) |
+| `target\release\vimp-server.exe` | Dedicated server (`vimp-server +exec server.cfg`) |
+| `target\release\vimp-launcher.exe` | The launcher |
+| `target\release\vimp-ghost.exe` | A test player (see Testing) |
+
+larp needs Script Hook VI on (`LARP_SHVI=1`). vimp writes `vimp.ini` beside itself on first run.
+
+<details>
+<summary><b>🗂️ Repository layout</b></summary>
 
 | Path | What |
 |---|---|
@@ -85,21 +91,10 @@ an address code (e.g. `7ZQ3M-0FV8K`) that can be typed instead of `ip:port`.
 | `server.cfg` | The default server config |
 | `vimenu/vimenu.asi` | A build of **VI Menu**, the trainer menu that ships in the pack beside vimp (F5 opens it; a controller can drive the open menu if `ControllerDrivesMenu=1` is set in `vimenu.ini`). Its source: [github.com/Geckomacabre/VIMenu](https://github.com/Geckomacabre/VIMenu) |
 
-## Building
+</details>
 
-```
-cargo build --release
-```
-
-- `target\release\vimp.dll`: the plugin; copy it into larp's Script Hook VI `scripts` folder as
-  `vimp.asi`. For hosting, copy `server.cfg` and `resources\` into `scripts\vimp-server\`.
-- `target\release\vimp-server.exe`: the dedicated server (`vimp-server +exec server.cfg`).
-- `target\release\vimp-launcher.exe`: the launcher.
-- `target\release\vimp-ghost.exe`: a test player (below).
-
-larp needs Script Hook VI on (`LARP_SHVI=1`). vimp writes `vimp.ini` beside itself on first run.
-
-## Testing
+<details>
+<summary><b>🧪 Testing</b></summary>
 
 `cargo test --workspace` runs everything offline: a loopback test with a real server and
 simulated clients over UDP (`crates/vimp-client/tests/loopback.rs`), the default resources with
@@ -120,7 +115,10 @@ In game, with one PC:
 Two larp instances on one PC also work: start one with `VIMP_HOST=1`, the other with
 `VIMP_JOIN=127.0.0.1:30120` and another `VIMP_NAME`.
 
-## How it works
+</details>
+
+<details>
+<summary><b>⚙️ How it works</b></summary>
 
 - **Server and clients.** One process is the server (a hosting player's game runs it on its
   own thread, or `vimp-server.exe`); everyone, the host included, is a client.
@@ -172,7 +170,10 @@ Two larp instances on one PC also work: start one with `VIMP_HOST=1`, the other 
 - **Scripts.** Server resources run on the server, client resources in each game. Net events
   carry MessagePack arguments; only `RegisterNetEvent`ed names are taken from the network.
 
-## Launcher
+</details>
+
+<details>
+<summary><b>🚀 Launcher and pack updates</b></summary>
 
 `vimp-launcher.exe` sits in the pack folder beside `play.bat`. It keeps its settings,
 favourites and recent servers in `vimp-launcher.ini`; passwords are not saved.
@@ -184,7 +185,7 @@ favourites and recent servers in `vimp-launcher.ini`; passwords are not saved.
 - **Status query:** Quake/FiveM style `getinfo` on the server's port, answered with hostname,
   players, protocol and whether a password is needed.
 
-### Pack updates
+#### Pack updates
 
 The launcher updates the pack from this repository's latest release, at start and with
 **Check for updates**.
@@ -206,7 +207,10 @@ The launcher updates the pack from this repository's latest release, at start an
   addresses and personal paths), writes the release to `dist\release-<version>` and creates
   it with `gh`. `-NoUpload` stops before uploading.
 
-## vimp.ini
+</details>
+
+<details>
+<summary><b>📄 vimp.ini reference</b></summary>
 
 Every key can also be set by an environment variable `VIMP_<KEY>` (`VIMP_NAME`, `VIMP_HOST`,
 `VIMP_JOIN`...), which wins over the file; `VIMP_INI` points at another file.
@@ -240,7 +244,10 @@ Every key can also be set by an environment variable `VIMP_<KEY>` (`VIMP_NAME`, 
 | `appearance`, `appearance_interval_ms` | 1, 1000 | Sync clothes and hair; how often yours are read |
 | `world_sync` | 1 | Follow the server's time and weather |
 
-## server.cfg
+</details>
+
+<details>
+<summary><b>🖧 server.cfg reference</b></summary>
 
 FiveM's console syntax. vimp understands:
 
@@ -263,7 +270,10 @@ register. The dedicated server reads commands on standard input; `quit` stops it
 IP hands out six-letter room codes, punches through NATs and keeps the opt-in public list. None
 is run for you.
 
-## Scripting
+</details>
+
+<details>
+<summary><b>📜 Scripting (FiveM API)</b></summary>
 
 - **Manifests:** `fx_version`, `game 'gta6'` (or `common`; `gta5`/`rdr3` resources are refused),
   `client_script(s)`, `server_script(s)`, `shared_script(s)` (globs, `@resource/file`), `file(s)`,
@@ -289,7 +299,7 @@ is run for you.
 - **Sandbox:** client resources come from servers, so they get no `io`, no `os` beyond time and
   dates, no binary chunks, 256 MiB of memory and a 3 s limit per call.
 
-### NUI-lite
+#### NUI-lite
 
 FiveM's NUI is HTML in an embedded browser; larp has none, so `ui_page` is reported and
 ignored. Instead a resource can declare `nui_page 'page.lua'`, a Lua page that draws rows in the
@@ -301,26 +311,22 @@ overlay's side panel:
   character while focused), `Render(rows)` (`{text=, value=, tone=, selected=, head=, title=,
   rule=}`), `PostCallback(name, data)`, `SetFocus(on)`.
 
-## Known gaps vs FiveM
+</details>
 
-- No routing buckets, `PerformHttpRequest`, JS or C# runtimes, streamed assets (`stream/`) or
-  txAdmin; the server has no game, so no server-side natives beyond those listed.
-- Identifiers aren't accounts: `license:` is a hash of the player's name. Use passwords and ACEs.
-- A copy's weapon is set with `SET_CURRENT_PED_WEAPON` only (no `GIVE_WEAPON_TO_PED` known), so
-  it may show empty hands while its shots still show.
-- A paused game (pause menu, loading) doesn't tick; after 10 s the server drops it.
-- A hosting player is also the server: if they leave, the session ends (no host migration).
+## 🚧 Known gaps vs FiveM
 
-## Licence and credits
+- **Not built yet:** routing buckets, `PerformHttpRequest`, JS or C# runtimes, streamed assets (`stream/`) and txAdmin.
+- **No server-side natives** beyond those listed, since the server has no game.
+- **Identifiers aren't accounts:** `license:` is a hash of the player's name, so use passwords and ACEs.
+- **Paused games drop out:** a paused game (pause menu, loading) doesn't tick, and after 10 s the server drops it.
+- **No host migration:** a hosting player is also the server, so if they leave the session ends.
 
-GPL-3.0-or-later. The default resources are original code shaped like FiveM's
-cfx-server-data resources (MIT), with nothing copied.
+## 🙏 Licence and credits
 
-Ideas, no code copied:
-- Car detail sync follows RageCoop's design (github.com/RAGECOOP/RAGECOOP-V, MIT).
-- The launcher pads its status query so an answer is never larger than the question, as RDR2
-  Co-op's LAN query does (github.com/BigCheeseThe3st/rdr2-coop, GPL-3.0); the query itself
-  follows Quake's and FiveM's `getinfo`.
-- Native names for the car switches called by hash (engine running, siren, horn, the state-flag
-  reader) come from VISE's 1.0.2.1 native table (github.com/letilav0/VISE, MIT), checked
-  against the game's scripts and code.
+GPL-3.0-or-later. The default resources are original code shaped like FiveM's cfx-server-data resources (MIT), with nothing copied.
+
+**Ideas only, no code copied:**
+- **[RageCoop](https://github.com/RAGECOOP/RAGECOOP-V)** (MIT): the car detail sync design.
+- **[RDR2 Co-op](https://github.com/BigCheeseThe3st/rdr2-coop)** (GPL-3.0): status-query padding. The query itself follows Quake's and FiveM's `getinfo`.
+- **[VISE](https://github.com/letilav0/VISE)** (MIT): native names for the car switches, from its 1.0.2.1 native table, checked against the game's scripts and code.
+- Thanks to **joetty** ([Menyoo DX12](https://github.com/joeplenty/menyoo-dx12)).
