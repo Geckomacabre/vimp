@@ -880,9 +880,8 @@ impl Game for LarpGame {
     }
 
     /// GET_CLOSEST_PED(xy, z, radius, 0, 1, &ped, 0, 1, 1, 0) -> bool:
-    /// the game's scripts. GET_CLOSEST_VEHICLE(xy, z, radius, model 0, flags) ->
-    /// vehicle: the game's scripts (the title's own wrapper; flags as GTA V's 70, which includes
-    /// occupied cars). Mission entities (scripts', vimp's replicas) and players are skipped
+    /// the game's scripts. A vehicle: the one that ped is in (see below; not
+    /// GET_CLOSEST_VEHICLE, which crashes). Mission entities (scripts', vimp's replicas) and players are skipped
     /// (IS_ENTITY_A_MISSION_ENTITY(e): the game's scripts; IS_PED_A_PLAYER(ped)), and
     /// dead ones.
     fn closest_ambient(&mut self, kind: EntityKind, at: [f32; 3], radius: f32) -> Option<GameRef> {
@@ -896,9 +895,13 @@ impl Game for LarpGame {
                 }
                 [out[0], out[1]]
             }
+            // GET_CLOSEST_VEHICLE crashed the game on both sides of a session (2026-12-08: a null
+            // read inside its handler at 0x4A824C0, on the first car probe). A car is instead
+            // the one the closest ambient ped is in: parked cars are not found this way.
             EntityKind::Vehicle => {
-                let r = self.n.call("GET_CLOSEST_VEHICLE", &[pack_xy(at[0], at[1]), f2c(at[2]), f2c(radius), 0, 70])?;
-                [r[0], r[1]]
+                let ped = self.closest_ambient(EntityKind::Ped, at, radius)?;
+                let (v, _) = self.ped_vehicle(ped)?;
+                v
             }
             EntityKind::Object => return None,
         };
