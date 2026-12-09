@@ -32,9 +32,10 @@ What was **seen in a real two-player game** is kept apart from what is only writ
 | ✅ | Collision with another player's parked bike | Seen working |
 | ✅ | Clothes on other players | Seen working: a copy wears its player's outfit (each item read back and put on again until it's on) |
 | ✅ | Weapons in other players' hands | Seen working |
-| 🔧 | Putting a weapon away | The copy kept the gun in its hand; it now hides it when its player holsters (not yet seen) |
+| ✅ | Putting a weapon away | Seen working: the copy holsters as its player does (as the story partner's weapons are put away) |
 | 🔧 | Others' copies carry every weapon their player carries (`share_loadout = 1`) | Only the first of four was given; now given one at a time (not yet seen) |
-| 🐞 | The fishing rod, binoculars and the flashlight in other players' hands | Given to the copy, but don't show in its hands (seen 2026-12-08) |
+| ✅ | The fishing rod, binoculars and the flashlight in other players' hands | Seen working: the copy holds the real item with the game's own grip |
+| 🔧 | Using them: binoculars raised, flashlight on/off | New (protocol 15), played but a bit rough with the test ghost; fishing stages are sent but a copy can't start casting yet |
 | 🔧 | Jumping | Each jump is sent and the copy is told to jump; not yet seen on screen |
 | 🔧 | Running copies | Stopped for a moment and ran on; a copy now keeps its gait through short changes |
 | 🔧 | Backpacks and satchels on other players | Only the strap showed; the whole bag is now synced (`bag_sync = 1`, from [ReVIved-MP](https://github.com/DerpyLeader/ReVIved-MP)), not yet seen |
@@ -52,7 +53,7 @@ What was **seen in a real two-player game** is kept apart from what is only writ
 | 🧪 | Shared NPCs and traffic | Didn't work; reworked in release y, **off by default** (`shared_population = 1` on both PCs) |
 | 📝 | Shared NPCs look as in the host's game: each is dressed from the outfit the host's game dressed it from | New (protocol 14, `npc_outfits = 1`), not yet seen; from [ReVIved-MP](https://github.com/DerpyLeader/ReVIved-MP) |
 | 📝 | Police with shared NPCs: the host's police chase a wanted friend too, officers' shots show in both games, a friend standing near a wanted host gets no stars | New (protocol 13+, `police_sync = 1` with `shared_population`), not yet seen; from [ReVIved-MP](https://github.com/DerpyLeader/ReVIved-MP) |
-| 📝 | Damage and deaths beyond explosions, aiming poses | In the code, not yet confirmed |
+| 🔧 | Aiming and shooting poses | Copies aim with the game's weapon task and bullets leave the gun, not the chest (protocol 15); played, rough with the test ghost. Damage and deaths beyond explosions in the code, not yet confirmed |
 | 📝 | Time and weather following the host | In the code, not yet confirmed |
 | 🔧 | Damage from cars | Didn't show on the others' copies (seen 2026-12-08); running a friend over or ramming them now counts as your hit, not yet seen |
 | 🔧 | Destroying another player's car | Others' cars were invincible on your screen; with friendly fire on (default) your hits now go to the owner and the car can be wrecked (not yet seen) |
