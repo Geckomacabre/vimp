@@ -219,6 +219,24 @@ enum Give {
     /// This larp cannot give.
     Off,
 }
+/// A copy's parts the task code reads (`pedguard`; None: not known).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TaskParts {
+    tasks: Option<bool>,
+    give: Option<bool>,
+}
+
+impl TaskParts {
+    /// The task part is not known missing (the item natives and task queries read it).
+    fn has_tasks(self) -> bool {
+        self.tasks != Some(false)
+    }
+    /// No part a task give reads is known missing.
+    fn may_give(self) -> bool {
+        self.has_tasks() && self.give != Some(false)
+    }
+}
+
 const HORN_MS: u64 = 1500;
 /// A car's unchanged fitted list goes in its detail again this often.
 const FITTED_RESEND: Duration = Duration::from_secs(5);
@@ -370,7 +388,7 @@ pub struct LarpGame {
     /// Copies' last fire task (the aim is not given again meanwhile), whether a copy has its
     /// task part (looked up under the script lock: kept a while), and what was logged once.
     fired: HashMap<GameRef, Instant>,
-    task_part: HashMap<GameRef, (bool, Instant)>,
+    task_part: HashMap<GameRef, (TaskParts, Instant)>,
     aim_task_told: bool,
     muzzle_told: u8,
     /// Gadget use: the local player's reads, and each copy's wish and what was applied.
@@ -848,22 +866,27 @@ impl LarpGame {
         );
     }
 
-    /// Whether a copy has its task part (a task on one without crashes the game); looked up
-    /// under the script lock, so kept 5 s. None: not known (asked as before).
-    fn has_task_part(&mut self, ped: GameRef) -> Option<bool> {
-        if let Some((ok, t)) = self.task_part.get(&ped)
-            && t.elapsed() < Duration::from_secs(5)
+    /// A copy's task parts (`pedguard`): looked up under the script lock, so kept 5 s, an
+    /// unknown answer too.
+    fn task_parts(&mut self, ped: GameRef) -> TaskParts {
+        if let Some((t, at)) = self.task_part.get(&ped)
+            && at.elapsed() < Duration::from_secs(5)
         {
-            return Some(*ok);
+            return *t;
         }
-        let ok = pedguard::has(ped, &pedguard::TASKS);
+        let t = TaskParts {
+            tasks: pedguard::has(ped, &pedguard::TASKS),
+            give: [&pedguard::TASK_GIVE_A, &pedguard::TASK_GIVE_B].iter().map(|p| pedguard::has(ped, p)).fold(Some(true), |acc, h| match (acc, h) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), Some(true)) => Some(true),
+                _ => None,
+            }),
+        };
         if self.task_part.len() > 256 {
             self.task_part.clear();
         }
-        if let Some(ok) = ok {
-            self.task_part.insert(ped, (ok, Instant::now()));
-        }
-        ok
+        self.task_part.insert(ped, (t, Instant::now()));
+        t
     }
 
     /// TASK_SHOOT_WITH_WEAPON with a parameter block (see `shoot`).
@@ -910,7 +933,13 @@ impl LarpGame {
                     }
                 }
             }
-            if c.item_pending(now) {
+            if c.item_pending(now) && !self.task_parts(ped).has_tasks() {
+                // The item natives read the task part unchecked: a simplified far ped has none.
+                if !c.item_told {
+                    c.item_told = true;
+                    ffi::log(&format!("vimp: gadget use: a player's copy has no task part now: item state {:#010x} not applied", c.item_state));
+                }
+            } else if c.item_pending(now) {
                 let running = self.n.call_hash(gadget_use::ITEM_RUNNING, &[ped[0], ped[1], 0]).is_some_and(|r| r[0] & 0xFF != 0);
                 if running {
                     self.n.call_hash(gadget_use::SET_ITEM_STATE, &gadget_use::set_item_args(ped, c.item_state));
@@ -2530,7 +2559,7 @@ impl Game for LarpGame {
     /// hit is the shooter's to report). With `fire_task`, an aiming copy fires its own weapon
     /// with the weapon task instead (one single shot), and vimp's bullet is left out.
     fn fire_shot(&mut self, shooter: GameRef, from: [f32; 3], to: [f32; 3], weapon: u32) {
-        if self.fire_task && shooter != [0, 0] && self.aims.contains_key(&shooter) && self.has_task_part(shooter) != Some(false) {
+        if self.fire_task && shooter != [0, 0] && self.aims.contains_key(&shooter) && self.task_parts(shooter).may_give() {
             if self.weapon_task(shooter, shoot::MODE_FIRE, to, shoot::FIRE_MS, shoot::SINGLE_SHOT) {
                 if self.fired.is_empty() {
                     ffi::log("vimp: a player's copy fires its own weapon with the weapon task (fire_task)");
@@ -2555,7 +2584,7 @@ impl Game for LarpGame {
     /// Aiming over, CLEAR_PED_TASKS.
     fn ped_aim(&mut self, ped: GameRef, at: Option<[f32; 3]>, heading: f32) {
         let Some(at) = at else {
-            if self.aims.remove(&ped).is_some() && self.has_task_part(ped) != Some(false) {
+            if self.aims.remove(&ped).is_some() && pedguard::has(ped, &pedguard::CLEAR_TASKS) != Some(false) {
                 self.n.call("CLEAR_PED_TASKS", &[ped[0], ped[1], 1, 0]);
             }
             return;
@@ -2569,7 +2598,12 @@ impl Game for LarpGame {
         }
         let Some(pos) = self.entity_pos(ped) else { return };
         let due = self.aims.get(&ped).is_none_or(|(was, t)| shoot::retask_due(*was, at, pos, t.elapsed()));
-        if !due || self.has_task_part(ped) == Some(false) {
+        if !due {
+            return;
+        }
+        if !self.task_parts(ped).may_give() {
+            // Kept as asked (not given): asked again only as due.
+            self.aims.insert(ped, (at, Instant::now()));
             return;
         }
         let given = if self.aim_task {
@@ -3477,6 +3511,15 @@ mod tests {
     }
 
     /// The copies' weapon calls take the layouts and cell counts the game's scripts use.
+    #[test]
+    fn task_parts_known_missing_stop_tasks() {
+        let p = |tasks, give| TaskParts { tasks, give };
+        assert!(p(Some(true), Some(true)).may_give());
+        assert!(p(None, None).may_give(), "unknown: given, as before");
+        assert!(!p(Some(false), Some(true)).may_give() && !p(Some(false), None).has_tasks());
+        assert!(!p(Some(true), Some(false)).may_give() && p(Some(true), Some(false)).has_tasks(), "the item reads need only the task part");
+    }
+
     #[test]
     fn weapon_call_layouts() {
         assert_eq!(hold_args([7, 8], 0xCCCA_787D), [7, 8, 0xCCCA_787D, 1, 0, 0, 0, 4], "at once, attach point 0 (hand)");
