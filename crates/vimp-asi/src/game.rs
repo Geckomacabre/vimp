@@ -311,6 +311,12 @@ pub struct LarpGame {
     pub jack_guard: bool,
     /// Health changes left out on peds without a health part (logged at 1, 2, 4, ...).
     no_health_part: u64,
+    /// `health_guard` (on unless 0): the health part is looked up before a ped's health changes.
+    pub health_guard: bool,
+    /// `npc_down` (on unless 0): a ped of ours that is down is sent as down (IS_PED_RAGDOLL).
+    pub npc_down: bool,
+    /// `teleport_wait` (on unless 0): a long `/tp` holds the player until the ground is loaded.
+    pub teleport_wait: bool,
     /// `npc_scare` (on unless 0): [`Game::scare_peds`] tells peds to run; off, it does nothing.
     pub npc_scare: bool,
     /// Peds told to run lately, and when (each at most once in 15 s).
@@ -455,6 +461,9 @@ impl LarpGame {
             jack_guard: true,
             no_health_part: 0,
             npc_scare: true,
+            health_guard: true,
+            teleport_wait: true,
+            npc_down: true,
             scared: HashMap::new(),
             aims: HashMap::new(),
             npc_outfit_off: false,
@@ -1664,7 +1673,16 @@ impl Game for LarpGame {
         let vel = self.physics_velocity(entity, vel);
         let health = self.n.call("GET_ENTITY_HEALTH", &[entity[0], entity[1]]).map_or(0, |r| (r[0] as u32 as i32).clamp(0, 65535) as u16);
         let dead = self.flag("IS_ENTITY_DEAD", entity);
-        Some(EntityState { time_ms: self.uptime_ms() as u32, pos, rot, vel, health, flags: if dead { entity_flags::DEAD } else { 0 }, ..Default::default() })
+        // Down: a living ped of ours ragdolling (IS_PED_RAGDOLL, as the title's scripts call it),
+        // asked only of a ped with its task part (a far, simplified ped lacks parts such reads use).
+        let down = self.npc_down
+            && !dead
+            && self.kinds.get(&entity) != Some(&EntityKind::Vehicle)
+            && self.flag("IS_ENTITY_A_PED", entity)
+            && pedguard::has(entity, &pedguard::TASKS) == Some(true)
+            && self.flag("IS_PED_RAGDOLL", entity);
+        let flags = if dead { entity_flags::DEAD } else if down { entity_flags::DOWN } else { 0 };
+        Some(EntityState { time_ms: self.uptime_ms() as u32, pos, rot, vel, health, flags, ..Default::default() })
     }
 
     fn drive_entity(&mut self, entity: GameRef, target: &EntityState, snap: bool) {
@@ -1691,7 +1709,7 @@ impl Game for LarpGame {
         }
         // A far (simplified) ped without a health part takes the game down here (see `pedguard`):
         // left as it is (a player's copy is put right on a later pass; a hit on such an NPC is lost).
-        if pedguard::has(entity, &pedguard::HEALTH) == Some(false) {
+        if self.health_guard && pedguard::has(entity, &pedguard::HEALTH) == Some(false) {
             self.no_health_part += 1;
             if self.no_health_part.is_power_of_two() {
                 ffi::log(&format!("vimp: a far ped has no health part: not set ({} so far)", self.no_health_part));
@@ -1731,7 +1749,7 @@ impl Game for LarpGame {
     /// [`hitcheck::CHECK_AFTER`] later and set by hand if the damage did not take.
     fn apply_damage(&mut self, entity: GameRef, kind: EntityKind, amount: i32, attacker: GameRef, weapon: u32) {
         let amount = amount.max(0);
-        if kind == EntityKind::Ped && pedguard::has(entity, &pedguard::HEALTH) == Some(false) {
+        if kind == EntityKind::Ped && self.health_guard && pedguard::has(entity, &pedguard::HEALTH) == Some(false) {
             // As in `set_health`: nothing to take the damage yet.
             return;
         }
@@ -2175,8 +2193,9 @@ impl Game for LarpGame {
         (p != [0, 0]).then_some(p)
     }
 
-    /// TASK_FLEE_PED(ped, from (2 cells), 0, 0) on the game's own peds on foot near `at` (listed
-    /// as population is, `ambient_near`: no copies, no players), up to 12 a shot and each at most
+    /// TASK_FLEE_PED(ped, from (2 cells), 0, 0) on the game's own peds on foot near `at`, found
+    /// by `closest_ambient` (no copies, no players) at the shot and at 8 points on rings of 10 and
+    /// 20 m (nine GET_CLOSEST_PED calls, never a listing of every ped), up to 12 a shot and each at most
     /// once in 15 s, with the task part checked first. ReVIved-MP (A116) found this build's people
     /// don't react to a scripted shot, and calls the task so (its handler at RVA 0x44C5260 takes a
     /// value and a flag word, both 0). Not yet seen in vimp: `npc_scare = 0` turns it off.
@@ -2184,7 +2203,23 @@ impl Game for LarpGame {
         if !self.npc_scare {
             return 0;
         }
-        let Some(peds) = self.ambient_near(EntityKind::Ped, &[at], radius) else { return 0 };
+        let ring = |r: f32, i: usize| {
+            let a = i as f32 * std::f32::consts::FRAC_PI_4;
+            [at[0] + r * a.cos(), at[1] + r * a.sin(), at[2]]
+        };
+        let r1 = radius / 3.0;
+        let points: Vec<([f32; 3], f32)> = std::iter::once((at, r1))
+            .chain((0..4).map(|i| (ring(r1, 2 * i), r1)))
+            .chain((0..4).map(|i| (ring(2.0 * r1, 2 * i + 1), r1)))
+            .collect();
+        let mut peds: Vec<GameRef> = Vec::new();
+        for (p, r) in points {
+            if let Some(e) = self.closest_ambient(EntityKind::Ped, p, r)
+                && !peds.contains(&e)
+            {
+                peds.push(e);
+            }
+        }
         self.scared.retain(|_, t| t.elapsed() < Duration::from_secs(60));
         let mut n = 0;
         for p in peds {
@@ -2637,12 +2672,18 @@ impl Game for LarpGame {
     /// HAS_COLLISION_LOADED_AROUND_ENTITY(ped): the title's call sites pass the entity's two
     /// cells the game's scripts, `v_00828C_0`).
     fn ground_loaded(&mut self) -> bool {
+        if !self.teleport_wait {
+            return true;
+        }
         let Some(ped) = self.ped() else { return true };
         self.n.call("HAS_COLLISION_LOADED_AROUND_ENTITY", &[ped[0], ped[1]]).is_none_or(|r| r[0] & 0xFF != 0)
     }
 
     /// FREEZE_ENTITY_POSITION(ped, on): as the title's scripts call it (entity, 1).
     fn hold_local(&mut self, on: bool) {
+        if !self.teleport_wait {
+            return;
+        }
         let Some(ped) = self.ped() else { return };
         self.n.call("FREEZE_ENTITY_POSITION", &[ped[0], ped[1], u64::from(on)]);
     }

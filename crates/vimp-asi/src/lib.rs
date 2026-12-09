@@ -414,6 +414,9 @@ fn run() {
     larp.aim_pose = ini.flag("aim_pose");
     larp.jack_guard = ini.get("jack_guard").is_empty() || ini.flag("jack_guard");
     larp.npc_scare = ini.get("npc_scare").is_empty() || ini.flag("npc_scare");
+    larp.health_guard = ini.get("health_guard").is_empty() || ini.flag("health_guard");
+    larp.teleport_wait = ini.get("teleport_wait").is_empty() || ini.flag("teleport_wait");
+    larp.npc_down = ini.get("npc_down").is_empty() || ini.flag("npc_down");
     match pads::Pads::parse(ini.get("pad")) {
         Some(p) => ffi::log(&format!("vimp: {}", pads::install(p))),
         None => ffi::log(&format!("vimp: pad = {:?}: not all, none or 1-4; every controller works", ini.get("pad"))),

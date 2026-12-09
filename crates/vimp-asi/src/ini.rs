@@ -58,6 +58,15 @@ jack_guard = 1
 ; Pedestrians near another player's gunfire run from it, as from yours (0: off; not yet seen
 ; working here).
 npc_scare = 1
+; A far ped's health is left alone when the game has no health part for it (a crash otherwise; 0:
+; off; not yet seen working here: if hits on people stop landing, set 0 and say so).
+health_guard = 1
+; /tp and /summon across the map hold you where you land until the ground has loaded (0: off;
+; not yet seen working here).
+teleport_wait = 1
+; Shared people knocked over or lying wounded go down on the other screens too (0: off; not yet
+; seen working here).
+npc_down = 1
 ; Two games on one PC (tools\two-games.ps1 sets it): the controllers this game reads. Empty or
 ; all: every pad; none: mouse and keyboard only; 1..4: only that controller.
 pad =

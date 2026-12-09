@@ -381,7 +381,13 @@ impl Game for StubGame {
             rot: e.rot,
             vel: e.vel,
             health: e.health.clamp(0, 65535) as u16,
-            flags: if e.health <= 0 { vimp_proto::entity_flags::DEAD } else { 0 },
+            flags: if e.health <= 0 {
+                vimp_proto::entity_flags::DEAD
+            } else if e.down && e.kind == EntityKind::Ped {
+                vimp_proto::entity_flags::DOWN
+            } else {
+                0
+            },
             vehicle: 0,
             seat: 0,
             ang_vel: [0.0; 3],

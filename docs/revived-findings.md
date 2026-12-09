@@ -433,17 +433,17 @@ left to check.
 | A79 | Shooter-decides damage | taken (R1) |
 | A80 | Ambient world sync (traffic, NPCs) | equal: vimp's shared population (`shared_population = 1`): the host's peds and traffic near players, the followers' own cleared, area hosts (T9) |
 | A81 | A car's velocity from the real client | equal: vimp sends a car's physics velocity (and spin, steering and pedals) from the real client |
-| A84 | Clean leave when the game closes | taken (T11) |
+| A84 | Clean leave when the game closes | taken (T11, unconfirmed: their game did not exit on a window close, so `DllMain` may not run on every exit path) |
 | A85 | UI pass: tags, session bar, map blips | blips and the player list equal (`friend_blips`, the compass); a session bar equal (the compass and the menu's player count); tags not possible yet (R5); their icon pack is theirs, n/a |
 | A86, B102 | Car colours; car paint is fitted items | taken (round one, 3) |
-| A87 | World tick on every frame | equal: vimp's script runs once every game frame on Script Hook VI's script fiber (`wait(0)`), never on a worker thread |
+| A87 | World tick on every frame | depends on Larp, to verify in game: vimp's script runs on Script Hook VI's script fiber and waits 0 (as often as the host runs scripts), never on a worker thread; an earlier Larp ran plugins about 5 times a second (the `vehicle_motion` note in vimp-asi), and the tick times in the net report show the real rate |
 | A89 | Death announcer (kill feed) | taken (T3) |
 | A91 | Find an aim task for bodies | taken with A105 (T8): no aim-at-coord task in this build; the go-to-while-aiming task stands in |
 | A92 | Grey areas: native handlers read in the exe | equal: the native handlers that matter to vimp are noted at each call (argument layouts from the title's own call sites); their density finding agrees with vimp's per-frame density calls plus cleanup |
 | A93 | Two games on one PC; viewer tests | two games taken (T6); their scripted viewer jobs (a runner moving the camera and taking screenshots) are their test rig, n/a |
 | A94, A95 | A world car the other game lacks (a car made inside another) | taken (T2); vimp already used a same-model car on the spot (twins, 5 m) |
 | A96 | A standing player's changes reach the others late | equal: vimp reads the local player every frame whatever the camera does and sends its state on a fixed schedule (20 a second), standing or not; their cause (no state while the idle camera runs) is not in vimp |
-| A97 | Two-game list of small faults | equal: a copy whose player got out is taken out and stays out (seated only while the state says a car); off while aiming standing is T1; held items are given as the real item, never a stand-in pistol (binoculars stay binoculars); a car copy on the local player is A94/A95 (T2) |
+| A97 | Two-game list of small faults | equal: a copy whose player got out is taken out and stays out (seated only while the state says a car); off while aiming standing is T1; held items are given as the item's own hash, never a stand-in pistol (binoculars not checked in game); a car copy on the local player is A94/A95 (T2) |
 | A98 | Gun type (two hashes per held item) | equal (round one, 5b) |
 | A99 | On-foot desync: wandering bodies | taken, the two rules vimp lacked (T1); the rest equal: vimp already places a copy more than `ped_snap` (3 m) off, or stuck for 2 s, or at another height |
 | A100 | Time of day from the server's clock | equal: the clock and weather come from one authority (`sv_worldSync host|server|off`), and each game is set to it |
@@ -460,9 +460,9 @@ left to check.
 | A108 | Bodies don't play the firing animation | open on both: shots are bullets between two points (sound, tracer, impact) and the copy shows no muzzle flash; their force-fire task and shoot-at-coordinate command did not fire either |
 | A108, B111 | Ambient ped outfits | taken (R3) |
 | A109, A119, A127, A128 | README, public copy, branding | n/a |
-| A110, B120 | An NPC's death on every screen | kills equal: a follower's hit on an NPC copy reaches the host as damage (R1) and the death comes back to everyone in the NPC's state (DEAD); knock-downs open (T13) |
+| A110, B120 | An NPC's death on every screen | kills equal: a follower's hit on an NPC copy reaches the host as damage (R1) and the death comes back to everyone in the NPC's state (DEAD); knock-downs taken one way (T17: down in the owner's game is down everywhere); a knock-down made on a follower's screen still needs a message of its own |
 | A111 | Players thrown about near others' cars | jack guard taken (T12, unconfirmed); the rest equal: cars vimp makes get the title's post-create (round one, 1), a car at rest where its owner's stands is left alone (no forced velocity), and traffic copies are the host's own cars |
-| A112 | NPC reader (tasks, scenario, item, pace, group, downed); activity on the wire | the crash guards taken (T13: all three); pace equal (an NPC copy is placed at its original's position and velocity every frame, not walked by a task at a set speed); scenario, item in hand, talking and down state open (T13: why) |
+| A112 | NPC reader (tasks, scenario, item, pace, group, downed); activity on the wire | the crash guards taken (T13: all three); pace equal (an NPC copy follows its original's position and velocity); down taken (T17, unconfirmed); scenario, item in hand and talking not done this round (T13) |
 | A113 | Weather sync | equal: weather comes with the clock from the world-sync authority, with its transition |
 | A114 | Vehicle condition | equal: a car's details carry doors open and broken, windows, burst tyres, body, engine and petrol health, lock, siren, lights, colours, mods, plate, livery, looks and fitted items; health is copied as the game gives it (their 0-1 scale bug cannot happen) |
 | A115 | NPC outfit as one asset | taken (R3) |
@@ -494,7 +494,7 @@ left to check.
 | B121 | Server keyed by (kind, key) | equal: the server allocates net ids itself; a game's reference is 16 bytes and names one entity for its life, so (kind, key) collisions cannot happen |
 | A-2 | Ambient road toggle; compact chat; wanted-level natives | compact chat equal (vimp's chat, with joins, leaves and deaths, T3); wanted-level natives equal (R2: read, raised and cleared, the maximum given back on leaving); the road population toggle (DISABLE_AMBIENT_ROAD_POPULATION) not taken: their measurement was inconclusive (moving traffic 0-7 while off), and vimp's per-frame density calls plus cleanup do the job; it is the next thing to try if a follower still sees its own traffic |
 | (none) | People held at gunpoint | open: they read the intimidated (366) and cower (130) tasks from the ped's task list in memory, which vimp does not read (T13); copies would then get the intimidated task towards the nearest player |
-| (none) | Shot down stays down, killed stays dead | killed stays dead equal (a copy dies when its original does and is left where it fell); a wounded ped staying down open (the down state is not on the wire, T13) |
+| (none) | Shot down stays down, killed stays dead | killed stays dead equal (a copy dies when its original does and is left where it fell); a wounded or knocked-over ped staying down taken (T17, unconfirmed) |
 | (none) | Clothing changes on players; a gun put away | equal: a look change is sent on change (relayed at most every 250 ms) and put on the copy; a gun put away is put away (SET_CURRENT_PED_WEAPON to unarmed) |
 | (none) | Pedestrians flee a joiner's gunshots | taken (T15, unconfirmed); their second rule (people in front of a gun pointed their way) not taken |
 | (none) | Teleport menu with named places | waiting for the ground taken (T16); teleport to a player equal (`/tp`, `/summon` with consent, the menu's "Teleport to the nearest friend"); named places not taken (their list is a file each tester supplies, none ships) |
@@ -793,6 +793,8 @@ it (twice, non-blocking, nothing else under the loader lock) when the game's pro
 **Tests.** `a_parting_says_goodbye_after_the_host_is_gone` (vimp-net): the client host is never run
 again, only the parting is sent, and the server sees "game closed".
 
+**Unconfirmed.** Their A84 run found the game did not exit when its window was asked to close, so their goodbye never ran there. Exit paths to try: the game's own quit from its menu, Alt+F4, the window's X.
+
 **In game.** Two players; one quits the game from its own menu (or the window's X): on the other
 screen their copy goes at once, with "left" in chat, not 10 s later. Killing the game in Task
 Manager still takes the 10 s.
@@ -840,7 +842,9 @@ RVA 0x5049640 (read in the exe: it takes the type from the id's bits 17-21, as t
 CPed::SetHealth at 0x191D9B0 and its fallback at 0x1A61C00 both call it, and the fallback uses a
 null answer). `set_health` and `apply_damage` leave a ped without it alone (logged at the 1st, 2nd,
 4th ... time), and `ped_down` (TASK_KNOCKED_OUT) needs the task part. The lookup's first 16 bytes
-are checked first, as for the others, so another build falls back to calling as before.
+are checked first, as for the others, so another build falls back to calling as before. This lookup
+is the least proven of the parts (a generic one by type, not a ped-only one): `health_guard = 0` in
+vimp.ini turns it off, and it is unconfirmed until seen in game.
 
 **Not done (open).** Their reader goes further: the ped's task list read from memory (the summary at
 +0x350 of the task part), its scenario type, pace, the item in its hand, talking, being down, all
@@ -848,14 +852,16 @@ sent in spare fields and mimicked on copies (walk at the original's pace, the sc
 place, down when it is down). In vimp an NPC copy is placed where its original is every frame, so
 the pace already matches; the rest is open: the task-list offsets are not checked for vimp here,
 their scenario mimic started 3 scenarios in 110 s, and a knock-down made on a follower's screen
-needs a message of its own (theirs is `AmbientKill` with a "how"). Reading "down" on far peds
-needs the same kind of part check first.
+needs a message of its own (theirs is `AmbientKill` with a "how"). The scenario and pace reads
+exist as named natives in this build (IS_PED_ACTIVE_IN_SCENARIO, GET_PED_DESIRED_MOVE_BLEND_RATIO,
+GET_IS_TASK_ACTIVE), so this is work not done this round, not a wall. "Down" is done (T17).
 
 **Tests.** None offline (a game memory call); the workspace tests pass with it in.
 
 **In game.** Shared population on, two players far apart on a busy road: shoot NPCs near the edge
 of the shared area from the follower's game. No crash; the log may say "a far ped has no health
-part" a few times.
+part" a few times, but rarely. Near hits (on players and on NPCs close by) must still land: if they
+stop, set `health_guard = 0` and report it.
 
 ## T14. A rate limit on wanted levels and the other co-op messages (their server pacing)
 
@@ -894,8 +900,9 @@ player points their way.
 
 **What we did.** When another player's shot is replayed, at most once a second for each shooter,
 this game's own pedestrians on foot within 30 m of the copy's muzzle are given TASK_FLEE_PED away
-from the copy (`LarpGame::scare_peds`: listed as population is, so never a copy or a player; up to
-12; each at most once in 15 s; the task part checked first, as for every task we give). It runs in
+from the copy (`LarpGame::scare_peds`: found with GET_CLOSEST_PED at the shot and at 8 points on rings of 10
+and 20 m, as population sampling finds peds, so never a copy or a player and never a listing of
+every ped; up to 12; each at most once in 15 s; the task part checked first, as for every task we give). It runs in
 every game, so with shared population the host's people run and the followers see their copies
 do so, and without it each game's own people run. The call is as theirs on this build, not yet seen
 in vimp: `npc_scare = 0` in vimp.ini turns it off. The pointed-gun rule is not taken (a cone test on
@@ -916,14 +923,37 @@ load and land on its ground, instead of dropping the player through a world not 
 **What vimp had.** `/tp`, `/summon` (with the other player's consent) and scripts' teleports, all
 straight to the spot: far away, the ground there may not be loaded yet.
 
-**What we did** (`Client::teleport`): a teleport of more than 150 m holds the player where it lands
+**What we did** (`Client::teleport`, for `/tp` and `/summon`; a script's own teleport is left as
+it asked, so a freeze it set is never undone): a teleport of more than 150 m holds the player where it lands
 (FREEZE_ENTITY_POSITION, called as the title's scripts call it) until the game says the collision
 around it is loaded (HAS_COLLISION_LOADED_AROUND_ENTITY, the entity's two cells as at the title's
-call sites), at most 10 s, then lets go; the log says how long it took. Named places are not taken:
+call sites), at most 10 s, then lets go; the log says how long it took. Leaving the session lets go at once. Not yet seen in
+game: `teleport_wait = 0` in vimp.ini turns it off. Named places are not taken:
 their list is a file each tester points at, and none ships with ReVIved.
 
 **Tests.** `coop_quick_chat_teleport_and_summon` (loopback) now has Bob, summoned 450 m away with the
-ground not loaded, held there until it is.
+ground not loaded, held there until it is, and let go when he leaves while held.
 
 **In game.** `/tp` to a friend across the map: you stand still for a moment where you land, then
 walk normally ("teleport landed after N s" in the log), never falling through the street.
+
+## T17. A pedestrian knocked down is down on every screen (their A112 "down")
+
+**What they found.** [ReVIved-MP](https://github.com/DerpyLeader/ReVIved-MP), A112 and 0.0.72: a
+pedestrian knocked over or shot and lying wounded got up and walked off on the other screens; they
+send "down" with each ped and put copies down with the knocked-out task ("shot down stays down").
+
+**What vimp had.** An NPC copy followed its original's position and died with it, but a living
+original lying on the ground was walked to on the other screens by a standing copy.
+
+**What we did.** `entity_flags::DOWN` (a spare bit of the state's flags: no protocol change): a ped
+of ours that is ragdolling (IS_PED_RAGDOLL, as the title's scripts call it; asked only of a ped
+with its task part, so never of a far, simplified one) is sent as down. A copy whose original is
+down is knocked down (`ped_down`: TASK_KNOCKED_OUT, already guarded) and not walked meanwhile;
+it gets up when the original does. Not yet seen in game: `npc_down = 0` in vimp.ini turns the
+sending off.
+
+**Tests.** `a_knocked_down_npc_is_down_on_every_screen` (loopback).
+
+**In game.** Shared population on: knock a pedestrian over with a car or a punch on the host's
+screen; the other player sees it go down and get up at the same time.

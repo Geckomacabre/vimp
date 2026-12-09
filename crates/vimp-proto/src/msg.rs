@@ -57,6 +57,8 @@ pub mod flags {
 pub mod entity_flags {
     /// Dead (a ped) or destroyed (a vehicle) in its owner's game.
     pub const DEAD: u8 = 1;
+    /// A ped that is down (knocked over, ragdolling) in its owner's game: its copies go down too.
+    pub const DOWN: u8 = 2;
 }
 
 /// [`ClientMsg::EntityCombat`] flags.

@@ -1686,6 +1686,15 @@ fn coop_quick_chat_teleport_and_summon() {
     rig.until("Ann hears Bob accepted", |r| hud_has(r, a, "Bob accepted"));
     rig.clients[b].0.chat("/accept");
     assert_eq!(rig.g(b).teleports.len(), 1, "a summon is used once");
+    // Held for the ground and the session ends: let go, never left frozen in story mode.
+    rig.g(a).walk([900.0, 900.0, 30.0], 0.0, [0.0; 3]);
+    rig.run_for(300);
+    rig.g(b).ground_missing = true;
+    rig.clients[b].0.chat("/tp ann");
+    rig.run_for(100);
+    assert!(rig.g(b).held, "held after a long /tp");
+    rig.clients[b].0.disconnect("bye");
+    assert!(!rig.g(b).held, "let go on leaving");
 }
 
 /// `share_props`: a prop Ann has (a trainer's spawn) is found among the game's objects and
@@ -1991,4 +2000,30 @@ fn another_players_gunfire_sends_pedestrians_running() {
     assert!(scared.contains(&(c, near)), "the one near runs from Ann's copy: {scared:?}");
     assert!(!scared.iter().any(|(_, p)| *p == far || *p == driver), "{scared:?}");
     assert_eq!(scared.len(), 1, "once for a burst, not a shot: {scared:?}");
+}
+
+/// Ann's shared pedestrian is knocked down: Bob's copy goes down too and is not walked meanwhile;
+/// it gets up when the original does (their A112 "down", "shot down stays down").
+#[test]
+fn a_knocked_down_npc_is_down_on_every_screen() {
+    const PED: u64 = 0x1112;
+    let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
+    let a = rig.add_sharing("Ann", [100.0, 200.0, 30.0]);
+    rig.until("Ann joined", |r| r.c(a).phase == Phase::Ready);
+    let b = rig.add_sharing("Bob", [150.0, 200.0, 30.0]);
+    rig.until("Bob joined", |r| r.c(b).phase == Phase::Ready);
+    let ped = rig.g(a).make_ambient(EntityKind::Ped, PED, [140.0, 200.0, 30.0]);
+    let clone = |r: &Rig| r.g(b).entities.iter().find(|(_, e)| e.model == PED && !e.ambient).map(|(k, _)| *k);
+    rig.until("Bob has the copy", |r| clone(r).is_some());
+    let c = clone(&rig).unwrap();
+    assert!(!rig.g(b).entities[&c].down);
+    rig.g(a).entities.get_mut(&ped).unwrap().down = true;
+    rig.until("the copy goes down", |r| r.g(b).entities[&c].down);
+    let lying = rig.g(b).entities[&c].pos;
+    rig.g(a).entities.get_mut(&ped).unwrap().pos = [141.0, 200.0, 30.0];
+    rig.run_for(300);
+    assert_eq!(rig.g(b).entities[&c].pos, lying, "not walked while down");
+    assert_eq!(rig.g(b).entities[&c].downs, 1, "knocked down once");
+    rig.g(a).entities.get_mut(&ped).unwrap().down = false;
+    rig.until("up again with the original", |r| !r.g(b).entities[&c].down);
 }

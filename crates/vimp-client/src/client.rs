@@ -309,6 +309,8 @@ struct NetEnt {
     guarded: bool,
     /// A placed replica vehicle left alone because it stands where its owner's does.
     resting: bool,
+    /// A ped replica knocked down here because its original is down ([`entity_flags::DOWN`]).
+    down: bool,
     /// A blended replica vehicle: its blender ([`motion::LinBlend`]) and the velocity set on it last tick.
     lin: motion::LinBlend,
     last_set_vel: Option<[f32; 3]>,
@@ -745,6 +747,10 @@ impl Client {
     }
 
     fn teardown(&mut self) {
+        if self.landing.take().is_some() {
+            // Never left held in story mode by a teleport still waiting for the ground.
+            self.game.borrow_mut().hold_local(false);
+        }
         if self.phase == Phase::Ready {
             self.scripts.stop_all(&self.world);
         }
@@ -1165,7 +1171,7 @@ impl Client {
     }
 
     /// `/tp [player]`: next to them (the nearest other player when none is named).
-    /// Moves the local player; a long way (more than [`LONG_TELEPORT_M`]) and it is held there until
+    /// `/tp` and `/summon` move the local player; a long way (more than [`LONG_TELEPORT_M`]) and it is held there until
     /// the game has loaded the ground around it, so it does not fall through the unloaded world
     /// (at most [`LANDING_MS`], then let go anyway).
     fn teleport(&mut self, pos: [f32; 3], heading: f32) {
@@ -1504,6 +1510,7 @@ impl Client {
                         next_detail_ms: 0,
                         guarded: false,
                         resting: false,
+                        down: false,
                         lin: motion::LinBlend::default(),
                         last_set_vel: None,
                         kept_avg: 1.0,
@@ -2091,7 +2098,8 @@ impl Client {
         let reqs = std::mem::take(&mut self.world.borrow_mut().requests);
         for r in reqs {
             match r {
-                ScriptRequest::Teleport { pos, heading } => self.teleport(pos, heading),
+                // A script's own teleport, as it asked: a hold here would undo a freeze it set itself.
+                ScriptRequest::Teleport { pos, heading } => self.game.borrow_mut().teleport_local(pos, heading),
                 ScriptRequest::Disconnect => self.disconnect("script"),
                 ScriptRequest::Create { kind, model, pos, heading, local_id, networked } => {
                     // Spawned here first; registered when it exists (see net_entities).
@@ -2903,6 +2911,17 @@ impl Client {
                         }
                         let Some(e) = self.ents.get_mut(&id) else { continue };
                         if e.seated.is_some() || want.is_some() {
+                            continue;
+                        }
+                        // Down where its original is down (knocked over, shot and lying there):
+                        // not walked meanwhile; up again when it gets up (ReVIved-MP's A112).
+                        let down = target.has(entity_flags::DOWN);
+                        if down != e.down {
+                            g.ped_down(entity, down);
+                            e.down = down;
+                        }
+                        if down {
+                            e.placed = true;
                             continue;
                         }
                         let ps = PlayerState { time_ms: target.time_ms, pos: target.pos, heading: target.rot[2], vel: target.vel, ..Default::default() };
