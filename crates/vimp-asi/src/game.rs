@@ -152,7 +152,7 @@ const POINT_HOLD_PHASE: f32 = 0.4;
 const POINT_CHECK: std::time::Duration = std::time::Duration::from_millis(250);
 const POINT_LOAD_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
 /// Most weapon gives running at once (each pins a task; Larp holds few pins).
-const GIVES_AT_ONCE: usize = 4;
+const GIVES_AT_ONCE: usize = 1; // 4 at once: only the first of a loadout stuck, every time (2026-12-09)
 
 /// What asking for a weapon give did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1804,6 +1804,11 @@ impl Game for LarpGame {
         if put_away || self.give_weapon(ped, w) == Give::Had {
             self.n.call("SET_CURRENT_PED_WEAPON", &[ped[0], ped[1], u64::from(w), 1, 0, 0, 0, 4]);
         }
+        // SET_CURRENT_PED_WEAPON(unarmed) alone left the gun in a copy's hand after its player
+        // holstered (2026-12-09): hide the held weapon too, and show it again when one is drawn.
+        // SET_PED_CURRENT_WEAPON_VISIBLE(ped, visible, deselect, 1, 1).
+        self.n.call("SET_PED_CURRENT_WEAPON_VISIBLE", &[ped[0], ped[1], u64::from(!put_away), u64::from(put_away), 1, 1]);
+        ffi::log(&format!("vimp: weapons: a player's copy {} {w:#010x}", if put_away { "puts away to" } else { "draws" }));
     }
 
     /// The pointing gesture ([`point_clip`]), upper body only, the arm turned to `at` by IK
