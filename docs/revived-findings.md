@@ -199,9 +199,10 @@ not drop by half of it is set by hand. B123: hits and deaths get separate rate b
 server, so a burst of hits never drops a death.
 
 **What vimp had.** Shooter-decides already (FiveM's model), but a drop counted only when the game's
-damage record (HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY) named our ped or car. That record does not name
-the driver of a car that hits someone, which is the 🐞 "damage from cars doesn't show on the others'
-copies" (seen 2026-12-08). The owner applied reported damage with APPLY_DAMAGE_TO_PED only.
+damage record (HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY) named our ped or car. Our guess for the 🐞
+"damage from cars doesn't show on the others' copies" (seen 2026-12-08) is that the record does
+not name the driver, or the car, when a car hits someone; that was not checked in the game, so the
+first car hits are logged (below) to confirm it. The owner applied reported damage with APPLY_DAMAGE_TO_PED only.
 
 **What we did.**
 - `vimp-client/src/combat.rs`: a `Blame` record of what the local player did lately: when it last
@@ -210,7 +211,9 @@ copies" (seen 2026-12-08). The owner applied reported damage with APPLY_DAMAGE_T
   2 m/s or more over the last second. A copy's health drop is ours when the damage record says so,
   when we fired in the last 1.5 s, or when our car passed within 6 m of it in the last second (our
   own rule for rams and run-overs; they have no car finding). Damage is summed per copy over
-  200 ms and sent once; a sum mostly from a ram goes with weapon 0. The copy's health is put back
+  200 ms and sent once; a sum mostly from a ram goes with weapon 0. The first 8 ram reports are
+  logged ("vimp: ram: ..." with the damage and whether the damage record named us too), so one
+  test session shows whether the record was the gap. The copy's health is put back
   either way while it and its owner live.
 - `vimp-asi/src/hitcheck.rs` and `apply_damage` in `game.rs`: a reported weapon hit on a ped we own
   (not the local player) becomes a bullet with that damage, from one metre on the attacker copy's
@@ -256,7 +259,7 @@ game the host of an area and streams its peds to the followers, but nothing abou
 **What we did** (`vimp-client/src/police.rs`, on with shared population, `police_sync = 1`):
 - **Armed peds.** The population host looks at the peds it owns four times a second (`Game::
   ped_combat`: the weapon in hand, the combat target, police or not, the rounds left). An armed
-  one is reported as a new message, `EntityCombat` (protocol 13): weapon, the player it fights,
+  one is reported as a new message, `EntityCombat` (protocol 13 on its own commit, 14 with R3): weapon, the player it fights,
   police and fighting flags, a wrapping shot count from its rounds going down (a drop over 8 is a
   reload or refill). Sent on change (at most every 120 ms) and every 3 s; "no weapon" when it puts
   the gun away, dies or goes. The server relays it only from the entity's owner, at most 40 a
@@ -332,18 +335,18 @@ protocol fuzz with the new message. The guard and the capture on NPCs need the g
 the same clothes, hair and body as on the host's. Watch the host's log for "reading an NPC's
 outfit stopped the game" after a crash, and for "the game did not take" lines on the follower.
 
-## R4. Tooling: F4 capture and Send-Logs
+## R4. Tooling: capture key (F9) and Send-Logs
 
 **What they had.** [ReVIved-MP](https://github.com/DerpyLeader/ReVIved-MP): in a hand-played
 two-game run the tester presses F4 when something looks wrong, and both players' state and what the
 six nearest NPCs (and their copies on the other game) do are recorded, with a screenshot of both
 screens; `Send-Logs.cmd` in their kit zips what the game logged, and their crash reports of
 2026-12-08 were written from such ZIPs. The idea only; nothing of theirs was used. Ours records one
-game's view per press (each player presses F4 in their own game; both files go in the reports) and
+game's view per press (each player presses F9 in their own game; both files go in the reports) and
 takes no screenshot.
 
 **What we did.**
-- **F4 capture** (`vimp-client/src/capture.rs`, `Client::capture`; `capture_key = F4` in vimp.ini,
+- **Capture key, F9** (`vimp-client/src/capture.rs`, `Client::capture`; `capture_key = F9` in vimp.ini,
   empty turns it off). One text file, `vimp-capture-YYYYMMDD-HHMMSS.txt` (UTC), in the pack's
   `home\logs` (else `vimp-captures` beside vimp.ini): protocol, our id, phase and population role,
   everyone's wanted level; each player as their game last sent them (position, heading, velocity,
@@ -361,14 +364,19 @@ takes no screenshot.
   left out (memory cannot be cleaned). It sends nothing: the player looks inside and passes it on.
 
 **Tests.** `capture::tests` (file names by date, leap day included; the text), the loopback test
-`f4_captures_both_players_and_the_nearest_npcs` (F4 at Ann's with Bob and a shared NPC: one file,
+`the_capture_key_saves_both_players_and_the_nearest_npcs` (F9 at Ann's with Bob and a shared NPC: one file,
 both players, Bob's copy, the NPC as ours; a second press within a second makes none),
-`ini::tests` (the key: F4 by default, empty off). `send-logs.ps1 -SelfTest` checks the redaction
-on 13 lines (addresses, clock times kept, codes, secrets, paths, hex and version numbers kept); it
-was also run on a made-up pack folder here.
+`ini::tests` (the key: F9 by default, empty off). `send-logs.ps1 -SelfTest` checks the redaction
+on 20 lines (addresses, clock times kept, codes, secrets, paths, hex and version numbers kept); it
+was also run on a made-up pack folder and on three real play logs copied out of a test install:
+the only dotted quads left were 127.0.0.1, and no user or computer name was left. Paths outside the
+pack (a developer's own folders) are kept, as are paths inside `<pack>`.
 
-**In game.** Press F4 while connected: the chat line names the file and it is in `home\logs`.
-Check F4 does nothing else in the game or in VI Menu. Run Send-Logs from the pack folder and look
+**Why F9, not F4.** Their key is F4, but the pack's Script Hook VI .NET opens its console on F4;
+VI Menu has F5, vimp's menu F7 and the emulator F8 and F10. `capture_key` changes it.
+
+**In game.** Press F9 while connected: the chat line names the file and it is in `home\logs`.
+Check F9 does nothing else in the game or in VI Menu. Run Send-Logs from the pack folder and look
 inside the ZIP.
 
 ## R5. Looked at, not built: name tags in the game's UI, robbery object state

@@ -2118,6 +2118,9 @@ impl Client {
                         let out = r.health.update(&mut *g, &cc, entity, &blame, i32::from(target.health), dead, now_ms);
                         if let Some(a) = out.damage {
                             let weapon = if out.cause == combat::Cause::Car { 0 } else { my_weapon };
+                            if let Some(line) = combat::log_ram(&format!("player {id}'s copy"), &out) {
+                                g.log(&line);
+                            }
                             damage.push(ClientMsg::Damage { victim: Victim::Player(id), amount: a, weapon });
                         }
                         if out.respawn {
@@ -2381,6 +2384,9 @@ impl Client {
         if self.last_capture_ms.is_some_and(|t| now_ms.saturating_sub(t) < crate::capture::MIN_GAP_MS) {
             return Err("one a second".into());
         }
+        if self.phase != Phase::Ready {
+            return Err("not in a session".into());
+        }
         let Some(dir) = self.cfg.capture_dir.clone() else { return Err("no folder for it".into()) };
         self.last_capture_ms = Some(now_ms);
         let c = self.capture_now(now_ms);
@@ -2409,7 +2415,16 @@ impl Client {
             now_ms,
             me,
             protocol: vimp_proto::PROTOCOL_VERSION,
-            phase: format!("{:?}", self.phase),
+            // The variant only: a room code or an address can ride in the others.
+            phase: match self.phase {
+                Phase::Idle => "idle",
+                Phase::LookingUp { .. } => "looking up a room",
+                Phase::Connecting => "connecting",
+                Phase::Downloading => "downloading",
+                Phase::Ready => "ready",
+                Phase::Failed(_) => "failed",
+            }
+            .into(),
             role: format!("{:?}", self.role),
             ..Default::default()
         };
@@ -2714,6 +2729,9 @@ impl Client {
                         let out = e.health.update(&mut *g, &cc, entity, &blame, i32::from(target.health), target.has(entity_flags::DEAD), now_ms);
                         if let Some(a) = out.damage {
                             let weapon = if out.cause == combat::Cause::Car { 0 } else { my_weapon };
+                            if let Some(line) = combat::log_ram(&format!("entity {id}"), &out) {
+                                g.log(&line);
+                            }
                             damage.push(ClientMsg::Damage { victim: Victim::Entity(id), amount: a, weapon });
                         }
                         if out.respawn && my_vehicle != Some(entity) {

@@ -115,10 +115,11 @@ fn base() -> Option<usize> {
     })
 }
 
-/// The outfit an NPC was dressed from: its first reference (its body and base clothes; ReVIved-MP's
-/// A115). Its copies are dressed from it alone, the way the game dresses a new ped.
+/// The outfit an NPC was dressed from: its first body reference (kind 4: its body and base
+/// clothes; ReVIved-MP's A115). Its copies are dressed from it alone, the way the game dresses a new
+/// ped. A ped with no body reference (only a bag, or none) gives none: its copy keeps its own look.
 pub fn worn_from(refs: &[AssetRef]) -> Option<AssetRef> {
-    refs.first().copied()
+    refs.iter().copied().find(|r| r[2] & 0xF == 4)
 }
 
 /// The asset references of what `ped` wears (None: not readable now). The caller has checked the
@@ -328,7 +329,9 @@ mod tests {
         assert_eq!(carried(&[bag, body]), Some(bag), "a body after it is skipped");
         assert_eq!(carried(&[body]), None, "an NPC model's own body is no bag");
         assert_eq!(carried(&[]), None);
-        assert_eq!(worn_from(&[body, bag]), Some(body), "an NPC is dressed from its first");
+        assert_eq!(worn_from(&[body, bag]), Some(body), "an NPC is dressed from its first body");
+        assert_eq!(worn_from(&[bag, body]), Some(body), "a bag first is passed over");
+        assert_eq!(worn_from(&[bag]), None, "a bag alone dresses nothing");
         assert_eq!(worn_from(&[]), None);
     }
 

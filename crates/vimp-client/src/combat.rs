@@ -79,6 +79,19 @@ pub enum Cause {
     Car,
 }
 
+/// Car hits logged so far ([`log_ram`]).
+static RAMS_LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// A log line for the first 8 damage reports a car made, with whether the game's damage record
+/// named us too (if it never does, the record was why car damage didn't reach the others).
+pub fn log_ram(victim: &str, out: &Outcome) -> Option<String> {
+    if out.cause != Cause::Car || RAMS_LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 8 {
+        return None;
+    }
+    let d = out.damage?;
+    Some(format!("vimp: ram: {d} damage to {victim} (damage record named us: {})", if out.recorded { "yes" } else { "no" }))
+}
+
 /// What became of a replica this frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Outcome {
@@ -86,6 +99,8 @@ pub struct Outcome {
     pub damage: Option<u16>,
     /// What did most of it.
     pub cause: Cause,
+    /// The game's damage record named our ped or car for some of it.
+    pub recorded: bool,
     /// Remake it (dead here, alive at its owner's).
     pub respawn: bool,
 }
@@ -150,6 +165,7 @@ pub struct HealthTrack {
     owed: u32,
     owed_since: Option<u64>,
     owed_by_car: u32,
+    owed_recorded: bool,
 }
 
 impl HealthTrack {
@@ -176,11 +192,12 @@ impl HealthTrack {
                 if rammed && !me.shot_lately(now_ms) {
                     self.owed_by_car = self.owed_by_car.saturating_add(d);
                 }
+                self.owed_recorded |= by_ped || by_car;
                 self.owed_since.get_or_insert(now_ms);
             }
             g.clear_damage(e);
             // Put back while it lives here and there: its owner's health comes in the stream.
-            if h > 0 && !owner_dead {
+            if !owner_dead && !g.is_dead(e) {
                 g.set_health(e, exp, [0, 0]);
                 here = Some(exp);
             }
@@ -190,8 +207,10 @@ impl HealthTrack {
         {
             out.damage = Some(self.owed.clamp(1, u32::from(u16::MAX)) as u16);
             out.cause = if self.owed_by_car * 2 > self.owed { Cause::Car } else { Cause::Weapon };
+            out.recorded = self.owed_recorded;
             self.owed = 0;
             self.owed_by_car = 0;
+            self.owed_recorded = false;
             self.owed_since = None;
         }
         self.expected = here;
@@ -320,7 +339,8 @@ mod tests {
         g.hurt(rep, 120, [0, 0]);
         t.update(&mut g, &cfg, rep, &me, 200, false, 1300);
         let out = t.update(&mut g, &cfg, rep, &me, 200, false, 1300 + HIT_SUM_MS);
-        assert_eq!((out.damage, out.cause), (Some(120), Cause::Car));
+        assert_eq!((out.damage, out.cause, out.recorded), (Some(120), Cause::Car, false));
+        assert_eq!(log_ram("entity 5", &out).as_deref(), Some("vimp: ram: 120 damage to entity 5 (damage record named us: no)"));
         // Too slow (parked beside it): no trail, not ours.
         let mut parked = Blame { ped: me.ped, ..Blame::default() };
         parked.note(5000, me.ped, Some(car), false, Some(([19.0, 0.0, 0.0], 0.5)));

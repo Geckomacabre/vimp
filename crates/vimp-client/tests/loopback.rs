@@ -902,29 +902,33 @@ fn npc_copies_wear_their_originals_outfit() {
     rig.until("Cara's copy is dressed too", |r| r.c(c).phase == Phase::Ready && clone(r, c).is_some_and(|x| r.g(c).entities[&x].dressed_from == vec![OUTFIT]));
 }
 
-/// F4 writes a capture: both players (sent and as shown here) and the nearest entities, in the
+/// The capture key (F9) writes a capture: both players (sent and as shown here) and the nearest entities, in the
 /// capture folder; a second press within a second makes none.
 #[test]
-fn f4_captures_both_players_and_the_nearest_npcs() {
+fn the_capture_key_saves_both_players_and_the_nearest_npcs() {
     const PED: u64 = 0x1111;
     let dir = std::env::temp_dir().join(format!("vimp-capture-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
     let population = vimp_client::PopulationConfig { enabled: true, ..Default::default() };
     let a = rig.add_with(ClientConfig { name: "Ann".into(), population, capture_dir: Some(dir.clone()), ..Default::default() }, [100.0, 200.0, 30.0]);
+    assert!(rig.clients[a].0.capture().is_err(), "not in a session yet: nothing written");
+    assert!(!dir.exists());
     rig.until("Ann joined", |r| r.c(a).phase == Phase::Ready);
     let b = rig.add_sharing("Bob", [150.0, 200.0, 30.0]);
     rig.until("Bob joined", |r| r.c(b).phase == Phase::Ready);
     rig.g(a).make_ambient(EntityKind::Ped, PED, [140.0, 200.0, 30.0]);
     rig.until("Ann has Bob's ped and shares her NPC", |r| !r.c(a).remote_peds().is_empty() && r.g(b).entities.values().any(|e| e.model == PED && !e.ambient));
     rig.run_for(200);
-    assert_eq!(rig.clients[a].0.key(0x73, true, false), None, "the key is taken");
-    rig.clients[a].0.key(0x73, true, false);
+    assert_eq!(rig.clients[a].0.key(0x78, true, false), None, "the key is taken");
+    rig.clients[a].0.key(0x78, true, false);
     let files: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).collect();
     assert_eq!(files.len(), 1, "one a second: {files:?}");
     let name = files[0].file_name().unwrap().to_string_lossy().to_string();
     assert!(name.starts_with("vimp-capture-") && name.ends_with(".txt"), "{name}");
     let text = std::fs::read_to_string(&files[0]).unwrap();
+    assert!(!text.contains("127.0.0.1"), "no addresses");
+    assert!(text.contains(&format!("me: player {}, ready,", rig.c(a).me())), "{text}");
     for want in ["\"Ann\" (me)", "\"Bob\"", "here:  live pos (150.", "model 0x1111", "(ours) live", "== nearest entities (1) =="] {
         assert!(text.contains(want), "{want:?} in:\n{text}");
     }

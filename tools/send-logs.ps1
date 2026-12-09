@@ -5,7 +5,7 @@
 #   powershell -ExecutionPolicy Bypass -File tools\send-logs.ps1 -SelfTest
 #
 # Takes from the pack (the folder with home\ and shvi\; by default the one this script is in, or above it):
-#   home\logs\*.log and vimp-capture-*.txt (F4 captures) from the last -Days days,
+#   home\logs\*.log and vimp-capture-*.txt (bug-report captures) from the last -Days days,
 #   shvi\scripts\vimp.ini, shvi\scripts\vimp-server\server.cfg and *.log there, and the names of any
 #   vimp-*-check.tmp crash markers (a marker left behind means that check stopped the game).
 # Every text file is copied with these replaced:
@@ -34,7 +34,11 @@ function Protect-Text {
             if ($p.Length -ge 4) { $t = [regex]::Replace($t, [regex]::Escape($p), '<pack>', 'IgnoreCase') }
         }
     }
-    # User folders, then the user and computer names wherever they stand alone.
+    # The user's own folder (whole, so a name with a space goes too), other user folders, then the
+    # user and computer names wherever they stand alone.
+    if ($env:USERPROFILE -and $env:USERPROFILE.Length -ge 6) {
+        foreach ($p in @($env:USERPROFILE, $env:USERPROFILE.Replace('\', '/'))) { $t = [regex]::Replace($t, [regex]::Escape($p), 'C:\Users\<user>', 'IgnoreCase') }
+    }
     $t = [regex]::Replace($t, '(?i)\b([A-Z]:[\\/]+(?:Users|Documents and Settings)[\\/]+)[^\\/\r\n"'' <>|]+', '$1<user>')
     foreach ($pair in @(@($env:USERNAME, '<user>'), @($env:COMPUTERNAME, '<pc>'))) {
         $name = $pair[0]
@@ -42,8 +46,10 @@ function Protect-Text {
     }
     # Secret settings: vimp.ini (key = value) and server.cfg (set key "value", key "value").
     $t = [regex]::Replace($t, '(?im)^(\s*(?:set[sa]?\s+)?[\w.]*(?:password|token|licen[cs]e_?key|secret)[\w.]*\s*(?:=|\s)\s*).+$', '$1<removed>')
-    # IPv4.
-    $t = [regex]::Replace($t, '(?<![\d.])(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}(?![\d.])', {
+    # Listing keys wherever they appear (they start vimp_).
+    $t = [regex]::Replace($t, '\bvimp_[A-Za-z0-9_-]{8,}', '<removed>')
+    # IPv4 (not a version number such as "version 1.2.0.0", "v1.2.3.4" or ".NET 1.0.0.0").
+    $t = [regex]::Replace($t, '(?<!(?i:version|ver|v|\.net)\s?)(?<![\d.])(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}(?![\d.])', {
             param($m)
             if ($m.Value -eq '127.0.0.1' -or $m.Value -eq '0.0.0.0') { $m.Value } else { '<ip>' }
         })
@@ -56,7 +62,7 @@ function Protect-Text {
         })
     # Address codes (ten Crockford base32 characters as XXXXX-XXXXX) and room codes (six, after "room").
     $t = [regex]::Replace($t, '(?i)(?<![\w-])[0-9A-HJKMNP-TV-Z]{5}-[0-9A-HJKMNP-TV-Z]{5}(?![\w-])', '<code>')
-    $t = [regex]::Replace($t, '(?i)\b(room|rv lookup|code)(\s+)[0-9A-HJKMNP-TV-Z]{6}\b', '$1$2<code>')
+    $t = [regex]::Replace($t, '(?i)\b(room|rv lookup|code)([\s:="'']+)[0-9A-HJKMNP-TV-Z]{6}\b', '$1$2<code>')
     return $t
 }
 
@@ -69,13 +75,20 @@ if ($SelfTest) {
         @('12:05:07 vimp: tick', '12:05:07 vimp: tick'),
         @('join code 7Q2KF-0AB3C now', 'join code <code> now'),
         @('looking up room K3P9XZ...', 'looking up room <code>...'),
+        @('LookingUp { code: "K3P9XZ", since_ms: 5 }', 'LookingUp { code: "<code>", since_ms: 5 }'),
         @('password = hunter2', 'password = <removed>'),
         @('rcon_password "abc def"', 'rcon_password <removed>'),
         @('set sv_licenseKey "x123"', 'set sv_licenseKey <removed>'),
+        @('sv_licenseKey "vimp_abc"', 'sv_licenseKey <removed>'),
+        @('license_key = vimp_0123456789abcdef', 'license_key = <removed>'),
+        @('sv_password "letmein"', 'sv_password <removed>'),
+        @('master: listed with key vimp_0123456789abcdef ok', 'master: listed with key <removed> ok'),
+        @(($env:USERPROFILE + '\Desktop\x.zip'), 'C:\Users\<user>\Desktop\x.zip'),
         @('settings D:\Games\My Pack\shvi\scripts\vimp.ini', 'settings <pack>\shvi\scripts\vimp.ini'),
-        @('log C:\Users\Someone\AppData\x.log', 'log C:\Users\<user>\AppData\x.log'),
+        @('log C:\Users\you\AppData\x.log', 'log C:\Users\<user>\AppData\x.log'),
         @('weapon 0x1b06d571 at (1.50, 2.00, 3.00)', 'weapon 0x1b06d571 at (1.50, 2.00, 3.00)'),
-        @('vimp 0.1.0 (protocol 14)', 'vimp 0.1.0 (protocol 14)')
+        @('vimp 0.1.0 (protocol 14)', 'vimp 0.1.0 (protocol 14)'),
+        @('Script Hook VI .NET 1.0.2.1 and v1.2.3.4, peer 198.51.100.7', 'Script Hook VI .NET 1.0.2.1 and v1.2.3.4, peer <ip>')
     )
     $failed = 0
     foreach ($c in $cases) {

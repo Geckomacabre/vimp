@@ -443,7 +443,7 @@ fn combat_config(ini: &Ini) -> CombatConfig {
 /// Population settings from vimp.ini. Off unless `shared_population = 1`: an older vimp.ini says
 /// `population = 1` (that key is no longer read), and its `population_radius/peds/vehicles` were
 /// for the earlier design, so the shared area has keys of its own.
-/// Where F4 captures go: the pack's logs folder (`home\logs`, beside the plugin's `shvi\scripts`),
+/// Where bug-report captures go: the pack's logs folder (`home\logs`, beside the plugin's `shvi\scripts`),
 /// so the Send-Logs script takes them along; else a `vimp-captures` folder beside vimp.ini.
 fn capture_dir(dir: &Path) -> PathBuf {
     let logs = dir.parent().and_then(Path::parent).map(|p| p.join("home").join("logs"));

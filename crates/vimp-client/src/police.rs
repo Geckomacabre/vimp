@@ -119,11 +119,23 @@ impl Copy {
     }
 }
 
-/// Where the `i`th of a burst lands around `at` (chest high): spread by up to half a metre, a
-/// little different for each bullet, so a burst doesn't put every round through one point.
+/// Offsets (x, y, up) from a ped's position (its middle) for the bullets of a burst, in turn: within
+/// 0.4 m across and from belly to shoulder height, so a burst doesn't put every round through one point.
+const SPREAD: [[f32; 3]; 8] = [
+    [0.0, 0.0, 0.45],
+    [0.3, -0.1, 0.25],
+    [-0.25, 0.2, 0.5],
+    [0.1, 0.35, 0.15],
+    [-0.3, -0.2, 0.4],
+    [0.2, 0.25, 0.55],
+    [-0.1, -0.35, 0.3],
+    [0.35, 0.1, 0.55],
+];
+
+/// Where the `i`th bullet of a burst lands around `at` (the target's position).
 pub fn spread(at: [f32; 3], i: u32) -> [f32; 3] {
-    let n = i as f32;
-    [at[0] + (n * 2.4).sin() * 0.4, at[1] + (n * 1.7).cos() * 0.4, at[2] + 0.35 + (n * 3.1).sin() * 0.25]
+    let o = SPREAD[i as usize % SPREAD.len()];
+    [at[0] + o[0], at[1] + o[1], at[2] + o[2]]
 }
 
 /// The host sending its police after wanted followers' copies.
@@ -242,9 +254,12 @@ mod tests {
         m.shots = 3; // wrapped: 252 -> 3 is 7 shots, at most 4 played
         assert_eq!(c.heard(&m), MAX_SHOTS_PLAYED);
         assert_eq!(c.weapon, 7);
-        let a = spread([0.0; 3], 0);
-        let b = spread([0.0; 3], 1);
-        assert!(a != b && a[0].abs() <= 0.4 && (a[2] - 0.35).abs() <= 0.25);
+        let all: Vec<[f32; 3]> = (0..8).map(|i| spread([0.0; 3], i)).collect();
+        for (i, a) in all.iter().enumerate() {
+            assert!(a[0].hypot(a[1]) <= 0.4 && (0.1..=0.6).contains(&a[2]), "{a:?}");
+            assert!(all[..i].iter().all(|b| b != a), "each bullet of a burst lands somewhere else");
+        }
+        assert_eq!(spread([1.0, 2.0, 3.0], 8), spread([1.0, 2.0, 3.0], 0), "the table repeats");
     }
 
     #[test]

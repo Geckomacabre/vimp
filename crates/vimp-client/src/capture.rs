@@ -1,4 +1,4 @@
-//! The bug-report capture (F4 by default, `capture_key` in vimp.ini): one text file with what
+//! The bug-report capture (F9 by default, `capture_key` in vimp.ini): one text file with what
 //! this game knows right now about every player (what their game last sent and what their copy
 //! here shows) and the nearest networked entities, for a report of a sync bug ("his car was over
 //! there on my screen"). Written next to the logs, so the Send-Logs script takes it along.
@@ -10,8 +10,8 @@ use std::fmt::Write as _;
 
 use vimp_proto::{EntityKind, EntityState, PlayerState, entity_flags, flags};
 
-/// F4.
-pub const DEFAULT_KEY: u32 = 0x73;
+/// F9 (F4 is the Script Hook VI .NET console, F5 VI Menu, F7 vimp's menu, F8 and F10 the emulator's).
+pub const DEFAULT_KEY: u32 = 0x78;
 /// The nearest entities listed.
 pub const NEAREST: usize = 12;
 /// Captures kept apart (ms): a held key makes one.
