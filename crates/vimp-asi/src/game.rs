@@ -136,6 +136,11 @@ fn attach_visible_args(ped: GameRef, point: u64) -> [u64; 4] {
 /// The attach points read back after a loadout: the hand, then the body places the scripts
 /// read on the protagonists with GET_CURRENT_PED_WEAPON(ped, &hash, point, 1).
 const READ_POINTS: [u64; 5] = [0, 2, 3, 9, 10];
+/// Called by hash (their names are only guesses in this build's table): _HIDE_PED_WEAPONS,
+/// _SET_PED_WEAPON_ATTACH_POINT_VISIBILITY, _IS_PED_CURRENT_WEAPON_HOLSTERED.
+const HIDE_PED_WEAPONS: u64 = 0x21C3_9C13_0333_7791;
+const ATTACH_POINT_VISIBILITY: u64 = 0xA3F3_68F3_981D_E533;
+const IS_WEAPON_HOLSTERED: u64 = 0x272E_FAD1_4226_3DCA;
 /// A copy's hand is read back this long after it was to draw or put a weapon away.
 const WEAPON_CHECK_AFTER: Duration = Duration::from_millis(1500);
 /// Most hand read-backs logged in a session.
@@ -385,6 +390,10 @@ pub struct LarpGame {
     /// away), when.
     weapon_checks: Vec<(GameRef, u32, Instant)>,
     weapon_check_logs: u32,
+    /// Copies whose hand and body points are to be read back after their loadout ended, and when.
+    body_checks: Vec<(GameRef, Instant)>,
+    /// _HIDE_PED_WEAPONS was found missing (logged once).
+    hide_missing_told: bool,
     /// `body_weapons` (on unless 0): a copy's body attach points are shown when its loadout ends.
     pub body_weapons: bool,
     /// `weapon_hide` (off unless 1): a copy put away also hides the weapon in its hand; the
@@ -526,6 +535,8 @@ impl LarpGame {
             stowing: HashMap::new(),
             weapon_checks: Vec::new(),
             weapon_check_logs: 0,
+            body_checks: Vec::new(),
+            hide_missing_told: false,
             body_weapons: true,
             weapon_hide: false,
             hidden: std::collections::HashSet::new(),
@@ -1175,6 +1186,10 @@ impl LarpGame {
                     self.put_away(ped, h);
                 } else {
                     self.n.call("SET_CURRENT_PED_WEAPON", &hold_args(ped, h));
+                    if h == weapon {
+                        // The draw that waited for this give: its hand is read back now.
+                        self.check_hand(ped, h);
+                    }
                 }
             }
         }
@@ -1189,7 +1204,19 @@ impl LarpGame {
     /// at once, then _HIDE_PED_WEAPONS(ped, 2, 1).
     fn put_away(&mut self, ped: GameRef, unarmed: u32) {
         self.n.call("SET_CURRENT_PED_WEAPON", &hold_args(ped, unarmed));
-        self.n.call("_HIDE_PED_WEAPONS", &holster_args(ped));
+        if self.n.call_hash(HIDE_PED_WEAPONS, &holster_args(ped)).is_none() && !self.hide_missing_told {
+            self.hide_missing_told = true;
+            ffi::log("vimp: weapons: _HIDE_PED_WEAPONS is not in this build: copies put away with SET_CURRENT_PED_WEAPON(unarmed) only");
+        }
+    }
+
+    /// A draw for `ped` to be read back (and logged) a moment from now; the copy's earlier one
+    /// is dropped.
+    fn check_hand(&mut self, ped: GameRef, wanted: u32) {
+        self.weapon_checks.retain(|c| c.0 != ped);
+        if self.weapon_checks.len() < 64 {
+            self.weapon_checks.push((ped, wanted, Instant::now() + WEAPON_CHECK_AFTER));
+        }
     }
 
     /// GET_CURRENT_PED_WEAPON(ped, &hash, point, 1): the weapon at one attach point (0 the hand),
@@ -1204,10 +1231,15 @@ impl LarpGame {
     /// Copies' hands read back a moment after they were to draw or put a weapon away: logged, so a
     /// play log shows whether the gun really went in or out of the hand.
     fn pump_weapon_checks(&mut self) {
-        if self.weapon_checks.is_empty() {
+        if self.weapon_checks.is_empty() && self.body_checks.is_empty() {
             return;
         }
         let now = Instant::now();
+        let bodies: Vec<GameRef> = self.body_checks.iter().filter(|c| now >= c.1).map(|c| c.0).collect();
+        self.body_checks.retain(|c| now < c.1);
+        for ped in bodies {
+            self.read_body(ped);
+        }
         let due: Vec<(GameRef, u32)> = self.weapon_checks.iter().filter(|c| now >= c.2).map(|c| (c.0, c.1)).collect();
         self.weapon_checks.retain(|c| now < c.2);
         for (ped, wanted) in due {
@@ -1216,7 +1248,7 @@ impl LarpGame {
             }
             self.weapon_check_logs += 1;
             let hand = self.weapon_at(ped, 0);
-            let holstered = self.n.call("_IS_PED_CURRENT_WEAPON_HOLSTERED", &[ped[0], ped[1]]).map(|r| r[0] & 0xFF != 0);
+            let holstered = self.n.call_hash(IS_WEAPON_HOLSTERED, &[ped[0], ped[1]]).map(|r| r[0] & 0xFF != 0);
             let armed = hand.is_some_and(|h| !self.is_unarmed(ped, h));
             let verdict = match (wanted, hand) {
                 (_, None) => "hand unreadable",
@@ -1241,16 +1273,30 @@ impl LarpGame {
         }
     }
 
-    /// A copy's loadout has ended: its body attach points are shown (`body_weapons`), and what
-    /// sits at the hand and the body points is logged.
+    /// A copy's loadout has ended: its body attach points are shown now (`body_weapons`), and
+    /// what sits at the hand and the body points is read back a moment later ([`Self::read_body`]).
     fn show_body_weapons(&mut self, ped: GameRef) {
         if !self.flag("DOES_ENTITY_EXIST", ped) {
             return;
         }
         if self.body_weapons {
-            for p in BODY_POINTS {
-                self.n.call("_SET_PED_WEAPON_ATTACH_POINT_VISIBILITY", &attach_visible_args(ped, p));
-            }
+            let made = BODY_POINTS.iter().filter(|&&p| self.n.call_hash(ATTACH_POINT_VISIBILITY, &attach_visible_args(ped, p)).is_some()).count();
+            ffi::log(&format!(
+                "vimp: loadout: a player's copy's body attach points shown: {made} of {} calls made{}",
+                BODY_POINTS.len(),
+                if made == 0 { " (_SET_PED_WEAPON_ATTACH_POINT_VISIBILITY is not in this build)" } else { "" }
+            ));
+        }
+        self.body_checks.retain(|c| c.0 != ped);
+        if self.body_checks.len() < 64 {
+            self.body_checks.push((ped, Instant::now() + WEAPON_CHECK_AFTER));
+        }
+    }
+
+    /// The weapon at the hand and at each body attach point of a copy, logged.
+    fn read_body(&mut self, ped: GameRef) {
+        if !self.flag("DOES_ENTITY_EXIST", ped) {
+            return;
         }
         let at: Vec<String> = READ_POINTS
             .iter()
@@ -1261,9 +1307,10 @@ impl LarpGame {
             })
             .collect();
         ffi::log(&format!(
-            "vimp: loadout: a player's copy's weapons by attach point (0 the hand) {}{}",
+            "vimp: loadout: a player's copy's weapons by attach point (0 the hand; 2, 3, 9, 10 the body) {:.1} s after its loadout: {}{}",
+            WEAPON_CHECK_AFTER.as_secs_f32(),
             at.join(", "),
-            if self.body_weapons { "; body points shown" } else { "; body points left as they were (body_weapons = 0)" }
+            if self.body_weapons { "" } else { " (body_weapons = 0)" }
         ));
     }
 
@@ -1975,10 +2022,7 @@ impl Game for LarpGame {
                 self.n.call("SET_CURRENT_PED_WEAPON", &hold_args(ped, w));
             }
         }
-        if self.weapon_checks.len() < 64 {
-            self.weapon_checks.retain(|c| c.0 != ped);
-            self.weapon_checks.push((ped, if put_away { 0 } else { w }, Instant::now() + WEAPON_CHECK_AFTER));
-        }
+        self.check_hand(ped, if put_away { 0 } else { w });
         ffi::log(&format!(
             "vimp: weapons: a player's copy {} {w:#010x}{}",
             if put_away { "puts its weapon away (holster), unarmed" } else { "draws" },
@@ -2060,6 +2104,9 @@ impl Game for LarpGame {
         if !left.is_empty() {
             let asked = left.len();
             self.stowing.insert(ped, Stowing { left, asked, failed: Vec::new() });
+        } else if out.had > 0 {
+            // Nothing to give (it has them all): the body is shown and read back all the same.
+            self.show_body_weapons(ped);
         }
         out
     }
