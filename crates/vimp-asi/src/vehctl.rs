@@ -103,7 +103,33 @@ pub(crate) fn with_ped<R>(ped: [u64; 2], f: impl FnOnce(usize, usize) -> R) -> O
     with_resolved(PED, ped, f)
 }
 
+/// Script-lock calls that took longer than [`SLOW_LOCK`] (2026-12-09: a car's fitted-list read under it
+/// froze the game 0.5-1 s every 3 s). After [`SLOW_LIMIT`] of them the lock is not taken again this
+/// session: callers get None, which they already read as "can't tell here, do as before".
+static SLOW_CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static LOCK_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const SLOW_LOCK: std::time::Duration = std::time::Duration::from_millis(50);
+const SLOW_LIMIT: u32 = 3;
+
 fn with_resolved<R>(resolver: usize, entity: [u64; 2], f: impl FnOnce(usize, usize) -> R) -> Option<R> {
+    use std::sync::atomic::Ordering;
+    if LOCK_OFF.load(Ordering::Relaxed) {
+        return None;
+    }
+    let started = std::time::Instant::now();
+    let r = with_resolved_locked(resolver, entity, f);
+    let took = started.elapsed();
+    if took > SLOW_LOCK {
+        let n = SLOW_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+        crate::ffi::log(&format!("vimp: a script-lock call took {} ms (resolver {resolver:#x}; {n} slow)", took.as_millis()));
+        if n >= SLOW_LIMIT && !LOCK_OFF.swap(true, Ordering::Relaxed) {
+            crate::ffi::log("vimp: script-lock calls turned off for this session: they froze the game");
+        }
+    }
+    r
+}
+
+fn with_resolved_locked<R>(resolver: usize, entity: [u64; 2], f: impl FnOnce(usize, usize) -> R) -> Option<R> {
     let base = base()?;
     // SAFETY: the title's functions at the addresses checked above, called as its vehicle natives
     // call them (Win64), from a plugin tick (a script thread); the lock is recursive.
