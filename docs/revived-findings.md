@@ -434,7 +434,7 @@ things a few times (A2, A106, A107, A119, A123, B102, B117); both are listed.
 | A86, B102 | Car colours; car paint is fitted items | taken (round one, 3) |
 | A87 | World tick on every frame | to check |
 | A89 | Death announcer (kill feed) | taken (T3) |
-| A91 | Find an aim task for bodies | to check |
+| A91 | Find an aim task for bodies | taken with A105 (T8): no aim-at-coord task in this build; the go-to-while-aiming task stands in |
 | A92 | Grey areas: native handlers read in the exe | to check |
 | A93 | Two games on one PC; viewer tests | two games taken (T6); their scripted viewer jobs (a runner moving the camera and taking screenshots) are their test rig, n/a |
 | A94, A95 | A world car the other game lacks (a car made inside another) | taken (T2); vimp already used a same-model car on the spot (twins, 5 m) |
@@ -447,7 +447,7 @@ things a few times (A2, A106, A107, A119, A123, B102, B117); both are listed.
 | A102 | Jump, climb, crouch, standing on things | taken (round one, 4) |
 | A103 | Velocity-driven following of walking bodies | to check |
 | A104 | The engine's own network layer is stubbed in this build | to check |
-| A105 | Aim and shots from the camera; an aim pose | to check |
+| A105 | Aim and shots from the camera; an aim pose | camera aim and shots equal (vimp sends the point 60 m along the gameplay camera and fires from the body to it); the aim pose taken behind a switch (T8) |
 | A106 | Pending-set overflow (busy-road freeze) | taken (round one, 1) |
 | A106 | A traffic copy keeps its old model when a key is reused | to check |
 | A106 | A stalled-thread sampler | to check |
@@ -485,7 +485,7 @@ things a few times (A2, A106, A107, A119, A123, B102, B117); both are listed.
 | B109 | Bot vanishes without a goodbye | taken (T5, `--vanish-at`) |
 | B113 | Fake traffic along roads | taken (T5, `--traffic`, along recorded driving) |
 | B114 | Bot logs peers' weapon and flags | equal: the capture key (R4) writes every player's weapon and flags by name, in a game or (through the same client code) a bot |
-| B116, B117 | Climbing/crouching flag bits; an aim direction (yaw, pitch) | to check |
+| B116, B117 | Climbing/crouching flag bits; an aim direction (yaw, pitch) | equal: vimp's state has CLIMBING, CROUCHING and an aim point (a world position, so yaw and pitch both) |
 | B118 | Reordered host reports, a model change on a key | to check |
 | B121 | Server keyed by (kind, key) | to check |
 | A-2 | Ambient road toggle; compact chat; wanted-level natives | to check |
@@ -691,4 +691,31 @@ rest stays), `legal::tests`.
 
 **In game.** Settings > Legal notices opens the page. After eleven starts from the launcher,
 `home\logs` holds ten play logs.
+
+## T8. The aiming stance on copies (their A91, A105), off by default
+
+**What they found.** [ReVIved-MP](https://github.com/DerpyLeader/ReVIved-MP), A91 and A105 (and
+their grey-areas notes): this build has no aim-at-coordinate or shoot-at-coordinate task. The
+go-to-while-aiming task exists (0xC7A4753FEECEA54C, 13 cells: ped, where to walk, where to aim,
+move ratio, stop radius, an int, flags, a hash read only with flag 0x40, an entity the goal is
+relative to); with the last four zero it walks and aims without firing. For a standing player its
+goal must not be where the body stands (the task then ends at once): a goal 4 m ahead with move
+ratio 0 held a pistol up, in an aiming stance, 0.0 m from the player. They give it again only when
+the aim moves.
+
+**What vimp had.** Shots and aim from the camera already (the aim point 60 m along the gameplay
+camera, shots from the body to it). A copy aiming was only turned to face its aim: no stance.
+
+**What we did** (`LarpGame::ped_aim`, `aim_pose = 1` in vimp.ini, off by default): an aiming copy
+(with T1, only near its player's spot) is given that task with the goal 4 m along the aim, move
+ratio 0 and stop radius 0.5, again when the aim moves more than 0.75 m or after 2 s; when aiming
+ends, CLEAR_PED_TASKS. The argument layout was checked against the title's own call
+(`the game's scripts`: 1.0, 0.5, 34, 132, a firing-pattern hash, an entity), and
+the copy's task part is checked first (`pedguard::TASKS`).
+
+**Tests.** None offline (a game call); the workspace tests pass with it in.
+
+**In game.** With `aim_pose = 1` on the PC watching: the other player aims standing still; their
+copy should raise its gun towards where they aim, and lower it when they stop. The log says "a
+player's copy takes the aiming stance (aim_pose)" once.
 

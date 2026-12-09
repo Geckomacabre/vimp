@@ -305,6 +305,10 @@ pub struct LarpGame {
     /// left), and how many were read.
     outfits: bag::Bags,
     pub npc_outfits: bool,
+    /// `aim_pose`: an aiming copy is given the game's aiming task, not only turned (unconfirmed).
+    pub aim_pose: bool,
+    /// Copies holding the aiming task: where they aim and when it was given.
+    aims: HashMap<GameRef, ([f32; 3], Instant)>,
     npc_outfit_off: bool,
     npc_outfit_reads: u32,
     /// The bag reading was found to have stopped the game last time (its marker file was left).
@@ -439,6 +443,8 @@ impl LarpGame {
             hits: hitcheck::Checks::default(),
             outfits: bag::Bags::outfits(),
             npc_outfits: false,
+            aim_pose: false,
+            aims: HashMap::new(),
             npc_outfit_off: false,
             npc_outfit_reads: 0,
             horns: HashMap::new(),
@@ -1848,9 +1854,50 @@ impl Game for LarpGame {
         );
     }
 
+    /// Turned to its aim; with `aim_pose`, also the aiming stance: this build has no aim-at-coord
+    /// task, so (after ReVIved-MP's A91/A105, DerpyLeader) the go-to-while-aiming task with a goal
+    /// 4 m along the aim and move ratio 0, which holds the stance standing. 13 cells: ped (2), goal
+    /// (xy, z), aim (xy, z), move ratio, stop radius, an int, flags, a hash (the firing pattern,
+    /// read only with flag 0x40), an entity the goal is relative to (2; zero: none). The title's
+    /// scripts pass e.g. 1.0, 0.5, 34, 132, 0xD6FF6D61, ped the game's scripts;
+    /// with the int, flags and hash 0 it aims without firing. Given again when the aim moves more
+    /// than 0.75 m or after 2 s; aiming over, CLEAR_PED_TASKS.
     fn ped_aim(&mut self, ped: GameRef, at: Option<[f32; 3]>, heading: f32) {
-        if at.is_some() {
-            self.set_heading(ped, heading);
+        let Some(at) = at else {
+            if self.aims.remove(&ped).is_some() && pedguard::has(ped, &pedguard::CLEAR_TASKS) != Some(false) {
+                self.n.call("CLEAR_PED_TASKS", &[ped[0], ped[1], 1, 0]);
+            }
+            return;
+        };
+        self.set_heading(ped, heading);
+        if !self.aim_pose {
+            return;
+        }
+        let due = self.aims.get(&ped).is_none_or(|(was, t)| {
+            let moved = ((was[0] - at[0]).powi(2) + (was[1] - at[1]).powi(2) + (was[2] - at[2]).powi(2)).sqrt();
+            moved > 0.75 || t.elapsed() >= Duration::from_secs(2)
+        });
+        if !due || pedguard::has(ped, &pedguard::TASKS) == Some(false) {
+            return;
+        }
+        let Some(pos) = self.entity_pos(ped) else { return };
+        let d = [at[0] - pos[0], at[1] - pos[1]];
+        let len = d[0].hypot(d[1]).max(0.01);
+        let goal = [pos[0] + d[0] / len * 4.0, pos[1] + d[1] / len * 4.0, pos[2]];
+        let mut a = [0u64; 13];
+        a[0] = ped[0];
+        a[1] = ped[1];
+        a[2] = pack_xy(goal[0], goal[1]);
+        a[3] = f2c(goal[2]);
+        a[4] = pack_xy(at[0], at[1]);
+        a[5] = f2c(at[2]);
+        a[6] = f2c(0.0);
+        a[7] = f2c(0.5);
+        if self.n.call("TASK_GO_TO_COORD_WHILE_AIMING_AT_COORD", &a).is_some() || !self.aims.contains_key(&ped) {
+            if self.aims.is_empty() {
+                ffi::log("vimp: a player's copy takes the aiming stance (aim_pose)");
+            }
+            self.aims.insert(ped, (at, Instant::now()));
         }
     }
 
