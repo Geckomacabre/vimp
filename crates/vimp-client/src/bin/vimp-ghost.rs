@@ -241,6 +241,9 @@ fn main() {
     // their path: `walk_over` is how far it is off that path then, and over how long that shrinks to 0.
     let mut left_car: Option<vimp_client::GameRef> = None;
     let mut walk_over: Option<([f32; 2], Instant, f32)> = None;
+    // Its car was destroyed (shot or rammed: its health is taken here, as a game's would be): the
+    // wreck is left where it is and the ghost waits by it until then before taking a new one.
+    let mut wrecked_until: Option<Instant> = None;
     loop {
         let frame = Instant::now();
         let dt = frame.duration_since(last_frame);
@@ -532,6 +535,27 @@ fn main() {
                 }
                 m
             });
+            // A destroyed car: leave the wreck, wait 10 s by it, then go on (a new car is made).
+            if let Some((_, r)) = car
+                && game.borrow().entities.get(&r).is_some_and(|e| e.health <= 0)
+            {
+                let mut g = game.borrow_mut();
+                car = None;
+                if let Some(old) = left_car.replace(r) {
+                    g.entities.remove(&old);
+                }
+                g.local_vehicle = None;
+                wrecked_until = Some(now + Duration::from_secs(10));
+                say!("vimp-ghost: its car was destroyed; waiting by the wreck");
+            }
+            if let Some(until) = wrecked_until {
+                if now < until {
+                    held_back += dt;
+                    sleep_frame(frame);
+                    continue;
+                }
+                wrecked_until = None;
+            }
             // Held short of their parked car while the replay still drives: park here and skip to
             // the moment they got out (once that is `delay` old), then walk over to their path.
             if let (Some(cur), Some(p), Some((_, false))) = (blended.as_ref(), their_car_pos, live_now)

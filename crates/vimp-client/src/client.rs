@@ -2806,7 +2806,11 @@ impl Client {
                         e.slot = Slot::Live { entity: r, model, ours: true };
                         // A new replica: its vehicle detail is applied whole.
                         e.vehicle.forget_replica();
-                        e.guarded = e.kind == EntityKind::Vehicle && e.owner != me;
+                        // Guarded (invincible here) only with friendly fire off: guarded, shots and rams
+                        // never took health off it, so nothing reached its owner and others' cars
+                        // could not be destroyed (2026-12-09). Unguarded, combat puts its health back
+                        // each frame and sends the damage to its owner.
+                        e.guarded = e.kind == EntityKind::Vehicle && e.owner != me && !(cc.combat && cc.friendly_fire);
                         if e.guarded {
                             g.guard_replica(r, true);
                         }
@@ -2833,7 +2837,7 @@ impl Client {
                         }
                         continue;
                     }
-                    if !e.guarded && e.kind == EntityKind::Vehicle && (ours || e.adopted) {
+                    if !e.guarded && e.kind == EntityKind::Vehicle && (ours || e.adopted) && !(cc.combat && cc.friendly_fire) {
                         g.guard_replica(entity, true);
                         e.guarded = true;
                     }
@@ -2994,6 +2998,7 @@ impl Client {
     /// One of our own shared ambient cars may be a twin: it stops being shared (one car, not two
     /// records of it). Each vehicle is searched for once. Returns the ids that took a twin.
     fn adopt_twins(&mut self, ids: &[u32], me: u16, my_vehicle: Option<GameRef>) -> HashSet<u32> {
+        let guard = !(self.cfg.combat.combat && self.cfg.combat.friendly_fire);
         let mut want: Vec<(u32, u64, Vec<[f32; 3]>)> = Vec::new();
         for &id in ids {
             let Some(e) = self.ents.get_mut(&id) else { continue };
@@ -3045,12 +3050,12 @@ impl Client {
             {
                 let mut g = self.game.borrow_mut();
                 g.adopt_vehicle(twin);
-                g.guard_replica(twin, true);
+                g.guard_replica(twin, guard);
             }
             let Some(e) = self.ents.get_mut(&id) else { continue };
             e.slot = Slot::Live { entity: twin, model, ours: false };
             e.adopted = true;
-            e.guarded = true;
+            e.guarded = guard;
             e.placed = false;
             e.vehicle.forget_replica();
             let owner = e.owner;

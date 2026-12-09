@@ -294,7 +294,8 @@ fn a_car_that_stood_for_anothers_is_kept_when_let_go() {
     rig.until("the car is networked", |r| r.c(a).entity_refs().iter().any(|(_, _, g)| *g == Some(car)));
     let net = rig.c(a).entity_refs().iter().find(|(_, _, g)| *g == Some(car)).unwrap().0;
     rig.until("Bob's twin stands for it", |r| r.c(b).entity_refs().iter().any(|(id, _, g)| *id == net && *g == Some(twin)));
-    assert!(rig.g(b).guarded.contains(&twin), "guarded like a copy");
+    // Friendly fire is on by default: a copy stays damageable (its damage goes to its owner).
+    assert!(!rig.g(b).guarded.contains(&twin), "damageable like a copy with friendly fire on");
     // The server drops the record: Bob's car stays, damageable again.
     rig.server.world.borrow_mut().delete_entity(net);
     rig.until("Bob's record is gone", |r| !r.c(b).entity_refs().iter().any(|(id, _, _)| *id == net));
