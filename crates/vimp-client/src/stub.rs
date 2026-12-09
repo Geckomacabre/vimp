@@ -54,10 +54,10 @@ pub struct StubEntity {
     pub switches: (u16, u16),
     pub detail: Option<VehicleDetail>,
     pub vehicle_ops: Vec<VehicleOp>,
-    /// Weapons it carries (`carried_weapons`; given by `stow_weapons`), and whether it points
-    /// (`ped_point`) and how often it was told to start.
+    /// Weapons it carries (`carried_weapons`; given by `stow_weapons`), and where it points
+    /// (`ped_point`) and how often it started.
     pub carried: Vec<u32>,
-    pub pointing: bool,
+    pub pointing: Option<[f32; 3]>,
     pub points: u32,
 }
 
@@ -72,6 +72,8 @@ pub struct StubGame {
     pub fail_models: Vec<u64>,
     /// Another plugin's menu (or the pause menu) is open (`other_menu_open`).
     pub other_menu: bool,
+    /// Where the gameplay camera looks (`point_target`).
+    pub camera_target: Option<[f32; 3]>,
     pub player: Option<GameRef>,
     pub local: PlayerState,
     pub local_vehicle: Option<GameRef>,
@@ -170,7 +172,7 @@ impl StubGame {
                 detail: None,
                 vehicle_ops: Vec::new(),
                 carried: Vec::new(),
-                pointing: false,
+                pointing: None,
                 points: 0,
             },);
         r
@@ -419,11 +421,14 @@ impl Game for StubGame {
         }
         s
     }
-    fn ped_point(&mut self, ped: GameRef, on: bool) {
+    fn ped_point(&mut self, ped: GameRef, at: Option<[f32; 3]>) {
         if let Some(e) = self.entities.get_mut(&ped) {
-            e.pointing = on;
-            e.points += u32::from(on);
+            e.points += u32::from(e.pointing.is_none() && at.is_some());
+            e.pointing = at;
         }
+    }
+    fn point_target(&mut self) -> Option<[f32; 3]> {
+        self.camera_target
     }
     fn other_menu_open(&mut self) -> bool {
         self.other_menu

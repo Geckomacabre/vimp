@@ -69,6 +69,53 @@ const FLAG_FULLBEAM: u32 = 0xE3A0_BAC9;
 /// Larp's give wrapper (re-aimed at VI_GIVE_ITEM_TO_PED_ASYNC, larp 2026-12-07).
 const GIVE_WRAPPER: u32 = 0xFFFF_FF08;
 const GIVE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// The story players' models: Lucia (female rig) and Jason (male rig).
+const LUCIA: u64 = 0x6B13_B6B4_3F95_9856; // player_story000_00
+const JASON: u64 = 0xFBF1_DAE4_1545_B75D; // player_story000_01
+/// The unarmed weapon the scripts use (a copy whose player put the weapon away holds it), when
+/// _GET_DEFAULT_UNARMED_WEAPON_HASH(ped) cannot say.
+const UNARMED: u32 = 0x5595_784F;
+/// _GET_DEFAULT_UNARMED_WEAPON_HASH(ped) -> hash (unnamed in this build's table).
+const DEFAULT_UNARMED: u64 = 0x12D1_91DE_F700_EF66;
+/// SET_IK_TARGET's part for the right arm (1 the head's look-at, 3 the left arm).
+const IK_ARM_R: u64 = 4;
+/// Where a pointing arm aims: this far along the camera (m).
+const POINT_RANGE: f32 = 1000.0;
+
+/// The game's own pointing gesture for a ped (dictionary, clip): Jason's and Lucia's own, else
+/// the common male or female one.
+fn point_clip(model: u64, male: bool) -> (&'static str, &'static str) {
+    match model {
+        JASON => ("gameplay@gestures@amb@jason@standing", "j_neutr_point_frontmid_r_001"),
+        LUCIA => ("gameplay@gestures@amb@lucia@standing", "lu_neutr_point_frontmid_r_001"),
+        _ if male => ("gameplay@gestures@amb@male@common@silent@standing", "m_pos_point_frontmid_r_001"),
+        _ => ("gameplay@gestures@amb@female@common@silent@standing", "f_cheer_point_fronthigh_r_001"),
+    }
+}
+/// The gesture as the scripts play a player's own: a secondary task (the legs keep walking)
+/// through the upper body filter, blended in and out in seconds.
+const UPPERBODY_FILTER: u32 = 0x35B1_D869; // joaat("upperbody_filter")
+const POINT_BLEND_IN: f32 = 0.15;
+const POINT_BLEND_OUT: f32 = 0.125;
+/// Where in the one-shot gesture the arm is out (0..1): held there (rate 0) while the key is.
+const POINT_HOLD_PHASE: f32 = 0.4;
+const POINT_CHECK: std::time::Duration = std::time::Duration::from_millis(250);
+const POINT_LOAD_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
+/// Most weapon gives running at once (each pins a task; Larp holds few pins).
+const GIVES_AT_ONCE: usize = 4;
+
+/// What asking for a weapon give did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Give {
+    /// Asked: it ends in `pump_gives`.
+    Started,
+    /// Given before (or being given).
+    Had,
+    /// Not now: tried again later.
+    Later,
+    /// This larp cannot give.
+    Off,
+}
 const HORN_MS: u64 = 1500;
 const HORN_AGAIN: std::time::Duration = std::time::Duration::from_millis(1000);
 
@@ -134,6 +181,24 @@ struct Spawn {
     tries: u32,
 }
 
+/// A copy's loadout being given (`stow_weapons`).
+struct Stowing {
+    left: std::collections::HashSet<u32>,
+    asked: usize,
+    failed: Vec<u32>,
+}
+
+/// A ped's pointing gesture (`ped_point`).
+struct Point {
+    dict: u32,
+    clip: u32,
+    started: bool,
+    since: Instant,
+    checked: Instant,
+    /// Where the arm points (world).
+    at: [f32; 3],
+}
+
 pub struct LarpGame {
     n: Natives,
     next_ticket: Ticket,
@@ -185,6 +250,18 @@ pub struct LarpGame {
     /// Gives the script thread was not ready for: ped, weapon, tries.
     give_retry: Vec<(GameRef, u32, u32)>,
     give_off: bool,
+    /// The weapon each copy is to hold (its player's; UNARMED put away): a give ending for it
+    /// puts it in the hand, any other give leaves the hand as it is.
+    held: HashMap<GameRef, u32>,
+    /// Loadout gives waiting for a free slot (at most GIVES_AT_ONCE run), and per copy the
+    /// loadout being given: weapons still to end, how many asked, the ones that failed.
+    stow_queue: VecDeque<(GameRef, u32)>,
+    stowing: HashMap<GameRef, Stowing>,
+    /// Peds pointing (`ped_point`): the gesture to play, whether it was started, when it was last
+    /// checked to still play.
+    pointing: HashMap<GameRef, Point>,
+    /// VI Menu's `vimenu_menu_open` export, looked up once (None: not loaded or too old).
+    vimenu_open: Option<Option<unsafe extern "C" fn() -> i32>>,
     /// The local ped standing on another player's vehicle (a boat's deck): ragdoll off meanwhile.
     steadied: bool,
     steady_told: bool,
@@ -271,6 +348,11 @@ impl LarpGame {
             held_logged: 0,
             give_retry: Vec::new(),
             give_off: false,
+            held: HashMap::new(),
+            stow_queue: VecDeque::new(),
+            stowing: HashMap::new(),
+            pointing: HashMap::new(),
+            vimenu_open: None,
             steadied: false,
             steady_told: false,
             density_told: false,
@@ -311,7 +393,7 @@ impl LarpGame {
     }
 
     /// GET_CURRENT_PED_WEAPON(ped, &hash, 0, 0) -> bool; the hash is 32 bits (compared as i32
-    /// right after): the game's scripts.
+    /// right after): the game's scripts. Unarmed: 0.
     fn current_weapon(&mut self, ped: GameRef) -> u32 {
         let mut out = [0u64; 4];
         let p = out.as_mut_ptr() as u64;
@@ -319,6 +401,8 @@ impl LarpGame {
             Some(_) => out[0] as u32,
             None => 0,
         };
+        // Unarmed reads as the unarmed weapon's hash: sent as 0 (the copies put theirs away).
+        let w = if w == UNARMED || w == self.unarmed(ped) { 0 } else { w };
         if w != self.held_logged {
             // Which hash a held tool (binoculars, flashlight) reads as, for the copies.
             self.held_logged = w;
@@ -353,6 +437,12 @@ impl LarpGame {
                 return Some([c[0], c[1], c[2] + 0.3]);
             }
         }
+        self.camera_ray(heading, 60.0)
+    }
+
+    /// `dist` m along the gameplay camera (GET_GAMEPLAY_CAM_COORD / GET_GAMEPLAY_CAM_ROT(2), as
+    /// `aim_point`); `heading` (the player's) settles the rotation's unit.
+    fn camera_ray(&mut self, heading: f32, dist: f32) -> Option<[f32; 3]> {
         let cam = vec_of(&self.n.call("GET_GAMEPLAY_CAM_COORD", &[])?);
         let rot = vec_of(&self.n.call("GET_GAMEPLAY_CAM_ROT", &[2])?);
         if cam == [0.0; 3] {
@@ -378,7 +468,7 @@ impl LarpGame {
         };
         let (pitch, yaw) = if degrees { (rot[0].to_radians(), rot[2].to_radians()) } else { (rot[0], rot[2]) };
         let d = combat::direction(pitch, yaw);
-        Some([cam[0] + d[0] * 60.0, cam[1] + d[1] * 60.0, cam[2] + d[2] * 60.0])
+        Some([cam[0] + d[0] * dist, cam[1] + d[1] * dist, cam[2] + d[2] * dist])
     }
 
     /// The local player's weapon, aim and shooting flags.
@@ -602,6 +692,99 @@ impl LarpGame {
             self.dresser.pump(&mut LookCtx(&mut self.n, check), may_start);
         }
         self.pump_gives();
+        self.pump_points();
+    }
+
+    /// HAS_PED_GOT_WEAPON(ped, weapon, -1, 0) -> bool, as the scripts check one weapon of their
+    /// own table (None: this build lacks it).
+    fn has_weapon(&mut self, ped: GameRef, weapon: u32) -> Option<bool> {
+        self.n.call("HAS_PED_GOT_WEAPON", &[ped[0], ped[1], u64::from(weapon), (-1i64) as u64, 0]).map(|r| r[0] & 0xFF != 0)
+    }
+
+    /// A ped's unarmed weapon: _GET_DEFAULT_UNARMED_WEAPON_HASH(ped), else the scripts' UNARMED.
+    fn unarmed(&mut self, ped: GameRef) -> u32 {
+        self.n.call_hash(DEFAULT_UNARMED, &[ped[0], ped[1]]).map(|r| r[0] as u32).filter(|&w| w != 0).unwrap_or(UNARMED)
+    }
+
+    /// Pointing peds: the gesture is played once its dictionary is in, and again whenever it has
+    /// stopped (a walk task, a weapon change) while the ped is still to point.
+    fn pump_points(&mut self) {
+        if self.pointing.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let peds: Vec<GameRef> = self.pointing.keys().copied().collect();
+        for ped in peds {
+            let Some(p) = self.pointing.get(&ped) else { continue };
+            let (dict, clip, started, since, checked) = (p.dict, p.clip, p.started, p.since, p.checked);
+            if now.duration_since(checked) < POINT_CHECK {
+                continue;
+            }
+            if !self.flag("DOES_ENTITY_EXIST", ped) {
+                self.pointing.remove(&ped);
+                continue;
+            }
+            if let Some(p) = self.pointing.get_mut(&ped) {
+                p.checked = now;
+            }
+            if !started {
+                let loaded = self.n.call("HAS_ANIM_DICT_LOADED", &[u64::from(dict)]).is_some_and(|r| r[0] & 0xFF != 0);
+                if loaded {
+                    self.play_point(ped, dict, clip);
+                    if let Some(p) = self.pointing.get_mut(&ped) {
+                        p.started = true;
+                    }
+                } else if now.duration_since(since) > POINT_LOAD_WAIT {
+                    self.pointing.remove(&ped);
+                    ffi::log(&format!("vimp: point: gesture {dict:#010x}/{clip:#010x} did not load"));
+                }
+            } else if !self.playing_anim(ped, dict, clip) {
+                self.play_point(ped, dict, clip);
+            }
+        }
+    }
+
+    /// PLAY_ENTITY_SCRIPTED_ANIM(ped, &params), the 0x90-byte block as the scripts fill it:
+    /// dictionary +0x08, clip +0x0C, start phase +0x10, rate +0x14 (0 holds the pose), weight
+    /// +0x18, filter +0x1C, blend in/out +0x20/+0x24 (s), duration +0x28 (-1), anim flags +0x38,
+    /// task flags +0x40 (1: secondary), +0x48 1 << 15 (with a secondary task on a walking ped),
+    /// +0x50 -1.0, +0x89 1 (a held pose). The gesture is held with the arm out.
+    fn play_point(&mut self, ped: GameRef, dict: u32, clip: u32) {
+        let mut b = [0u8; 0xA0];
+        let mut put = |off: usize, v: &[u8]| b[off..off + v.len()].copy_from_slice(v);
+        put(0x08, &dict.to_le_bytes());
+        put(0x0C, &clip.to_le_bytes());
+        put(0x10, &POINT_HOLD_PHASE.to_le_bytes());
+        put(0x14, &0.0f32.to_le_bytes());
+        put(0x18, &1.0f32.to_le_bytes());
+        put(0x1C, &UPPERBODY_FILTER.to_le_bytes());
+        put(0x20, &POINT_BLEND_IN.to_le_bytes());
+        put(0x24, &POINT_BLEND_OUT.to_le_bytes());
+        put(0x28, &(-1i32).to_le_bytes());
+        put(0x38, &0u64.to_le_bytes());
+        put(0x40, &1u64.to_le_bytes());
+        put(0x48, &(1u64 << 15).to_le_bytes());
+        put(0x50, &(-1.0f32).to_le_bytes());
+        put(0x89, &[1]);
+        self.n.call("PLAY_ENTITY_SCRIPTED_ANIM", &[ped[0], ped[1], b.as_ptr() as u64]);
+    }
+
+    /// SET_IK_TARGET(ped, IK_ARM_R, no entity (the position is the world's), bone -1, at (xy
+    /// packed, z), 0, blend in -1, blend out -1 (the game's)): the pointing arm reaches toward
+    /// `at`, for this frame.
+    fn aim_arm(&mut self, ped: GameRef, at: [f32; 3]) {
+        let def = (-1i64) as u64;
+        self.n.call("SET_IK_TARGET", &[ped[0], ped[1], IK_ARM_R, 0, 0, def, pack_xy(at[0], at[1]), f2c(at[2]), 0, def, def]);
+    }
+
+    /// IS_ENTITY_PLAYING_ANIM(ped, dict, clip, 1) (unknown: taken as playing).
+    fn playing_anim(&mut self, ped: GameRef, dict: u32, clip: u32) -> bool {
+        self.n.call("IS_ENTITY_PLAYING_ANIM", &[ped[0], ped[1], u64::from(dict), u64::from(clip), 1]).is_none_or(|r| r[0] & 0xFF != 0)
+    }
+
+    /// STOP_ANIM_TASK(ped, dict, clip, blend out s): the secondary task first, as the gesture is.
+    fn stop_point(&mut self, ped: GameRef, dict: u32, clip: u32) {
+        self.n.call("STOP_ANIM_TASK", &[ped[0], ped[1], u64::from(dict), u64::from(clip), f2c(POINT_BLEND_OUT)]);
     }
 
     /// Standing on another player's vehicle (a boat's deck, a truck bed): that vehicle is moved to
@@ -626,19 +809,35 @@ impl LarpGame {
         }
     }
 
-    /// Finished weapon gives: the pin goes back and the weapon is put in the ped's hand.
+    /// Finished weapon gives: the pin goes back, the give is checked, and the weapon the copy is to
+    /// hold is put in its hand. Queued loadout gives start while fewer than GIVES_AT_ONCE run.
     fn pump_gives(&mut self) {
         for (ped, weapon, tries) in std::mem::take(&mut self.give_retry) {
-            if self.give_weapon(ped, weapon) {
+            if self.give_weapon(ped, weapon) == Give::Started {
                 continue;
             }
             // Failed again: give_weapon queued it anew (tries 0); keep the count, up to 20 tries.
             if let Some(i) = self.give_retry.iter().position(|r| r.0 == ped && r.1 == weapon) {
                 if tries + 1 >= 20 {
                     self.give_retry.remove(i);
+                    self.given.remove(&(ped, weapon));
+                    self.stow_ended(ped, weapon, false);
                 } else {
                     self.give_retry[i].2 = tries + 1;
                 }
+            }
+        }
+        while self.giving.len() < GIVES_AT_ONCE
+            && let Some((ped, weapon)) = self.stow_queue.pop_front()
+        {
+            if !self.flag("DOES_ENTITY_EXIST", ped) {
+                self.stow_ended(ped, weapon, false);
+                continue;
+            }
+            match self.give_weapon(ped, weapon) {
+                Give::Started | Give::Later => {}
+                Give::Had => self.stow_ended(ped, weapon, true),
+                Give::Off => self.stow_ended(ped, weapon, false),
             }
         }
         if self.giving.is_empty() {
@@ -655,23 +854,61 @@ impl LarpGame {
             }
         });
         for (ped, weapon) in done {
-            self.n.call("SET_CURRENT_PED_WEAPON", &[ped[0], ped[1], u64::from(weapon), 1, 0, 0, 0, 4]);
+            // A copy that is gone, or a give the game let go of without making the weapon.
+            let ok = self.flag("DOES_ENTITY_EXIST", ped) && self.has_weapon(ped, weapon) != Some(false);
+            if !ok {
+                self.given.remove(&(ped, weapon));
+            }
+            self.stow_ended(ped, weapon, ok);
+            // The hand: the copy's player's weapon (a stowed give may have taken it).
+            if let Some(&h) = self.held.get(&ped)
+                && (h == weapon || ok)
+            {
+                self.n.call("SET_CURRENT_PED_WEAPON", &[ped[0], ped[1], u64::from(h), 1, 0, 0, 0, 4]);
+            }
+        }
+    }
+
+    /// One give of a copy's loadout ended; the loadout's line is logged when the last one has.
+    fn stow_ended(&mut self, ped: GameRef, weapon: u32, ok: bool) {
+        let Some(s) = self.stowing.get_mut(&ped) else { return };
+        if !s.left.remove(&weapon) {
+            return;
+        }
+        if !ok {
+            s.failed.push(weapon);
+        }
+        if s.left.is_empty()
+            && let Some(s) = self.stowing.remove(&ped)
+        {
+            let failed: Vec<String> = s.failed.iter().map(|w| format!("{w:#010x}")).collect();
+            ffi::log(&format!(
+                "vimp: loadout: a player's copy was given {} of {} weapons{}",
+                s.asked - s.failed.len(),
+                s.asked,
+                if failed.is_empty() { String::new() } else { format!(" (failed: {})", failed.join(", ")) }
+            ));
         }
     }
 
     /// Larp's give wrapper (VI_GIVE_ITEM_TO_PED_ASYNC, the one VI Menu gives weapons with): the
     /// ped (2 cells), the 48-byte give request (weapon at +0x10, 1 at +0x18, ammo at +0x1C, reason
-    /// 0xE4DF46D5 at +0x24, equip at +0x28), token 0, the task type.
-    fn give_weapon(&mut self, ped: GameRef, weapon: u32) -> bool {
-        if self.give_off || self.given.contains(&(ped, weapon)) {
-            return false;
+    /// 0xE4DF46D5 at +0x24, equip at +0x28: only the weapon the copy is to hold), token 0, the
+    /// task type.
+    fn give_weapon(&mut self, ped: GameRef, weapon: u32) -> Give {
+        if self.given.contains(&(ped, weapon)) {
+            return Give::Had;
         }
+        if self.give_off {
+            return Give::Off;
+        }
+        let equip = self.held.get(&ped) == Some(&weapon);
         let mut b = [0u8; 48];
         b[0x10..0x14].copy_from_slice(&weapon.to_le_bytes());
         b[0x18..0x1C].copy_from_slice(&1u32.to_le_bytes());
         b[0x1C..0x20].copy_from_slice(&9999u32.to_le_bytes());
         b[0x24..0x28].copy_from_slice(&0xE4DF_46D5u32.to_le_bytes());
-        b[0x28..0x2C].copy_from_slice(&1u32.to_le_bytes());
+        b[0x28..0x2C].copy_from_slice(&u32::from(equip).to_le_bytes());
         let mut a = [0u64; 13];
         a[0] = ped[0];
         a[1] = ped[1];
@@ -681,25 +918,28 @@ impl LarpGame {
         a[9] = 0xF80;
         match crate::look::task_call(GIVE_WRAPPER, &a) {
             Ok((task, pin)) => {
-                self.given.insert((ped, weapon));
-                if self.given.len() > 512 {
+                if self.given.len() > 1024 {
                     self.given.clear();
                 }
+                self.given.insert((ped, weapon));
                 self.giving.push((ped, weapon, task, pin, Instant::now()));
-                ffi::log(&format!("vimp: weapons: giving {weapon:#010x} to a player's ped"));
-                true
+                ffi::log(&format!("vimp: weapons: giving {weapon:#010x} to a player's ped{}", if equip { "" } else { " (stowed)" }));
+                Give::Started
             }
             Err(rc) => {
                 if matches!(rc, -2 | -3 | -100) {
                     self.give_off = true;
                     ffi::log(&format!("vimp: weapons: larp has no give wrapper (status {rc}); replicas hold no guns (a larp from 2026-12-07 or later has it)"));
-                } else if !self.give_retry.iter().any(|r| r.0 == ped && r.1 == weapon) {
-                    if rc != ffi::SCRIPT_NOT_READY {
-                        ffi::log(&format!("vimp: weapons: giving {weapon:#x} to a player's ped failed (status {rc}); trying again"));
+                    Give::Off
+                } else {
+                    if !self.give_retry.iter().any(|r| r.0 == ped && r.1 == weapon) {
+                        if rc != ffi::SCRIPT_NOT_READY {
+                            ffi::log(&format!("vimp: weapons: giving {weapon:#x} to a player's ped failed (status {rc}); trying again"));
+                        }
+                        self.give_retry.push((ped, weapon, 0));
                     }
-                    self.give_retry.push((ped, weapon, 0));
+                    Give::Later
                 }
-                false
             }
         }
     }
@@ -1214,15 +1454,98 @@ impl Game for LarpGame {
 
     /// SET_CURRENT_PED_WEAPON(ped, hash, 1, 0, 0, 0, 4): the game's scripts (417
     /// calls in the scripts pass 1 as the third argument). A replica ped that does not own the
-    /// weapon may refuse it (GIVE_WEAPON_TO_PED is not in this build's name table).
+    /// weapon may refuse it (GIVE_WEAPON_TO_PED is not in this build's name table), so it is
+    /// given first and held once the give is done (pump_gives). 0 (its player put the weapon
+    /// away): the unarmed one, which every ped has.
     fn ped_weapon(&mut self, ped: GameRef, weapon: u32) {
-        if weapon == 0 {
+        let unarmed = self.unarmed(ped);
+        let put_away = weapon == 0 || weapon == unarmed || weapon == UNARMED;
+        let w = if put_away { unarmed } else { weapon };
+        if self.held.len() > 256 {
+            self.held.clear();
+        }
+        self.held.insert(ped, w);
+        if put_away || self.give_weapon(ped, w) == Give::Had {
+            self.n.call("SET_CURRENT_PED_WEAPON", &[ped[0], ped[1], u64::from(w), 1, 0, 0, 0, 4]);
+        }
+    }
+
+    /// The pointing gesture ([`point_clip`]), upper body only, the arm turned to `at` by IK
+    /// every frame while it points.
+    fn ped_point(&mut self, ped: GameRef, at: Option<[f32; 3]>) {
+        let Some(at) = at else {
+            if let Some(p) = self.pointing.remove(&ped)
+                && p.started
+            {
+                self.stop_point(ped, p.dict, p.clip);
+            }
+            return;
+        };
+        if let Some(p) = self.pointing.get_mut(&ped) {
+            p.at = at;
+            if p.started {
+                self.aim_arm(ped, at);
+            }
             return;
         }
-        // Owned first (given), then held once the give is done (pump_gives).
-        if !self.give_weapon(ped, weapon) {
-            self.n.call("SET_CURRENT_PED_WEAPON", &[ped[0], ped[1], u64::from(weapon), 1, 0, 0, 0, 4]);
+        let model = self.model(ped);
+        let male = self.n.call("IS_PED_MALE", &[ped[0], ped[1]]).is_none_or(|r| r[0] & 0xFF != 0);
+        let (d, c) = point_clip(model, male);
+        let (dict, clip) = (vimp_proto::model::joaat(d), vimp_proto::model::joaat(c));
+        self.n.call("REQUEST_ANIM_DICT", &[u64::from(dict)]);
+        let long_ago = Instant::now().checked_sub(POINT_CHECK).unwrap_or_else(Instant::now);
+        self.pointing.insert(ped, Point { dict, clip, started: false, since: Instant::now(), checked: long_ago, at });
+        self.pump_points();
+    }
+
+    fn point_target(&mut self) -> Option<[f32; 3]> {
+        let ped = self.ped()?;
+        let heading = self.heading(ped);
+        self.camera_ray(heading, POINT_RANGE)
+    }
+
+    fn other_menu_open(&mut self) -> bool {
+        let f = *self.vimenu_open.get_or_insert_with(ffi::vimenu_menu_open);
+        // SAFETY: VI Menu's export, no arguments.
+        f.is_some_and(|f| unsafe { f() } != 0)
+    }
+
+    fn carried_weapons(&mut self, ped: GameRef) -> Option<Vec<u32>> {
+        if !self.flag("DOES_ENTITY_EXIST", ped) {
+            return None;
         }
+        let mut v = Vec::new();
+        for w in crate::weapons::ALL {
+            match self.has_weapon(ped, w) {
+                Some(true) => v.push(w),
+                Some(false) => {}
+                None => return None,
+            }
+        }
+        Some(v)
+    }
+
+    fn stow_weapons(&mut self, ped: GameRef, weapons: &[u32]) -> vimp_client::loadout::Stowed {
+        let mut out = vimp_client::loadout::Stowed::default();
+        let mut left = std::collections::HashSet::new();
+        for &w in weapons {
+            if w == 0 || w == UNARMED {
+                continue;
+            }
+            if self.given.contains(&(ped, w)) {
+                out.had += 1;
+            } else if self.give_off {
+                out.failed += 1;
+            } else if left.insert(w) {
+                self.stow_queue.push_back((ped, w));
+                out.given += 1;
+            }
+        }
+        if !left.is_empty() {
+            let asked = left.len();
+            self.stowing.insert(ped, Stowing { left, asked, failed: Vec::new() });
+        }
+        out
     }
 
     /// SHOOT_SINGLE_BULLET_BETWEEN_COORDS(from, to, damage, 1, weapon, owner ped, 1, -1.0, 0):
@@ -1831,6 +2154,20 @@ impl Game for LarpGame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn point_clips() {
+        assert_eq!(vimp_proto::model::model_key("player_story000_01"), JASON);
+        assert_eq!(vimp_proto::model::model_key("player_story000_00"), LUCIA);
+        assert_eq!(point_clip(JASON, true).1, "j_neutr_point_frontmid_r_001");
+        // The dictionaries' hashes as the scripts have them.
+        assert_eq!(vimp_proto::model::joaat(point_clip(JASON, true).0), 0x6CEC_3DA5);
+        assert_eq!(vimp_proto::model::joaat(point_clip(LUCIA, false).0), 0xB339_6858);
+        assert_eq!(vimp_proto::model::joaat("upperbody_filter"), UPPERBODY_FILTER);
+        assert_eq!(point_clip(LUCIA, false).1, "lu_neutr_point_frontmid_r_001");
+        assert_eq!(point_clip(1, true), ("gameplay@gestures@amb@male@common@silent@standing", "m_pos_point_frontmid_r_001"));
+        assert_eq!(point_clip(1, false), ("gameplay@gestures@amb@female@common@silent@standing", "f_cheer_point_fronthigh_r_001"));
+    }
 
     #[test]
     fn task_results() {

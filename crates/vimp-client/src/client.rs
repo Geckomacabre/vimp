@@ -397,6 +397,8 @@ pub struct Client {
     /// player is pointing (the gesture started: sent as `flags::POINTING`).
     point_down: bool,
     pointing: bool,
+    /// Where the local player points (sent as `PlayerState::aim` with POINTING).
+    point_aim: [f32; 3],
     /// Co-op state (wanted levels, summons, votes, blips, props being looked through).
     coop: CoopState,
 }
@@ -463,6 +465,7 @@ impl Client {
             loadouts: LoadoutSender::default(),
             point_down: false,
             pointing: false,
+            point_aim: [0.0; 3],
             coop: CoopState::default(),
         }
     }
@@ -1613,17 +1616,21 @@ impl Client {
             && !blocked
             && local.is_some_and(|l| l.vehicle.is_none() && !l.state.has(flags::DEAD) && !l.state.has(flags::RAGDOLL))
             && !g.other_menu_open();
-        if want == self.pointing {
-            return;
+        match local {
+            Some(l) if want => {
+                // Every frame: the arm follows the camera.
+                let at = g.point_target().unwrap_or_else(|| ahead(&l.state));
+                g.ped_point(l.ped, Some(at));
+                self.point_aim = at;
+            }
+            Some(l) if self.pointing => g.ped_point(l.ped, None),
+            _ => {}
         }
-        if let Some(l) = local {
-            g.ped_point(l.ped, want);
-        }
-        self.pointing = want;
-        if !want {
+        if self.pointing && !want {
             // Stopped by a menu, a vehicle or a fall: pressed again to point again.
             self.point_down = self.point_down && !blocked;
         }
+        self.pointing = want && local.is_some();
     }
 
     fn local(&mut self, now_ms: u64) {
@@ -1650,9 +1657,6 @@ impl Client {
         }
         let mut state = local.state;
         state.flags &= !flags::POINTING;
-        if self.pointing {
-            state.flags |= flags::POINTING;
-        }
         state.vehicle = 0;
         if self.cfg.combat.combat {
             self.shots_out(&state, now_ms);
@@ -1663,6 +1667,11 @@ impl Client {
         }
         if !self.cfg.motion.stance {
             state.flags &= !(flags::CROUCHING | flags::RAGDOLL);
+        }
+        // Pointing: where to, in the aim field (copies point there, not where their viewer looks).
+        if self.pointing && !state.has(flags::AIMING | flags::SHOOTING) {
+            state.flags |= flags::POINTING;
+            state.aim = self.point_aim;
         }
         // Jumps from the motion (IS_PED_JUMPING does not read true on this build).
         if self.jump.update(&self.cfg.motion, state.vel, local.vehicle.is_some(), now_ms) {
@@ -2161,10 +2170,14 @@ impl Client {
                     }
                     // Pointing as its player does, on foot and up.
                     let point = target.has(flags::POINTING) && r.seated.is_none() && r.boarding.is_none() && !dead && !r.foot.down;
-                    if point != r.pointing {
-                        g.ped_point(entity, point);
-                        r.pointing = point;
+                    if point {
+                        // Where its player points (every frame: the arm follows).
+                        let at = if target.aim == [0.0; 3] { ahead(&target) } else { target.aim };
+                        g.ped_point(entity, Some(at));
+                    } else if r.pointing {
+                        g.ped_point(entity, None);
                     }
+                    r.pointing = point;
                     if r.seated.is_none() && r.boarding.is_none() && !dead && !r.foot.down {
                         let cur = g.entity_pos(entity);
                         let err = cur.map_or(f32::MAX, |p| dist(p, target.pos));
@@ -3289,6 +3302,12 @@ fn steer_vehicle(g: &mut dyn Game, mc: &MotionConfig, e: &mut NetEnt, entity: Ga
     let vel = motion::vehicle_velocity(mc, t, cur.unwrap_or(t.pos));
     let r = motion::vehicle_rotation_dt(mc, t, rot, dt_ms as f32 / 1000.0);
     g.steer_entity(entity, vel, r, t);
+}
+
+/// A point 30 m ahead of a player at chest height (pointing with no aim known).
+fn ahead(s: &PlayerState) -> [f32; 3] {
+    let d = combat::direction(0.0, s.heading);
+    [s.pos[0] + d[0] * 30.0, s.pos[1] + d[1] * 30.0, s.pos[2] + 0.5]
 }
 
 /// `text` with IPv4 addresses (and ports) replaced by "the server": chat lines never show one.

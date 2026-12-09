@@ -32,6 +32,8 @@ What was **seen in a real two-player game** is kept apart from what is only writ
 | ✅ | Collision with another player's parked bike | Seen working |
 | 🔧 | Clothes on other players | Were naked / missing shoes; now each copy's clothes are read back and put on again until every item is on (next release), not yet seen |
 | 🔧 | Weapons in other players' hands | Were empty-handed; fix in release w, not yet seen |
+| 📝 | Others' copies carry every weapon their player carries (stowed: holsters, a bag's body) and put their weapon away when their player does | New (`share_loadout = 1`, on), not yet seen |
+| 📝 | Point: hold B on foot and your character points (as FiveM's B); the others see it | New (`point_key = B`), not yet seen; plays the game's pointing gesture |
 | 🔧 | Standing on another player's moving boat | Knocked you over; fix in release w, the boat can still jerk |
 | 🔧 | Another player's car showing twice | Fix in release y (your game uses the car it already has), not yet seen |
 | 📝 | Co-op compass: each other player's name, distance, direction and wanted stars above the chat | In the code, not yet confirmed |
@@ -306,6 +308,7 @@ they come only from the launcher's session. An old `join` or `host` (or `VIMP_JO
 | `server_icon`, `server_banner` | | When hosting: https addresses of PNG images for the browser |
 | `server_max_players` | 0 | When hosting: most players (0: server.cfg's `sv_maxclients`) |
 | `menu_key`, `chat_key` | F7, T | The online menu and chat (only while online) |
+| `point_key` | B | Hold on foot to point (not while a menu or chat is open, or in a vehicle); others see it. Empty: off |
 | `server_cfg` | `vimp-server\server.cfg` | The listen server's config |
 | `natives`, `natives_json` | the Script Hook VI folder's `native-names.txt` | Native names (and optional signatures) for scripts |
 | `interp_delay_ms`, `send_rate` | 100, 20 | How far in the past others are shown (ms); updates you send a second |
@@ -324,6 +327,7 @@ they come only from the launcher's session. An old `join` or `host` (or `VIMP_JO
 | `population_cleanup` | 1 | Remove your own ambient peds and cars in the shared area while showing someone else's |
 | `cull_range` | 400 | Others' entities further than this (m) aren't made in your game (0: all) |
 | `appearance`, `appearance_interval_ms` | 1, 1000 | Sync clothes and hair; how often yours are read |
+| `share_loadout` | 1 | Others' copies carry every weapon their player carries, not only the one in hand |
 | `world_sync` | 1 | Follow the server's time and weather |
 | `compass`, `friend_blips` | 1, 0 | Show the others' distance, direction and wanted stars; put a map blip on them (testing) |
 | `shared_wanted` | 0 | Lose the police when a friend does (testing) |

@@ -1463,11 +1463,18 @@ fn pointing_shows_on_copies() {
     rig.until("Bob has Ann's copy", |r| r.c(b).remote_peds().iter().any(|(id, _)| *id == ida));
     let ped = rig.c(b).remote_peds().into_iter().find(|(id, _)| *id == ida).unwrap().1;
     let me = rig.g(a).player.unwrap();
-    let ann_points = |r: &Rig| r.g(a).entities[&me].pointing;
-    let copy_points = |r: &Rig| r.g(b).entities[&ped].pointing;
+    let ann_points = |r: &Rig| r.g(a).entities[&me].pointing.is_some();
+    let copy_points = |r: &Rig| r.g(b).entities[&ped].pointing.is_some();
 
+    // Ann's camera looks north-east: she and her copy point there (not where Bob's camera looks).
+    rig.g(a).camera_target = Some([800.0, 900.0, 40.0]);
+    rig.g(b).camera_target = Some([-500.0, 0.0, 0.0]);
     rig.clients[a].0.key(B, true, false);
-    rig.until("Ann and her copy point", |r| ann_points(r) && copy_points(r));
+    rig.until("Ann and her copy point where she looks", |r| {
+        r.g(a).entities[&me].pointing == Some([800.0, 900.0, 40.0]) && r.g(b).entities[&ped].pointing == Some([800.0, 900.0, 40.0])
+    });
+    rig.g(a).camera_target = Some([-800.0, 900.0, 40.0]);
+    rig.until("the arms follow her camera", |r| r.g(b).entities[&ped].pointing == Some([-800.0, 900.0, 40.0]));
     rig.clients[a].0.key(B, false, false);
     rig.until("both stop", |r| !ann_points(r) && !copy_points(r));
 

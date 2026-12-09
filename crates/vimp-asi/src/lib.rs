@@ -21,6 +21,7 @@ pub mod host;
 pub mod ini;
 pub mod look;
 mod vehctl;
+mod weapons;
 
 use std::cell::RefCell;
 use std::ffi::c_void;

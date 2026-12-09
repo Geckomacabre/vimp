@@ -82,8 +82,13 @@ pub trait Game {
     fn ped_down(&mut self, _ped: GameRef, _down: bool) {}
     /// Makes a remote ped crouch, or stand again.
     fn ped_crouch(&mut self, _ped: GameRef, _on: bool) {}
-    /// Starts the pointing gesture on a ped (the local player's or a copy), or stops it.
-    fn ped_point(&mut self, _ped: GameRef, _on: bool) {}
+    /// A ped (the local player's or a copy) points at `at` (world coordinates; said every frame
+    /// while it points: the arm follows), or stops (`None`).
+    fn ped_point(&mut self, _ped: GameRef, _at: Option<[f32; 3]>) {}
+    /// Where the local player points: far along the gameplay camera's view. None: unknown.
+    fn point_target(&mut self) -> Option<[f32; 3]> {
+        None
+    }
     /// A menu that is not vimp's is open (another plugin's, the game's pause menu): the point key
     /// does nothing meanwhile.
     fn other_menu_open(&mut self) -> bool {
