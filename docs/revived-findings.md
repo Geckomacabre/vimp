@@ -413,7 +413,7 @@ things a few times (A2, A106, A107, A119, A123, B102, B117); both are listed.
 
 | ID | Theirs | Here |
 |---|---|---|
-| A2 | Respawn position continuity; runner vehicle evidence checks | to check |
+| A2 | Respawn position continuity; runner vehicle evidence checks | respawn taken (T10); the evidence checks are their runner's, n/a |
 | A46, A64 | Runner version tag; the first plan | n/a |
 | A65 | Larp on the tester's PC, a probe DLL | n/a (their setup) |
 | A66 | Local player state and camera | to check |
@@ -751,3 +751,23 @@ compass rows.
 
 **In game.** Two players near each other: the follower's compass starts with "shared world:
 *host*'s", the host's with "shared world: yours"; walk apart past about 100 m and the rows go.
+
+## T10. A respawn or a teleport is a step, not a slide (their A2)
+
+**What they found.** [ReVIved-MP](https://github.com/DerpyLeader/ReVIved-MP), A2 (Agent A-2): a
+watcher's copy of a player who died and came back 1 km away slid through the world, shown 500 m
+off at the halfway point; they stopped blending across the dead-to-living boundary.
+
+**What vimp had.** The same blend: a copy is shown between the two samples around its time, so
+between a death and a far respawn (or any teleport) it is placed, for a frame or two, somewhere in
+between (usually under the ground), and then again.
+
+**What we did** (`interp.rs`): two samples more than 150 m apart (`JUMP_M`: a plane at full speed
+covers about 60 m between the sparsest samples) are shown as a step at the newer one, for players
+and for cars; between a dead and a living sample the step starts at 10 m, so a revive on the spot
+still blends.
+
+**Tests.** `a_respawn_or_teleport_is_a_step_not_a_slide` (vimp-client).
+
+**In game.** Have the other player die and respawn at a hospital, or use `tp`: their copy should
+vanish from the old place and appear at the new one, with nothing in between.
