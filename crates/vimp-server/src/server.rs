@@ -836,6 +836,10 @@ impl Server {
                     return;
                 }
                 let mut w = self.world.borrow_mut();
+                let now_ms = w.now_ms;
+                if !w.players.get_mut(&id).is_some_and(|p| p.hits.take(now_ms)) {
+                    return;
+                }
                 let owner = match victim {
                     Victim::Player(p) => w.is_active(p).then_some(p),
                     Victim::Entity(n) => w.entities.get(&n).map(|e| e.owner).filter(|o| *o != SERVER_ID),
@@ -900,6 +904,7 @@ impl Server {
                 loadout: None,
                 loadout_sent_ms: 0,
                 loadout_pending: false,
+                hits: crate::world::HitBudget::default(),
             },
         );
         self.conn_player.insert(conn, id);

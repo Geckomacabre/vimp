@@ -358,6 +358,8 @@ pub struct Client {
     shared: HashSet<GameRef>,
     /// The last shot sent (ms), for the shot rate cap.
     last_shot_ms: Option<u64>,
+    /// What the local player did lately that can hurt a replica (shots, the car it drives).
+    blame: combat::Blame,
     /// Population: our role, our game's ambient entities found (by probing), those asked to be
     /// networked, those networked (net id -> entity), the probe cycle and the next selection.
     pub role: Role,
@@ -446,6 +448,7 @@ impl Client {
             external: Vec::new(),
             shared: HashSet::new(),
             last_shot_ms: None,
+            blame: combat::Blame::default(),
             role: Role::Solo,
             pop_known: HashMap::new(),
             pop_pending: HashSet::new(),
@@ -1666,6 +1669,8 @@ impl Client {
         let mut state = local.state;
         state.flags &= !flags::POINTING;
         state.vehicle = 0;
+        let driving = local.vehicle.filter(|v| v.seat == -1).map(|_| (state.pos, state.speed));
+        self.blame.note(now_ms, local.ped, local.vehicle.map(|v| v.entity), state.has(flags::SHOOTING), driving);
         if self.cfg.combat.combat {
             self.shots_out(&state, now_ms);
         } else {
@@ -1981,7 +1986,8 @@ impl Client {
         let snap = self.cfg.snap_distance;
         let mc = self.cfg.motion;
         let cc = self.cfg.combat;
-        let (my_ped, my_vehicle, my_weapon) = self.world.borrow().local.map_or(([0, 0], None, 0), |l| (l.ped, l.vehicle.map(|v| v.entity), l.state.weapon));
+        let my_weapon = self.world.borrow().local.map_or(0, |l| l.state.weapon);
+        let blame = self.blame.clone();
         let mut damage = Vec::new();
         let ids: Vec<u16> = self.remotes.keys().copied().collect();
         for id in ids {
@@ -2053,9 +2059,10 @@ impl Client {
                     }
                     let dead = target.has(flags::DEAD);
                     if cc.combat || cc.friendly_fire {
-                        let out = r.health.update(&mut *g, &cc, entity, my_ped, my_vehicle, i32::from(target.health), dead, now_ms);
+                        let out = r.health.update(&mut *g, &cc, entity, &blame, i32::from(target.health), dead, now_ms);
                         if let Some(a) = out.damage {
-                            damage.push(ClientMsg::Damage { victim: Victim::Player(id), amount: a, weapon: my_weapon });
+                            let weapon = if out.cause == combat::Cause::Car { 0 } else { my_weapon };
+                            damage.push(ClientMsg::Damage { victim: Victim::Player(id), amount: a, weapon });
                         }
                         if out.respawn {
                             // Died here (our bullets, the game's), alive at its player's: remade.
@@ -2318,8 +2325,8 @@ impl Client {
         let cc = self.cfg.combat;
         let pc = self.cfg.population;
         let vc = self.cfg.vehicles;
-        let (my_ped, my_vehicle, my_weapon, my_pos) =
-            self.world.borrow().local.map_or(([0, 0], None, 0, None), |l| (l.ped, l.vehicle.map(|v| v.entity), l.state.weapon, Some(l.state.pos)));
+        let (my_vehicle, my_weapon, my_pos) = self.world.borrow().local.map_or((None, 0, None), |l| (l.vehicle.map(|v| v.entity), l.state.weapon, Some(l.state.pos)));
+        let blame = self.blame.clone();
         let mut damage = Vec::new();
         // Replicas to make: nearest first, a few at a time; none beyond the cull range.
         let spawning = self.ents.values().filter(|e| matches!(e.slot, Slot::Spawning { .. })).count();
@@ -2391,9 +2398,10 @@ impl Client {
                     // A replica: follow the owner's stream.
                     let Some(target) = e.buf.sample(now_ms) else { continue };
                     if (cc.combat || cc.friendly_fire) && e.kind != EntityKind::Object {
-                        let out = e.health.update(&mut *g, &cc, entity, my_ped, my_vehicle, i32::from(target.health), target.has(entity_flags::DEAD), now_ms);
+                        let out = e.health.update(&mut *g, &cc, entity, &blame, i32::from(target.health), target.has(entity_flags::DEAD), now_ms);
                         if let Some(a) = out.damage {
-                            damage.push(ClientMsg::Damage { victim: Victim::Entity(id), amount: a, weapon: my_weapon });
+                            let weapon = if out.cause == combat::Cause::Car { 0 } else { my_weapon };
+                            damage.push(ClientMsg::Damage { victim: Victim::Entity(id), amount: a, weapon });
                         }
                         if out.respawn && my_vehicle != Some(entity) {
                             if e.adopted {

@@ -21,6 +21,7 @@ pub mod host;
 pub mod ini;
 pub mod look;
 mod bag;
+mod hitcheck;
 mod pedguard;
 mod pending;
 mod vehctl;

@@ -170,9 +170,7 @@ they check both. vimp does not call the other three.
   item's (what a ped can be given), and fixed guns with the item hash; vimp's guns already show.
   Their binoculars pair maps to a hash vimp's table names as the Military Pistol, and their README
   lists "item in hand" as open. No usable finding.
-- **Damage between players and on NPCs, damage from cars:** theirs is shooter-decides plus "the
-  joiner reports the hit, the host fires it into the original from one metre" (A119). A design
-  change, not a fact to port; left for a separate task.
+- **Damage between players and on NPCs, damage from cars:** done in round two, see R1 below.
 - **Vehicle condition** (A114): the same natives vimp already uses (doors, windows, tyres, health
   on the 0-1 scale). Nothing new.
 - **NPC outfits as one asset** (A115), **police across players** (A116), **robbery pieces** (A123):
@@ -184,3 +182,52 @@ they check both. vimp does not call the other three.
 - **The crash while bodies are rebuilt** (their A107, 0x50B42E7): they saw it when writing asset
   references into an outfit whose assets were not streamed. vimp does not write references; `bag.rs`
   streams before applying.
+
+# Round two
+
+## R1. Damage between players and on NPCs, damage from cars (their A79, A119, B123)
+
+**What they found.** [ReVIved-MP](https://github.com/DerpyLeader/ReVIved-MP), A79: the shooter's
+game decides. A copy losing health within 1.5 s of the local player's own shot (seen as the held
+weapon's ammo going down) is a hit; hits are summed over 200 ms, and the copy's health is put back,
+so it dies when its player does and not before. A119: a copy stands a little off from the original,
+so replaying the shooter's bullet at the owner's misses; the follower reports the damage instead,
+and the host fires a bullet carrying it into the original from one metre on the shooter's side,
+owned by the shooter's body, so the ped reacts as to a shot; 300 ms later a ped whose health did
+not drop by half of it is set by hand. B123: hits and deaths get separate rate budgets on the
+server, so a burst of hits never drops a death.
+
+**What vimp had.** Shooter-decides already (FiveM's model), but a drop counted only when the game's
+damage record (HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY) named our ped or car. That record does not name
+the driver of a car that hits someone, which is the 🐞 "damage from cars doesn't show on the others'
+copies" (seen 2026-12-08). The owner applied reported damage with APPLY_DAMAGE_TO_PED only.
+
+**What we did.**
+- `vimp-client/src/combat.rs`: a `Blame` record of what the local player did lately: when it last
+  fired (the SHOOTING flag, which the game side already raises on an ammo drop) and, while it
+  drives (driver's seat only, so passengers don't report the same ram), where its car went at
+  2 m/s or more over the last second. A copy's health drop is ours when the damage record says so,
+  when we fired in the last 1.5 s, or when our car passed within 6 m of it in the last second (our
+  own rule for rams and run-overs; they have no car finding). Damage is summed per copy over
+  200 ms and sent once; a sum mostly from a ram goes with weapon 0. The copy's health is put back
+  either way while it and its owner live.
+- `vimp-asi/src/hitcheck.rs` and `apply_damage` in `game.rs`: a reported weapon hit on a ped we own
+  (not the local player) becomes a bullet with that damage, from one metre on the attacker copy's
+  side, chest high, owned by the attacker's copy (the 12-cell SHOOT_SINGLE_BULLET_BETWEEN_COORDS
+  the scripts call with damage 100). Car damage and hits on the local player still use
+  APPLY_DAMAGE_TO_PED. Every hit is checked 300 ms later: health not down by half of it is set to
+  health less the damage, or 0 (with the attacker as killer). A second hit on a ped still waiting
+  adds to the first. Logged at the 1st, 2nd, 4th, 8th ... hit that had to be set.
+- `vimp-server`: a per-player budget for damage reports, 48 a second (refilled continuously).
+  Deaths are not on it: in vimp they travel in each player's own state, not as reports.
+
+**Tests.** `combat::tests` (summing, putting back, the shot window, rams, a parked car and an old
+pass not counting), `hitcheck::tests` (bullet start, verdicts, merging and timing),
+`world::tests::hit_budget_refills_and_caps`, and the loopback test
+`damage_from_a_car_reaches_its_victim` (a drop with nobody near is put back and not sent; Bob's car
+passing at 15 m/s sends 120 with weapon 0, applied once at Ann's).
+
+**In game.** Two PCs: run a friend over and ram their car, and check their health drops on their own
+screen. Shoot an NPC the other player's game owns (shared population on): it should bleed and
+react there, and the log should show few "did not take" lines. Check copies no longer die early on
+your screen while their player lives.

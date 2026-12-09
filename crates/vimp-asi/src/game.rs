@@ -28,7 +28,7 @@ use vimp_script::natives::{c2f, f2c, pack_xy, sdk_hash, vec_of};
 
 use crate::carlook::{self, CarLooks};
 use crate::ffi;
-use crate::{bag, pedguard, pending};
+use crate::{bag, hitcheck, pedguard, pending};
 use crate::look::{Dresser, LookNatives, Worn, guarded_read, parse_worn};
 
 /// The title's "native" script program and its creation wrappers (build b99f876b74d4a77f).
@@ -294,6 +294,8 @@ pub struct LarpGame {
     /// [`FITTED_RESEND`] (it is ~650 bytes; a lost one is made good by the next).
     fitted_sent: HashMap<GameRef, (Instant, Vec<u32>)>,
     fits: carlook::Fits,
+    /// Hits others reported on peds we own, looked at once their bullet had time to land.
+    hits: hitcheck::Checks,
     /// The bag reading was found to have stopped the game last time (its marker file was left).
     bag_off: bool,
     /// Replicas whose owner holds the horn: when it was last sounded.
@@ -423,6 +425,7 @@ impl LarpGame {
             fitted_sent: HashMap::new(),
             bag_off: false,
             fits: carlook::Fits::default(),
+            hits: hitcheck::Checks::default(),
             horns: HashMap::new(),
             given: std::collections::HashSet::new(),
             giving: Vec::new(),
@@ -792,6 +795,36 @@ impl LarpGame {
         self.pump_points();
         self.pump_jumps();
         self.pump_pending();
+        self.pump_hits();
+    }
+
+    /// Reported hits whose [`hitcheck::CHECK_AFTER`] has passed: a ped the bullet (or the damage
+    /// command) did not hurt by at least half is set to its health less the damage, or killed.
+    fn pump_hits(&mut self) {
+        if self.hits.is_empty() {
+            return;
+        }
+        for c in self.hits.due(Instant::now()) {
+            if !self.flag("DOES_ENTITY_EXIST", c.ped) {
+                continue;
+            }
+            let dead = self.flag("IS_ENTITY_DEAD", c.ped);
+            let Some(now) = self.health(c.ped) else { continue };
+            match hitcheck::verdict(c.before, now, c.amount, dead) {
+                hitcheck::Verdict::Landed => self.hits.landed += 1,
+                v => {
+                    self.hits.forced += 1;
+                    let to = if let hitcheck::Verdict::Set(h) = v { h } else { 0 };
+                    self.set_health(c.ped, to, c.killer);
+                    if self.hits.forced.is_power_of_two() {
+                        ffi::log(&format!(
+                            "vimp: a reported hit of {} did not take ({} -> {now}): health set to {to}; {} landed by themselves, {} set",
+                            c.amount, c.before, self.hits.landed, self.hits.forced
+                        ));
+                    }
+                }
+            }
+        }
     }
 
     /// Cars vimp made that the title has not finished (see `pending`): each is looked at once,
@@ -1635,10 +1668,38 @@ impl Game for LarpGame {
     /// Peds: APPLY_DAMAGE_TO_PED(ped, damage, bone -1, source ped, 1, weapon):
     /// the game's scripts (1000, -1, source, 1, 0x4C9EF866). Others: their health
     /// less the damage (SET_ENTITY_HEALTH, above).
+    ///
+    /// A ped not ours to play (an NPC we own) hit by another player's weapon takes it as a
+    /// bullet from one metre off on the shooter's side, owned by the shooter's copy (ReVIved-MP's
+    /// A119; see `hitcheck`), so it reacts as to a shot. Either way the ped is looked at
+    /// [`hitcheck::CHECK_AFTER`] later and set by hand if the damage did not take.
     fn apply_damage(&mut self, entity: GameRef, kind: EntityKind, amount: i32, attacker: GameRef, weapon: u32) {
-        if kind == EntityKind::Ped && self.n.get("APPLY_DAMAGE_TO_PED").is_some() {
-            let w = if weapon == 0 { 0x4C9E_F866 } else { weapon };
-            self.n.call("APPLY_DAMAGE_TO_PED", &[entity[0], entity[1], amount.max(0) as u64, (-1i64) as u64, attacker[0], attacker[1], 1, u64::from(w)]);
+        let amount = amount.max(0);
+        if kind == EntityKind::Ped {
+            let before = self.health(entity).filter(|h| *h > 0);
+            let mine = self.ped() == Some(entity);
+            let at = self.entity_pos(entity);
+            let by = (attacker != [0, 0]).then(|| self.entity_pos(attacker)).flatten();
+            let bullet = !mine && weapon != 0 && self.n.get("SHOOT_SINGLE_BULLET_BETWEEN_COORDS").is_some();
+            let mut done = false;
+            if let (true, Some(at), Some(by)) = (bullet, at, by) {
+                let (from, to) = hitcheck::bullet(at, by);
+                self.n.call(
+                    "SHOOT_SINGLE_BULLET_BETWEEN_COORDS",
+                    &[pack_xy(from[0], from[1]), f2c(from[2]), pack_xy(to[0], to[1]), f2c(to[2]), amount as u64, 1, u64::from(weapon), attacker[0], attacker[1], 1, f2c(-1.0), 0],
+                );
+                done = true;
+            } else if self.n.get("APPLY_DAMAGE_TO_PED").is_some() {
+                let w = if weapon == 0 { 0x4C9E_F866 } else { weapon };
+                self.n.call("APPLY_DAMAGE_TO_PED", &[entity[0], entity[1], amount as u64, (-1i64) as u64, attacker[0], attacker[1], 1, u64::from(w)]);
+                done = true;
+            }
+            if let Some(h) = before {
+                if !done || !self.hits.add(entity, h, amount, attacker, Instant::now()) {
+                    // Nothing to fire it with, or too many waiting: set now.
+                    self.set_health(entity, h - amount, attacker);
+                }
+            }
             return;
         }
         if let Some(h) = self.health(entity) {

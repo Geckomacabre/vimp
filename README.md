@@ -46,6 +46,7 @@ What was **seen in a real two-player game** is kept apart from what is only writ
 | 🧪 | Falls and crouch: a copy falls when its player falls, gets up when they do, crouches with them | New, **off by default** (`stance_sync = 1` on both PCs); crouch is read with a native not yet seen working; no prone |
 | 🧪 | Shared NPCs and traffic | Didn't work; reworked in release y, **off by default** (`shared_population = 1` on both PCs) |
 | 📝 | Damage and deaths beyond explosions, aiming poses | In the code, not yet confirmed |
+| 📝 | Damage from cars: running a friend over or ramming them now counts as your hit | In the code, not yet confirmed; NPCs others' games own take your hits as a bullet there (from [ReVIved-MP](https://github.com/DerpyLeader/ReVIved-MP)) |
 | 📝 | Time and weather following the host | In the code, not yet confirmed |
 | 📝 | Car damage, lock, doors, windows, tyres, health, looks and switches | In the code, not yet confirmed |
 | 📝 | Entering and leaving cars with the game's animations | In the code, not yet confirmed |

@@ -633,6 +633,42 @@ fn shared_spawn_is_networked_while_parked() {
     assert!(rig.c(a).entity_refs().is_empty());
 }
 
+/// Bob drives a car into Ann's copy: the game here ties the damage to nobody, but Bob's car went
+/// by fast and close, so it is his to report (with no weapon), and Ann's game applies it. A copy
+/// hurt with nobody near and no shot fired is put back and nothing is sent.
+#[test]
+fn damage_from_a_car_reaches_its_victim() {
+    let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
+    let a = rig.add("Ann", [100.0, 200.0, 30.0], "");
+    let b = rig.add("Bob", [140.0, 200.0, 30.0], "");
+    rig.until("both joined", |r| r.c(a).phase == Phase::Ready && r.c(b).phase == Phase::Ready);
+    let ida = rig.c(a).me();
+    let ped_of = |r: &Rig| r.c(b).remote_peds().into_iter().find(|(p, _)| *p == ida).map(|p| p.1);
+    rig.until("Bob has Ann's copy", |r| ped_of(r).is_some());
+    let ped = ped_of(&rig).unwrap();
+    rig.run_for(100);
+    // Nobody near, nothing fired: a drop at Bob's is put back and not sent.
+    rig.g(b).hurt(ped, 30, [0, 0]);
+    rig.run_for(500);
+    assert_eq!(rig.g(a).local.health, 200);
+    assert_eq!(rig.g(b).entities[&ped].health, 200, "put back");
+    // Bob drives by at 15 m/s, 4 m from her copy; it loses 120 there.
+    {
+        let mut g = rig.g(b);
+        let car = g.make(EntityKind::Vehicle, 0xB0B, [104.0, 200.0, 30.0], 0.0);
+        g.local_vehicle = Some(car);
+        g.local.pos = [104.0, 200.0, 30.0];
+        g.local.speed = 15.0;
+    }
+    rig.run_for(100);
+    rig.g(b).hurt(ped, 120, [0, 0]);
+    rig.until("Ann took 120 from Bob's car", |r| r.g(a).local.health == 80);
+    let g = rig.g(a);
+    let me = g.player.unwrap();
+    assert_eq!(g.entities[&me].damage_taken.len(), 1, "once");
+    assert_eq!((g.entities[&me].damage_taken[0].0, g.entities[&me].damage_taken[0].2), (120, 0), "no weapon: a car");
+}
+
 /// Combat (FiveM's model): Ann's weapon and aim show on her copy at Bob's and her shots are
 /// replayed there; Bob shooting Ann's copy sends the damage to Ann, whose game applies it and whose
 /// health comes back to Bob's copy; Ann dies and her copy dies. `sv_friendlyFire 0` stops damage.

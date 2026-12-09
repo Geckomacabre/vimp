@@ -41,6 +41,42 @@ pub struct Player {
     pub loadout: Option<Vec<u32>>,
     pub loadout_sent_ms: u64,
     pub loadout_pending: bool,
+    /// Damage reports it may still send (see [`HitBudget`]).
+    pub hits: HitBudget,
+}
+
+/// Damage reports a player may send: [`HitBudget::PER_S`] a second, up to that many at once.
+/// Clients sum their hits on one target over 200 ms, so a fair player sends 5 a second a target;
+/// this keeps a broken or cheating one from flooding everyone's games. Deaths do not go this way
+/// (they are in each player's own state), so a burst of hits never holds one back (ReVIved-MP's
+/// B123 kept the two on separate budgets for the same reason).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HitBudget {
+    tokens: f32,
+    at_ms: u64,
+}
+
+impl Default for HitBudget {
+    fn default() -> Self {
+        Self { tokens: Self::PER_S, at_ms: 0 }
+    }
+}
+
+impl HitBudget {
+    pub const PER_S: f32 = 48.0;
+
+    /// One report at `now_ms`: true when there is room for it.
+    pub fn take(&mut self, now_ms: u64) -> bool {
+        let dt = now_ms.saturating_sub(self.at_ms) as f32 / 1000.0;
+        self.at_ms = self.at_ms.max(now_ms);
+        self.tokens = (self.tokens + dt * Self::PER_S).min(Self::PER_S);
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// A player's looks are passed on at most this often (ms); the last one always goes.
@@ -398,8 +434,24 @@ mod tests {
                 loadout: None,
                 loadout_sent_ms: 0,
                 loadout_pending: false,
+                hits: HitBudget::default(),
             },
         );
+    }
+
+    #[test]
+    fn hit_budget_refills_and_caps() {
+        let mut b = HitBudget::default();
+        let sent = (0..100).filter(|_| b.take(1000)).count();
+        assert_eq!(sent, HitBudget::PER_S as usize, "a burst: the budget and no more");
+        assert!(!b.take(1000));
+        // Half a second later: half a budget.
+        let sent = (0..100).filter(|_| b.take(1500)).count();
+        assert_eq!(sent, (HitBudget::PER_S / 2.0) as usize);
+        // A long silence refills no further than the cap; a clock going back takes nothing.
+        let sent = (0..100).filter(|_| b.take(60_000)).count();
+        assert_eq!(sent, HitBudget::PER_S as usize);
+        assert!(!b.take(59_000));
     }
 
     fn roles(w: &World) -> Vec<(u16, u16, Vec<u16>)> {
