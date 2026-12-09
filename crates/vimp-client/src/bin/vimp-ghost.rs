@@ -47,7 +47,7 @@ fn args() -> Result<Args, String> {
         follow: None,
         delay: Duration::from_secs(8),
         gap: 2.0,
-        car_gap: 7.0,
+        car_gap: 12.0,
         password: String::new(),
         circle: None,
         log: None,
@@ -76,7 +76,7 @@ fn args() -> Result<Args, String> {
                 a.circle = Some([n[0], n[1], n[2]]);
             }
             "--log" => a.log = Some(v()?.into()),
-            "-h" | "--help" => return Err("usage: vimp-ghost [--server 127.0.0.1:30120] [--name Ghost] [--follow NAME] [--delay 8] [--password X] [--gap 2] [--car-gap 7] [--circle x,y,z] [--log FILE]".into()),
+            "-h" | "--help" => return Err("usage: vimp-ghost [--server 127.0.0.1:30120] [--name Ghost] [--follow NAME] [--delay 8] [--password X] [--gap 2] [--car-gap 12] [--circle x,y,z] [--log FILE]".into()),
             _ => return Err(format!("unknown option {k} (--help)")),
         }
     }
@@ -153,6 +153,9 @@ fn main() {
     let mut their_detail: CarDetail = None;
     // How much longer than `delay` the replay runs behind: it grows while the ghost waits at its gap.
     let mut held_back = Duration::ZERO;
+    // The followed player's last vehicle: once they step out of it (onto a boat deck to fish), it still
+    // sits there, and the ghost's boat drove into it (2026-12-08).
+    let mut their_last_vehicle = 0u32;
     let mut last_frame = Instant::now();
     let mut holding = false;
     loop {
@@ -246,6 +249,7 @@ fn main() {
                         }
                     }
                     if state.vehicle != 0 {
+                        their_last_vehicle = state.vehicle;
                         their_detail = c.vehicle_detail_of(state.vehicle).cloned();
                     }
                     if seen.back().is_none_or(|m| m.state.time_ms != state.time_ms) {
@@ -303,10 +307,18 @@ fn main() {
             // Too near where the followed player is now: wait there (the replay clock stands still)
             // until they move on, standing or braking.
             let live_now = seen.back().map(|x| (x.state.pos, x.state.vehicle != 0));
+            let their_car_pos = (their_last_vehicle != 0).then(|| c.entity_latest(their_last_vehicle).map(|s| s.pos)).flatten();
+            let ghost_has_car = car.is_some();
             let blended = blended.map(|mut m| {
                 if let Some((live, live_in_car)) = live_now {
-                    let d = ((live[0] - m.state.pos[0]).powi(2) + (live[1] - m.state.pos[1]).powi(2)).sqrt();
-                    let gap = if live_in_car || m.car.is_some() { a.car_gap } else { a.gap };
+                    let flat = |p: [f32; 3]| ((p[0] - m.state.pos[0]).powi(2) + (p[1] - m.state.pos[1]).powi(2)).sqrt();
+                    // The nearer of them and the vehicle they left, while they are still by it (a car they
+                    // parked and walked away from must not keep the replay from parking there).
+                    let by_it = their_car_pos.filter(|v| (v[0] - live[0]).hypot(v[1] - live[1]) < 15.0);
+                    let d = by_it.map_or(flat(live), |v| flat(live).min(flat(v)));
+                    // The car gap holds while the ghost still has its car (the replay stepping out of it
+                    // near them dropped it to the 2 m walking gap and its boat drifted into theirs).
+                    let gap = if live_in_car || m.car.is_some() || ghost_has_car { a.car_gap } else { a.gap };
                     let near = d < gap;
                     if near != holding {
                         holding = near;
@@ -315,7 +327,8 @@ fn main() {
                         }
                     }
                     if near {
-                        held_back = (held_back + dt).min(Duration::from_secs(60));
+                        // Capped at 30 min: at 60 s it ran on while they stood fishing and its boat crept into theirs.
+                        held_back = (held_back + dt).min(Duration::from_secs(1800));
                         m.state.vel = [0.0; 3];
                         if let Some(c) = m.car.as_mut() {
                             c.pedals = Some([0.0, 1.0, 0.0]);
