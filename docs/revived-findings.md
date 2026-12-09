@@ -441,7 +441,7 @@ things a few times (A2, A106, A107, A119, A123, B102, B117); both are listed.
 | A96 | A standing player's changes reach the others late | to check |
 | A97 | Two-game list of small faults | to check |
 | A98 | Gun type (two hashes per held item) | equal (round one, 5b) |
-| A99 | On-foot desync: wandering bodies | to check |
+| A99 | On-foot desync: wandering bodies | taken, the two rules vimp lacked (T1); the rest equal: vimp already places a copy more than `ped_snap` (3 m) off, or stuck for 2 s, or at another height |
 | A100 | Time of day from the server's clock | to check |
 | A101 | Parked cars the same for everyone | to check |
 | A102 | Jump, climb, crouch, standing on things | taken (round one, 4) |
@@ -500,3 +500,30 @@ things a few times (A2, A106, A107, A119, A123, B102, B117); both are listed.
 | (none) | Tester kit; Send-Logs; Join-Larp remembers answers; ten sessions of logs | to check |
 | (none) | Launcher Legal, Saves and Sessions pages | to check |
 | (none) | Motorbikes, boats, planes; passengers | to check |
+
+## T1. A standing copy that can't get back is placed; aim turns it only near its spot (their A99)
+
+**What they found.** [ReVIved-MP](https://github.com/DerpyLeader/ReVIved-MP), A99: a standing
+player's body was seen wandering 3.6-14 m off. Bodies close to their goal got no task, the game's
+own ped behaviour moved them, and forcing the aim heading on a body that was walking back made it
+walk away. They place a body more than 8 m off, 3 m off in height, or 1.5 m (standing) / 3.5 m
+(moving) off for 1.2 s / 2.5 s, hold a standing body still, and force the aim heading only within
+1 m. After that, 7 of 7 samples were 0.1 m off.
+
+**What vimp had.** Most of it: a copy is placed when more than `ped_snap` (3 m) off, when stuck more
+than 3 m off for 2 s, when its player is at another height (round one, 4), and a standing copy
+more than 0.6 m off walks back. Copies have the game's own reactions blocked. Two gaps: a
+standing copy 0.6-3 m off that can't walk back (a car, a wall in the way) stayed off for good, and
+an aiming copy was turned to its aim every frame wherever it stood.
+
+**What we did** (`motion::StandRule`, `drive_on_foot`): a copy whose player stands still (not
+jumping, climbing or down) and that is more than 1.5 m off for 1.2 s is placed. An aiming copy is
+turned to its aim only within 1 m of its player's spot; further, its walk task is left alone.
+
+**Tests.** `motion::tests::a_standing_copy_off_its_spot_is_placed_after_a_while`; the loopback
+motion tests still pass.
+
+**In game.** Stand still next to a car or a wall with the other player's copy pushed off (drive
+into it gently): it should be back on the spot within about a second. Aim while walking: the copy
+should not walk off the wrong way.
+

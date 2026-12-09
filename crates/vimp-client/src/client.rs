@@ -182,6 +182,8 @@ struct Foot {
     down: bool,
     crouched: bool,
     duck_next_ms: u64,
+    /// Standing off its player's spot ([`motion::StandRule`]).
+    stand: motion::StandRule,
 }
 
 /// A remote player's ped getting into (`net` the vehicle's net id, `seat`) or out of (`leaving`)
@@ -2273,12 +2275,15 @@ impl Client {
                             r.weapon = target.weapon;
                         }
                         let aiming = r.seated.is_none() && target.has(flags::AIMING | flags::SHOOTING) && target.aim != [0.0; 3];
-                        if aiming {
+                        // Turned to its aim only near its player's spot (their A99: turning a copy
+                        // that walks back sends it the wrong way).
+                        let near_spot = g.entity_pos(entity).is_some_and(|p| dist(p, target.pos) <= motion::AIM_TURN_M);
+                        if aiming && near_spot {
                             g.ped_aim(entity, Some(target.aim), combat::heading_to(target.pos, target.aim));
                         } else if r.aiming {
                             g.ped_aim(entity, None, target.heading);
                         }
-                        r.aiming = aiming;
+                        r.aiming = aiming && near_spot;
                     }
                 }
             }
@@ -3384,6 +3389,16 @@ fn drive_on_foot(g: &mut dyn Game, mc: &MotionConfig, r: &mut Foot, ped: GameRef
             r.next_task_ms = 0;
             return true;
         }
+    }
+    // Its player stands still and it can't get back to the spot: put there.
+    let standing = plan.is_some_and(|p| p.blend.is_none()) && !jumping && !climbing && !r.down;
+    if r.stand.update(standing, err, now_ms) {
+        g.place_ped(ped, t);
+        r.moving = false;
+        r.blend = None;
+        r.pending = None;
+        r.next_task_ms = 0;
+        return true;
     }
     let mut blend = plan.and_then(|p| p.blend);
     match (blend, r.blend) {

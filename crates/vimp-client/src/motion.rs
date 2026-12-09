@@ -181,6 +181,38 @@ pub const DUCK_MS: u32 = 2600;
 /// ... again this often (a timed duck, re-issued, as ReVIved-MP's A102 holds a crouched body).
 pub const DUCK_EVERY_MS: u64 = 2000;
 
+/// A copy whose player stands still, off the spot by more than this (m) for [`STAND_OFF_MS`], is
+/// put there. Walking back (above 0.6 m) fails when something is in the way, and the stuck rule
+/// only counts above `ped_snap` (3 m), so a blocked copy could stand 1-3 m off for good. After
+/// ReVIved-MP's A99 (DerpyLeader): a standing body more than 1.5 m off for 1.2 s is placed.
+pub const STAND_OFF_M: f32 = 1.5;
+pub const STAND_OFF_MS: u64 = 1200;
+/// A copy aiming is turned to its aim only this near its player's spot (m): further, turning it
+/// every frame fights its walk task and it walks off the wrong way (their A99, the same fault).
+pub const AIM_TURN_M: f32 = 1.0;
+
+/// [`STAND_OFF_M`] over time.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StandRule {
+    since: Option<u64>,
+}
+
+impl StandRule {
+    /// `standing`: its player stands still (and the copy is up). True: place it now.
+    pub fn update(&mut self, standing: bool, err: f32, now_ms: u64) -> bool {
+        if !standing || err <= STAND_OFF_M {
+            self.since = None;
+            return false;
+        }
+        let since = *self.since.get_or_insert(now_ms);
+        if now_ms.saturating_sub(since) >= STAND_OFF_MS {
+            self.since = None;
+            return true;
+        }
+        false
+    }
+}
+
 /// A copy on foot at another height than its player (they stand on a car, a wall, a roof the copy
 /// walked around or under): put at its player's spot once it has been off for a while, and kept
 /// there while its player stands if that happens twice in a row (what it should stand on is not
@@ -979,5 +1011,21 @@ mod tests {
         assert!(overturned(&t, Some([3.0, 0.0, 0.0])));
         assert!(!overturned(&t, Some([0.1, 0.1, 0.0])));
         assert!(!overturned(&t, None));
+    }
+
+    #[test]
+    fn a_standing_copy_off_its_spot_is_placed_after_a_while() {
+        let mut r = StandRule::default();
+        assert!(!r.update(true, 2.0, 0));
+        assert!(!r.update(true, 2.0, STAND_OFF_MS - 1));
+        assert!(r.update(true, 2.0, STAND_OFF_MS), "1.5 m+ off for 1.2 s");
+        assert!(!r.update(true, 2.0, STAND_OFF_MS + 1), "counted again from the placing");
+        // Close enough, or its player moves: the count starts over.
+        let mut r = StandRule::default();
+        r.update(true, 2.0, 0);
+        r.update(true, 1.0, 600);
+        assert!(!r.update(true, 2.0, STAND_OFF_MS));
+        r.update(false, 2.0, 2 * STAND_OFF_MS);
+        assert!(!r.update(true, 2.0, 2 * STAND_OFF_MS + 100));
     }
 }
