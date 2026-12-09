@@ -44,6 +44,7 @@ pub struct Player {
     /// Damage reports it may still send (see [`RateBudget`]), and armed-ped reports.
     pub hits: RateBudget,
     pub combat: RateBudget,
+    pub coop: RateBudget,
     /// The last player whose damage report hurt it, and when (ms): its killer if it dies soon.
     pub last_hit: Option<(u16, u64)>,
     /// Its last state said it was dead.
@@ -56,7 +57,9 @@ pub struct Player {
 /// sends 5 a second a target; this keeps a broken or cheating one from flooding everyone's games.
 /// Deaths do not go this way (they are in each player's own state), so a burst of hits never holds
 /// one back (ReVIved-MP's B123 kept the two on separate budgets for the same reason). Armed peds
-/// ([`COMBAT_PER_S`]): a population host reports each on change and every 3 s.
+/// ([`COMBAT_PER_S`]): a population host reports each on change and every 3 s. Co-op messages
+/// ([`COOP_PER_S`]: wanted levels, quick chat, summons, mission status, skip votes): each goes on
+/// a change, so a fair game sends a few a second at most (ReVIved-MP rate-limits wanted too).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RateBudget {
     tokens: f32,
@@ -66,6 +69,7 @@ pub struct RateBudget {
 
 pub const HIT_PER_S: f32 = 48.0;
 pub const COMBAT_PER_S: f32 = 40.0;
+pub const COOP_PER_S: f32 = 10.0;
 
 impl RateBudget {
     pub fn new(per_s: f32) -> Self {
@@ -78,6 +82,10 @@ impl RateBudget {
 
     pub fn combat() -> Self {
         Self::new(COMBAT_PER_S)
+    }
+
+    pub fn coop() -> Self {
+        Self::new(COOP_PER_S)
     }
 
     /// One report at `now_ms`: true when there is room for it.
@@ -453,10 +461,23 @@ mod tests {
                 loadout_pending: false,
                 hits: RateBudget::hits(),
                 combat: RateBudget::combat(),
+                coop: RateBudget::coop(),
                 last_hit: None,
                 dead: false,
             },
         );
+    }
+
+    #[test]
+    fn coop_messages_have_a_budget_of_their_own() {
+        let mut w = World::new("t", 8);
+        player(&mut w, 1, [0.0; 3]);
+        let p = w.players.get_mut(&1).unwrap();
+        let sent = (0..50).filter(|_| p.coop.take(1000)).count();
+        assert_eq!(sent, COOP_PER_S as usize, "a flood of quick chat or wanted levels: ten go");
+        // The other budgets are untouched by it.
+        assert!(p.hits.take(1000) && p.combat.take(1000));
+        assert!(p.coop.take(1100), "a tenth of a second later: one more");
     }
 
     #[test]

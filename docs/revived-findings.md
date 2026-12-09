@@ -496,7 +496,7 @@ things a few times (A2, A106, A107, A119, A123, B102, B117); both are listed.
 | (none) | Teleport menu with named places | to check |
 | (none) | Crash or rejoin under the same name; bad connections | rejoin taken (T4); bad connections equal (vimp-net: heartbeats, a 10 s timeout, interpolation that holds a frozen player still) |
 | (none) | Death slow motion stays local | to check |
-| (none) | Server pacing: join backlog, NPC combat and wanted limits | to check |
+| (none) | Server pacing: join backlog, NPC combat and wanted limits | wanted (with all co-op messages) taken (T14); NPC combat equal (40 a second a player, owner only); join backlog equal by design (T14: why) |
 | (none) | Tester kit; Send-Logs; Join-Larp remembers answers; ten sessions of logs | Send-Logs taken (R4); ten sessions of logs taken (T7); remembering answers equal (vimp-launcher.ini keeps the name, folders, port, host settings, favourite and 12 recent servers, the last list); the tester kit equal (vimp's packs: launcher, play.bat, README, the updater) |
 | (none) | Launcher Legal, Saves and Sessions pages | Legal taken (T7); Saves equal (vimp's launcher has a Saves page); Sessions page open: the client logs it would read are larp's play logs, and a page of per-session stats is a feature of its own |
 | (none) | Motorbikes, boats, planes; passengers | to check |
@@ -852,3 +852,27 @@ needs the same kind of part check first.
 **In game.** Shared population on, two players far apart on a busy road: shoot NPCs near the edge
 of the shared area from the follower's game. No crash; the log may say "a far ped has no health
 part" a few times.
+
+## T14. A rate limit on wanted levels and the other co-op messages (their server pacing)
+
+**What they found.** [ReVIved-MP](https://github.com/DerpyLeader/ReVIved-MP), 0.0.65 server work
+(Agent B): the join backlog of car looks and outfits is paced so it can't stall other events, and
+NPC combat and wanted messages have rate limits.
+
+**What vimp had.** Budgets on damage reports (48 a second, R1) and on armed-NPC reports (40 a
+second, owner only); looks are passed on at most every 250 ms. Co-op messages (wanted level, quick
+chat, summons, mission status, skip votes) were passed on as they came.
+
+**What we did.** A third budget, 10 a second a player, for co-op messages (`COOP_PER_S`); a fair
+game reads its wanted level and mission every 500 ms and sends only changes, so it never meets it.
+
+**Not taken: pacing the join backlog.** vimp sends a joiner everything (players, looks, loadouts,
+state bags, entities with their details and outfits, time and weather) in one go on the reliable
+channel, ahead of anything that happens after. Paced, a live change could overtake an older backlog
+entry for the same thing (an entity deleted before its creation arrives, a newer car look replaced
+by the older one), which their pacing has to guard against; vimp-net's window takes the backlog of
+a full server in a few hundred milliseconds.
+
+**Tests.** `coop_messages_have_a_budget_of_their_own` (vimp-server).
+
+**In game.** Nothing to see: wanted levels, quick chat and summons work as before.

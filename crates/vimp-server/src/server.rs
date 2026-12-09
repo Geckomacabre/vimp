@@ -809,6 +809,10 @@ impl Server {
                 // Passed on as it is (the receiving game decides; a summon is only a request):
                 // to one player that is here, or to everyone else.
                 let mut w = self.world.borrow_mut();
+                let now_ms = w.now_ms;
+                if !w.players.get_mut(&id).is_some_and(|p| p.coop.take(now_ms)) {
+                    return;
+                }
                 if to == SERVER_ID {
                     w.send(Target::AllExcept(id), ServerMsg::Coop { from: id, msg });
                 } else if to != id && w.players.contains_key(&to) {
@@ -972,6 +976,7 @@ impl Server {
                 loadout_pending: false,
                 hits: crate::world::RateBudget::hits(),
                 combat: crate::world::RateBudget::combat(),
+                coop: crate::world::RateBudget::coop(),
                 last_hit: None,
                 dead: false,
             },
