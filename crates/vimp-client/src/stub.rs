@@ -40,6 +40,10 @@ pub struct StubEntity {
     pub shots: Vec<([f32; 3], [f32; 3], u32)>,
     pub damage_taken: Vec<(i32, GameRef, u32)>,
     pub aiming_at: Option<[f32; 3]>,
+    /// The gadget use last applied (`ped_gadget`): flashlight lit, item-interaction state, and
+    /// how many times it was said.
+    pub gadget: (bool, u32),
+    pub gadget_calls: u32,
     /// Population: made by the game itself (ambient), not by a script or vimp.
     pub ambient: bool,
     /// Vehicles: the last steering bias given, and whether the engine was started.
@@ -187,6 +191,8 @@ impl StubGame {
                 shots: Vec::new(),
                 damage_taken: Vec::new(),
                 aiming_at: None,
+                gadget: (false, 0),
+                gadget_calls: 0,
                 ambient: false,
                 steer: None,
                 steering: None,
@@ -445,6 +451,12 @@ impl Game for StubGame {
     fn ped_weapon(&mut self, ped: GameRef, weapon: u32) {
         if let Some(e) = self.entities.get_mut(&ped) {
             e.weapon = weapon;
+        }
+    }
+    fn ped_gadget(&mut self, ped: GameRef, _weapon: u32, light: bool, item_state: u32) {
+        if let Some(e) = self.entities.get_mut(&ped) {
+            e.gadget = (light, item_state);
+            e.gadget_calls += 1;
         }
     }
     fn carried_weapons(&mut self, ped: GameRef) -> Option<Vec<u32>> {

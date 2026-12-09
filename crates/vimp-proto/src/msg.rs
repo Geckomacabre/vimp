@@ -14,7 +14,7 @@ use crate::vehicle::{VehicleDetail, read_details, write_details};
 
 macro_rules! protocol_version {
     () => {
-        14
+        15
     };
 }
 /// Bumped on every incompatible change; Hello carries it and the server refuses others.
@@ -51,6 +51,9 @@ pub mod flags {
     pub const POINTING: u16 = 2048;
     /// Climbing or vaulting (the game's own reads): copies climb.
     pub const CLIMBING: u16 = 4096;
+    /// The flashlight in hand is lit (`PlayerState::weapon` is the flashlight); `aim` is where it
+    /// points while AIMING. Binoculars raised are AIMING with the binoculars in hand.
+    pub const LIGHT_ON: u16 = 8192;
 }
 
 /// [`EntityState::flags`].
@@ -170,6 +173,9 @@ pub struct PlayerState {
     pub weapon: u32,
     /// Where the player aims (world coordinates), while AIMING or SHOOTING.
     pub aim: [f32; 3],
+    /// The ped's item-interaction state (a 32-bit name hash; 0: no item interaction running),
+    /// e.g. the fishing rod's stages. Sent as read: copies set the same.
+    pub item_state: u32,
 }
 
 impl PlayerState {
@@ -178,7 +184,7 @@ impl PlayerState {
     }
     fn write(&self, w: &mut Writer) {
         w.u32(self.time_ms).vec3(self.pos).f32(self.heading).vec3(self.vel).f32(self.speed).u64(self.model);
-        w.var(u64::from(self.vehicle)).u8(self.seat as u8).u16(self.health).u16(self.flags).u32(self.weapon).vec3(self.aim);
+        w.var(u64::from(self.vehicle)).u8(self.seat as u8).u16(self.health).u16(self.flags).u32(self.weapon).vec3(self.aim).u32(self.item_state);
     }
     fn read(r: &mut Reader) -> Result<Self> {
         Ok(Self {
@@ -194,6 +200,7 @@ impl PlayerState {
             flags: r.u16()?,
             weapon: r.u32()?,
             aim: finite3(r.vec3()?),
+            item_state: r.u32()?,
         })
     }
 }

@@ -49,8 +49,16 @@ point_key = B
 ; Bug-report capture: saves what your game knows about every player and the nearest NPCs and
 ; cars to a file in the logs folder (send it with Send-Logs). Empty: off.
 capture_key = F9
-; Others' copies aiming take the game's aiming stance, not only face where they aim (1; not yet
-; seen working, off by default).
+; Others' copies aiming raise their weapon (or binoculars, flashlight) at where their player
+; aims, with the game's own weapon task, and their shots leave the weapon's muzzle (1; not yet
+; seen working here; 0: they only face where they aim).
+aim_task = 1
+; A copy's shot fired by the game's weapon task with the copy's own weapon (recoil, flash) in
+; place of vimp's bullet (1). Off by default (0): those bullets are real in your game and can
+; hurt on top of the hit the shooter reports.
+fire_task = 0
+; With aim_task = 0: others' copies aiming take the go-to-while-aiming stance (1; not yet seen
+; working, off by default).
 aim_pose = 0
 ; Send your car's full list of fitted items (1). Off by default: reading it takes the game's
 ; script lock and froze the game for 0.5-1 s every 3 s while driving (2026-12-09).
@@ -153,6 +161,15 @@ bag_sync = 1
 ; Loadout sync: others' copies of you carry every weapon you carry, and yours theirs (1), or
 ; only the weapon in hand (0).
 share_loadout = 1
+; Others' copies show the weapons they carry on their body (holsters and back), as the story's
+; partner does (1), or leave that to the game (0). Not yet seen working here.
+body_weapons = 1
+; A copy whose player put the weapon away also hides the weapon in its hand (1), if the game's
+; own holster leaves it out (off by default: 0; not yet seen working here).
+weapon_hide = 0
+; Gadgets: a copy whose player holds the fishing rod, binoculars or flashlight shows it in its
+; right hand as a prop (1), or holds nothing (0). The game will not give these to a copy.
+gadget_props = 1
 ; Vehicle details: others' cars show their looks (paint, neon, tint, styling), lock, broken
 ; windows, open and broken doors, burst tyres and body/engine health as their owner's game does
 ; (1), or as made (0).
@@ -309,6 +326,9 @@ mod tests {
         assert_eq!(capture_key(&Ini::parse("name = Ann\n")), 0x78, "not set: F9");
         assert_eq!(capture_key(&Ini::parse("capture_key =\n")), 0, "empty: off");
         assert!(t.flag("share_loadout"));
+        assert!(t.flag("body_weapons") && !t.flag("weapon_hide"), "body points on, hand hiding off");
+        assert!(t.flag("gadget_props"), "gadget props on");
+        assert!(t.flag("aim_task") && !t.flag("fire_task") && !t.flag("aim_pose"), "the weapon task aims; vimp's bullet fires");
         assert_eq!(point_key(&Ini::parse("point_key =
 ")), 0, "empty: off");
         assert_eq!(point_key(&Ini::parse("point_key = G

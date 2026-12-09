@@ -78,6 +78,7 @@ mod fuzz {
                 flags: self.next() as u16,
                 weapon: self.next() as u32,
                 aim: self.v3(),
+                item_state: self.next() as u32,
             }
         }
         fn es(&mut self) -> EntityState {

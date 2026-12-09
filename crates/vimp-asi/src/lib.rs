@@ -21,10 +21,13 @@ pub mod host;
 pub mod ini;
 pub mod look;
 mod bag;
+mod gadget;
+mod gadget_use;
 mod hitcheck;
 mod pedguard;
 mod pads;
 mod pending;
+mod shoot;
 mod vehctl;
 mod weapons;
 
@@ -412,12 +415,29 @@ fn run() {
     larp.bag_sync = cfg.appearance.enabled && (ini.get("bag_sync").is_empty() || ini.flag("bag_sync"));
     larp.npc_outfits = cfg.appearance.enabled && cfg.population.npc_outfits;
     larp.aim_pose = ini.flag("aim_pose");
+    larp.aim_task = ini.get("aim_task").is_empty() || ini.flag("aim_task");
+    larp.fire_task = ini.flag("fire_task");
+    ffi::log(&format!("vimp: copies aiming: aim_task {}, fire_task {}, aim_pose {}", u8::from(larp.aim_task), u8::from(larp.fire_task), u8::from(larp.aim_pose)));
     larp.car_fitted = ini.flag("car_fitted");
     larp.jack_guard = ini.get("jack_guard").is_empty() || ini.flag("jack_guard");
     larp.npc_scare = ini.get("npc_scare").is_empty() || ini.flag("npc_scare");
     larp.health_guard = ini.get("health_guard").is_empty() || ini.flag("health_guard");
     larp.teleport_wait = ini.get("teleport_wait").is_empty() || ini.flag("teleport_wait");
     larp.npc_down = ini.get("npc_down").is_empty() || ini.flag("npc_down");
+    larp.body_weapons = ini.get("body_weapons").is_empty() || ini.flag("body_weapons");
+    larp.weapon_hide = ini.flag("weapon_hide");
+    larp.gadget_props = ini.get("gadget_props").is_empty() || ini.flag("gadget_props");
+    // `rod_rot = x y z`: the fishing rod prop's turn in a copy's hand (degrees).
+    let rod: Vec<f32> = ini.get("rod_rot").split_whitespace().filter_map(|v| v.parse().ok()).collect();
+    if let ([x, y, z], Ok(mut r)) = (rod.as_slice(), gadget::ROD_ROT.lock()) {
+        *r = [*x, *y, *z];
+    }
+    ffi::log(&format!(
+        "vimp: copies' weapons: body_weapons {}, weapon_hide {}, gadget_props {}",
+        u8::from(larp.body_weapons),
+        u8::from(larp.weapon_hide),
+        u8::from(larp.gadget_props)
+    ));
     match pads::Pads::parse(ini.get("pad")) {
         Some(p) => ffi::log(&format!("vimp: {}", pads::install(p))),
         None => ffi::log(&format!("vimp: pad = {:?}: not all, none or 1-4; every controller works", ini.get("pad"))),
