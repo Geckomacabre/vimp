@@ -703,6 +703,35 @@ fn damage_from_a_car_reaches_its_victim() {
     let me = g.player.unwrap();
     assert_eq!(g.entities[&me].damage_taken.len(), 1, "once");
     assert_eq!((g.entities[&me].damage_taken[0].0, g.entities[&me].damage_taken[0].2), (120, 0), "no weapon: a car");
+    drop(g);
+    // A second ram kills her: everyone is told who did it (the death announcer, their A89).
+    rig.run_for(300);
+    rig.g(b).hurt(ped, 100, [0, 0]);
+    rig.until("Ann is dead", |r| r.g(a).local.health <= 0);
+    let said = |r: &Rig, i: usize| r.c(i).ui.chat.iter().any(|l| l.text == "Bob killed Ann");
+    rig.until("both are told Bob killed Ann", |r| said(r, a) && said(r, b));
+}
+
+/// A death with nobody to blame (or long after the last hit) is announced as "died"; with
+/// `sv_deathMessages 0` nothing is said.
+#[test]
+fn a_death_with_nobody_to_blame_is_just_a_death() {
+    for on in [true, false] {
+        let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig { death_messages: on, ..Default::default() });
+        let a = rig.add("Ann", [100.0, 200.0, 30.0], "");
+        let b = rig.add("Bob", [110.0, 200.0, 30.0], "");
+        rig.until("both joined", |r| r.c(a).phase == Phase::Ready && r.c(b).phase == Phase::Ready);
+        rig.run_for(100);
+        {
+            let mut g = rig.g(a);
+            g.local.health = 0;
+            g.local.flags |= vimp_proto::flags::DEAD;
+        }
+        rig.run_for(400);
+        let lines: Vec<String> = rig.c(b).ui.chat.iter().map(|l| l.text.clone()).collect();
+        assert_eq!(lines.iter().any(|t| t == "Ann died"), on, "{lines:?}");
+        assert!(!lines.iter().any(|t| t.contains("killed")));
+    }
 }
 
 /// Combat (FiveM's model): Ann's weapon and aim show on her copy at Bob's and her shots are

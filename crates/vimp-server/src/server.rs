@@ -79,6 +79,8 @@ pub struct ServerConfig {
     pub combat_range: f32,
     /// Damage between players (and to entities others own) is passed on (`sv_friendlyFire`).
     pub friendly_fire: bool,
+    /// A chat line when a player dies, naming who killed them (`sv_deathMessages`).
+    pub death_messages: bool,
     /// Population sync (`sv_population`): players this near share one game's ambient peds and
     /// traffic (`sv_populationRange`, m).
     pub population: bool,
@@ -119,6 +121,7 @@ impl Default for ServerConfig {
             max_entities_per_player: 64,
             combat_range: 350.0,
             friendly_fire: true,
+            death_messages: true,
             population: true,
             population_range: 85.0,
             max_population_per_player: 96,
@@ -623,9 +626,22 @@ impl Server {
             ClientMsg::State(s) => {
                 let mut w = self.world.borrow_mut();
                 let now_ms = w.now_ms;
+                let mut died = None;
                 if let Some(p) = w.players.get_mut(&id) {
+                    let dead = s.has(vimp_proto::flags::DEAD);
+                    if dead && !p.dead {
+                        died = Some((p.name.clone(), p.last_hit.filter(|h| now_ms.saturating_sub(h.1) <= KILL_CREDIT_MS).map(|h| h.0)));
+                        p.last_hit = None;
+                    }
+                    p.dead = dead;
                     p.state = Some(s);
                     p.last_state_ms = now_ms;
+                }
+                if let Some((victim, by)) = died.filter(|_| self.cfg.death_messages) {
+                    let killer = by.and_then(|k| w.players.get(&k)).map(|k| k.name.clone());
+                    let text = death_line(&victim, killer.as_deref());
+                    w.print(text.clone());
+                    w.send(Target::All, ServerMsg::ChatLine { author: String::new(), text, rgb: 0xFF9A9A });
                 }
             }
             ClientMsg::Event { name, payload } => {
@@ -865,6 +881,11 @@ impl Server {
                     Victim::Entity(n) => w.entities.get(&n).map(|e| e.owner).filter(|o| *o != SERVER_ID),
                 };
                 if let Some(owner) = owner.filter(|o| *o != id) {
+                    if let Victim::Player(p) = victim
+                        && let Some(v) = w.players.get_mut(&p)
+                    {
+                        v.last_hit = Some((id, now_ms));
+                    }
                     w.send(Target::One(owner), ServerMsg::Damage { attacker: id, victim, amount, weapon });
                 }
             }
@@ -926,6 +947,8 @@ impl Server {
                 loadout_pending: false,
                 hits: crate::world::RateBudget::hits(),
                 combat: crate::world::RateBudget::combat(),
+                last_hit: None,
+                dead: false,
             },
         );
         self.conn_player.insert(conn, id);
@@ -1191,6 +1214,18 @@ fn world_status(w: &World) -> String {
             s.transition
         ),
         None => format!("time and weather ({}): from {source}: nothing known yet", s.mode.name()),
+    }
+}
+
+
+/// A death counts as a kill by the last player to hurt the victim this recently (ms).
+pub const KILL_CREDIT_MS: u64 = 10_000;
+
+/// The death announcer's line (ReVIved-MP's A89 kill feed): "Bob killed Ann" or "Ann died".
+pub fn death_line(victim: &str, killer: Option<&str>) -> String {
+    match killer {
+        Some(k) => format!("{k} killed {victim}"),
+        None => format!("{victim} died"),
     }
 }
 

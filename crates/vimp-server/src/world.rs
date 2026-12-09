@@ -44,6 +44,10 @@ pub struct Player {
     /// Damage reports it may still send (see [`RateBudget`]), and armed-ped reports.
     pub hits: RateBudget,
     pub combat: RateBudget,
+    /// The last player whose damage report hurt it, and when (ms): its killer if it dies soon.
+    pub last_hit: Option<(u16, u64)>,
+    /// Its last state said it was dead.
+    pub dead: bool,
 }
 
 /// Reports of one kind a player may send: `per_s` a second, up to that many at once.
@@ -449,6 +453,8 @@ mod tests {
                 loadout_pending: false,
                 hits: RateBudget::hits(),
                 combat: RateBudget::combat(),
+                last_hit: None,
+                dead: false,
             },
         );
     }

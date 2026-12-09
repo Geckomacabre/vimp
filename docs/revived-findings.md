@@ -433,7 +433,7 @@ things a few times (A2, A106, A107, A119, A123, B102, B117); both are listed.
 | A85 | UI pass: tags, session bar, map blips | to check |
 | A86, B102 | Car colours; car paint is fitted items | taken (round one, 3) |
 | A87 | World tick on every frame | to check |
-| A89 | Death announcer (kill feed) | to check |
+| A89 | Death announcer (kill feed) | taken (T3) |
 | A91 | Find an aim task for bodies | to check |
 | A92 | Grey areas: native handlers read in the exe | to check |
 | A93 | Two games on one PC; viewer tests | to check |
@@ -551,4 +551,21 @@ the car Bob drove 1.5 m away stays, one copy made).
 **In game.** Get into a parked car the other player's game doesn't have there: their screen should
 show one car on the ground, and their log "a parked car stood where vehicle ... is made: removed
 first". A car you left near that spot must still be there.
+
+## T3. Death announcer (their A89)
+
+**What they had.** [ReVIved-MP](https://github.com/DerpyLeader/ReVIved-MP), A89: a line for every
+player's death, naming the killer (`REVIVED_DEATH_ALERTS=0` turns it off). vimp had none (the
+bundled resources have no death messages either).
+
+**What we did** (server, `death_line`, `sv_deathMessages`, on by default): the server notes the last
+player whose damage report hurt each player. When a player's state turns dead, everyone gets a chat
+line: "Bob killed Ann" when Bob hurt her in the last 10 s, else "Ann died". It needs no protocol
+change and works with every client.
+
+**Tests.** Loopback: `damage_from_a_car_reaches_its_victim` now ends with a second ram that kills
+Ann and both players reading "Bob killed Ann"; `a_death_with_nobody_to_blame_is_just_a_death`
+("Ann died"; nothing with `sv_deathMessages 0`).
+
+**In game.** Kill the other player: both chats show "<you> killed <them>". Fall to your death: "<you> died".
 

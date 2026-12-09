@@ -126,6 +126,8 @@ impl Boot {
                 "sv_password" => self.cfg.password = arg(1),
                 // vimp's: players hurt each other (and each other's entities); default on.
                 "sv_friendlyfire" => self.cfg.friendly_fire = !matches!(arg(1).to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"),
+                // vimp's: a chat line when a player dies, with who killed them; default on.
+                "sv_deathmessages" => self.cfg.death_messages = !matches!(arg(1).to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"),
                 // vimp's: players near each other share one game's ambient peds and traffic.
                 "sv_population" => self.cfg.population = !matches!(arg(1).to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"),
                 "sv_populationrange" => match arg(1).parse::<f32>() {
