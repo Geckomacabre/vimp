@@ -159,6 +159,9 @@ body_weapons = 1
 ; A copy whose player put the weapon away also hides the weapon in its hand (1), if the game's
 ; own holster leaves it out (off by default: 0; not yet seen working here).
 weapon_hide = 0
+; Gadgets: a copy whose player holds the fishing rod, binoculars or flashlight shows it in its
+; right hand as a prop (1), or holds nothing (0). The game will not give these to a copy.
+gadget_props = 1
 ; Vehicle details: others' cars show their looks (paint, neon, tint, styling), lock, broken
 ; windows, open and broken doors, burst tyres and body/engine health as their owner's game does
 ; (1), or as made (0).
@@ -316,6 +319,7 @@ mod tests {
         assert_eq!(capture_key(&Ini::parse("capture_key =\n")), 0, "empty: off");
         assert!(t.flag("share_loadout"));
         assert!(t.flag("body_weapons") && !t.flag("weapon_hide"), "body points on, hand hiding off");
+        assert!(t.flag("gadget_props"), "gadget props on");
         assert_eq!(point_key(&Ini::parse("point_key =
 ")), 0, "empty: off");
         assert_eq!(point_key(&Ini::parse("point_key = G

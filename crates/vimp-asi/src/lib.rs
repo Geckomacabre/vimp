@@ -21,6 +21,7 @@ pub mod host;
 pub mod ini;
 pub mod look;
 mod bag;
+mod gadget;
 mod hitcheck;
 mod pedguard;
 mod pads;
@@ -420,7 +421,13 @@ fn run() {
     larp.npc_down = ini.get("npc_down").is_empty() || ini.flag("npc_down");
     larp.body_weapons = ini.get("body_weapons").is_empty() || ini.flag("body_weapons");
     larp.weapon_hide = ini.flag("weapon_hide");
-    ffi::log(&format!("vimp: copies' weapons: body_weapons {}, weapon_hide {}", u8::from(larp.body_weapons), u8::from(larp.weapon_hide)));
+    larp.gadget_props = ini.get("gadget_props").is_empty() || ini.flag("gadget_props");
+    ffi::log(&format!(
+        "vimp: copies' weapons: body_weapons {}, weapon_hide {}, gadget_props {}",
+        u8::from(larp.body_weapons),
+        u8::from(larp.weapon_hide),
+        u8::from(larp.gadget_props)
+    ));
     match pads::Pads::parse(ini.get("pad")) {
         Some(p) => ffi::log(&format!("vimp: {}", pads::install(p))),
         None => ffi::log(&format!("vimp: pad = {:?}: not all, none or 1-4; every controller works", ini.get("pad"))),

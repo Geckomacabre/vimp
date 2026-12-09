@@ -28,7 +28,7 @@ use vimp_script::natives::{c2f, f2c, pack_xy, sdk_hash, vec_of};
 
 use crate::carlook::{self, CarLooks};
 use crate::ffi;
-use crate::{bag, hitcheck, pedguard, pending};
+use crate::{bag, gadget, hitcheck, pedguard, pending};
 use crate::look::{Dresser, LookNatives, Worn, guarded_read, parse_worn};
 
 /// The title's "native" script program and its creation wrappers (build b99f876b74d4a77f).
@@ -430,6 +430,10 @@ pub struct LarpGame {
     bags: bag::Bags,
     /// The local player's bag as last read, and when.
     bag_read: Option<(Instant, Option<bag::AssetRef>)>,
+    /// `gadget_props` (on unless 0): a copy whose player holds the fishing rod, binoculars or
+    /// flashlight shows it as a prop in its right hand (see `gadget`).
+    pub gadget_props: bool,
+    gadgets: gadget::GadgetProps,
 }
 
 /// Natives for the dresser (a borrow of LarpGame's table); `check`: a replica's worn list may be
@@ -556,6 +560,8 @@ impl LarpGame {
             bag_sync: false,
             bags: bag::Bags::default(),
             bag_read: None,
+            gadget_props: true,
+            gadgets: gadget::GadgetProps::default(),
         }
     }
 
@@ -901,6 +907,7 @@ impl LarpGame {
             let mut exists = |p: GameRef| n.call("DOES_ENTITY_EXIST", &[p[0], p[1]]).is_some_and(|r| r[0] & 0xFF != 0);
             bags.pump(&mut exists, &|p| dresser.working_on(p), &|p| dresser.dressed_at.get(&p).copied());
         }
+        self.pump_gadgets();
         self.pump_gives();
         self.pump_weapon_checks();
         self.pump_points();
@@ -1541,8 +1548,26 @@ impl LarpGame {
         Some(worn.iter().map(|w| w.key).collect())
     }
 
+    /// Copies' gadget props: made ones attached, late ones deleted, gone copies' removed.
+    fn pump_gadgets(&mut self) {
+        if self.gadgets.len() == 0 && !self.gadget_props {
+            return;
+        }
+        self.with_gadgets(|p, g| p.pump(g, Instant::now()));
+    }
+
+    /// The gadget props taken out while they call back into the game (a removal deletes through
+    /// [`Game::delete`], which looks for a prop of its own: none while taken).
+    fn with_gadgets<R>(&mut self, f: impl FnOnce(&mut gadget::GadgetProps, &mut Self) -> R) -> R {
+        let mut p = std::mem::take(&mut self.gadgets);
+        let r = f(&mut p, self);
+        self.gadgets = p;
+        r
+    }
+
     /// Lets go of every request (vimp unloading).
     pub fn cancel_spawns(&mut self) {
+        self.with_gadgets(|p, g| p.clear(g));
         self.dresser.cancel(&mut LookCtx(&mut self.n, false));
         self.bags.clear();
         for s in self.spawns.drain(..) {
@@ -1554,6 +1579,76 @@ impl LarpGame {
 
     pub fn uptime_ms(&self) -> u64 {
         self.started.elapsed().as_millis() as u64
+    }
+}
+
+/// The gadget props through vimp's spawn queue and the hand-prop natives (layouts: `gadget`).
+impl gadget::PropGame for LarpGame {
+    fn exists(&mut self, e: GameRef) -> bool {
+        e != [0, 0] && self.flag("DOES_ENTITY_EXIST", e)
+    }
+
+    /// An object at the copy (the attach moves it to the hand).
+    fn make(&mut self, model: u64, at: GameRef) -> Ticket {
+        let pos = self.coords(at).unwrap_or([0.0; 3]);
+        Game::spawn(self, EntityKind::Object, model, pos, 0.0)
+    }
+
+    /// Kept by the script that made it (SET_ENTITY_AS_MISSION_ENTITY), and known as vimp's own,
+    /// so `share_props` leaves it out.
+    fn made(&mut self, t: Ticket) -> Option<Result<GameRef, String>> {
+        match self.finished.remove(&t) {
+            Some(SpawnStatus::Done(r)) => {
+                self.kinds.insert(r, EntityKind::Object);
+                self.n.call("SET_ENTITY_AS_MISSION_ENTITY", &[r[0], r[1], 1, 1]);
+                Some(Ok(r))
+            }
+            Some(SpawnStatus::Failed(why)) => Some(Err(why)),
+            Some(SpawnStatus::Pending) => None,
+            None if self.spawns.iter().any(|s| s.ticket == t) => None,
+            None => Some(Err("unknown request".into())),
+        }
+    }
+
+    /// SET_ENTITY_COLLISION(obj, 0, 0, 0), GET_PED_BONE_INDEX(ped, tag) for PH_R_Hand (else
+    /// SKEL_R_Hand), then ATTACH_ENTITY_TO_ENTITY (14 cells) and IS_ENTITY_ATTACHED read back.
+    fn attach(&mut self, obj: GameRef, ped: GameRef) -> Result<i64, String> {
+        self.n.call("SET_ENTITY_COLLISION", &gadget::collision_off_args(obj));
+        let mut bone = -1i64;
+        for tag in [gadget::PH_R_HAND, gadget::SKEL_R_HAND] {
+            let Some(r) = self.n.call("GET_PED_BONE_INDEX", &[ped[0], ped[1], tag]) else {
+                return Err("GET_PED_BONE_INDEX is not in this build".into());
+            };
+            bone = i64::from(r[0] as u32 as i32);
+            if bone >= 0 {
+                if tag != gadget::PH_R_HAND {
+                    ffi::log("vimp: gadget: the copy has no PH_R_Hand bone: attached at SKEL_R_Hand");
+                }
+                break;
+            }
+        }
+        if bone < 0 {
+            return Err("the copy has no right hand bone".into());
+        }
+        if self.n.call("ATTACH_ENTITY_TO_ENTITY", &gadget::attach_args(obj, ped, bone as u64)).is_none() {
+            return Err("ATTACH_ENTITY_TO_ENTITY is not in this build".into());
+        }
+        if !self.flag("IS_ENTITY_ATTACHED", obj) {
+            ffi::log("vimp: gadget: IS_ENTITY_ATTACHED reads no for the prop just attached");
+        }
+        Ok(bone)
+    }
+
+    fn remove(&mut self, obj: GameRef) {
+        if self.flag("DOES_ENTITY_EXIST", obj) {
+            Game::delete(self, obj);
+        } else {
+            self.kinds.remove(&obj);
+        }
+    }
+
+    fn log(&mut self, line: &str) {
+        ffi::log(line);
     }
 }
 
@@ -1657,6 +1752,8 @@ impl Game for LarpGame {
     }
 
     fn delete(&mut self, entity: GameRef) {
+        // A copy removed takes its gadget prop along.
+        self.with_gadgets(|p, g| p.drop_ped(g, entity, "the copy is removed"));
         // A vehicle deleted while in the title's table of unfinished vehicles would stay listed.
         if self.kinds.get(&entity) == Some(&EntityKind::Vehicle) {
             self.fresh_cars.retain(|c| c.0 != entity);
@@ -1998,9 +2095,14 @@ impl Game for LarpGame {
     /// put the story characters' weapons away ([`Self::put_away`]); SET_CURRENT_PED_WEAPON(unarmed)
     /// alone left the gun in a copy's hand (2026-12-09). The hand is read back and logged a moment
     /// later (pump_weapon_checks).
+    ///
+    /// A gadget (`gadget_props`): the game will not give it to a copy, so the copy's guns are put
+    /// away and the gadget is shown as a prop in its right hand (`gadget`); any other weapon
+    /// removes that prop.
     fn ped_weapon(&mut self, ped: GameRef, weapon: u32) {
+        let gadget = self.gadget_props && self.with_gadgets(|p, g| p.set(g, ped, weapon));
         let unarmed = self.unarmed(ped);
-        let put_away = self.is_unarmed(ped, weapon);
+        let put_away = gadget || self.is_unarmed(ped, weapon);
         let w = if put_away { unarmed } else { weapon };
         if self.held.len() > 256 {
             self.held.clear();
@@ -2023,6 +2125,10 @@ impl Game for LarpGame {
             }
         }
         self.check_hand(ped, if put_away { 0 } else { w });
+        if gadget {
+            ffi::log(&format!("vimp: weapons: a player's copy holds gadget {weapon:#010x}: its guns put away, the gadget shown as a prop (gadget_props = 1)"));
+            return;
+        }
         ffi::log(&format!(
             "vimp: weapons: a player's copy {} {w:#010x}{}",
             if put_away { "puts its weapon away (holster), unarmed" } else { "draws" },
@@ -3063,6 +3169,30 @@ mod tests {
         assert_eq!(g.stow_queue.len(), 2);
         g.pump_spawns();
         assert!(g.stow_queue.is_empty() && g.stowing.is_empty() && g.giving.is_empty());
+    }
+
+    /// A gadget is not given: the copy's guns are put away and its prop asked for; without larp
+    /// the request fails cleanly and nothing stays tracked. Off, a gadget is given as before.
+    #[test]
+    fn a_gadget_is_a_prop_not_a_give() {
+        let mut g = LarpGame::new();
+        g.ped_weapon([1, 2], gadget::ROD);
+        assert_eq!(g.held.get(&[1, 2]), Some(&UNARMED), "guns put away");
+        assert!(g.giving.is_empty() && g.give_retry.is_empty() && !g.given.contains(&([1, 2], gadget::ROD)), "no give");
+        assert_eq!(g.gadgets.len(), 1);
+        assert_eq!(g.spawns.len(), 1, "one prop asked for");
+        assert_eq!(g.spawns[0].kind, EntityKind::Object);
+        assert_eq!(g.spawns[0].model, vimp_proto::model::model_key("w_sports_fishingrod_01"));
+        g.ped_weapon([1, 2], gadget::ROD);
+        assert_eq!(g.spawns.len(), 1, "the same gadget again asks nothing more");
+        g.pump_spawns();
+        assert_eq!(g.gadgets.len(), 0, "failed without larp: nothing tracked");
+        assert!(g.spawns.is_empty() && g.finished.is_empty(), "no request left behind");
+        let mut off = LarpGame::new();
+        off.gadget_props = false;
+        off.ped_weapon([1, 2], gadget::ROD);
+        assert_eq!(off.held.get(&[1, 2]), Some(&gadget::ROD), "off: held as a weapon");
+        assert!(off.spawns.is_empty() && off.gadgets.len() == 0);
     }
 
     #[test]
