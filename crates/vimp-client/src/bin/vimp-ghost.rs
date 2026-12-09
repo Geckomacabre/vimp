@@ -29,6 +29,10 @@ struct Args {
     name: String,
     follow: Option<String>,
     delay: Duration,
+    /// The closest it comes to the followed player (m) on foot, and when either is in a car: its
+    /// replay waits there until they move on (it drove into their parked car, 2026-12-08).
+    gap: f32,
+    car_gap: f32,
     password: String,
     /// Drive in a circle here (no one followed): for testing vimp with no game at all.
     circle: Option<[f32; 3]>,
@@ -42,6 +46,8 @@ fn args() -> Result<Args, String> {
         name: "Ghost".into(),
         follow: None,
         delay: Duration::from_secs(8),
+        gap: 2.0,
+        car_gap: 7.0,
         password: String::new(),
         circle: None,
         log: None,
@@ -59,6 +65,8 @@ fn args() -> Result<Args, String> {
             "--follow" => a.follow = Some(v()?),
             "--delay" => a.delay = Duration::from_secs_f32(v()?.parse::<f32>().map_err(|e| format!("--delay: {e}"))?.clamp(0.0, 60.0)),
             "--password" => a.password = v()?,
+            "--gap" => a.gap = v()?.parse::<f32>().map_err(|e| format!("--gap: {e}"))?.clamp(0.0, 50.0),
+            "--car-gap" => a.car_gap = v()?.parse::<f32>().map_err(|e| format!("--car-gap: {e}"))?.clamp(0.0, 100.0),
             "--circle" => {
                 let t = v()?;
                 let n: Vec<f32> = t.split(',').filter_map(|x| x.trim().parse().ok()).collect();
@@ -68,7 +76,7 @@ fn args() -> Result<Args, String> {
                 a.circle = Some([n[0], n[1], n[2]]);
             }
             "--log" => a.log = Some(v()?.into()),
-            "-h" | "--help" => return Err("usage: vimp-ghost [--server 127.0.0.1:30120] [--name Ghost] [--follow NAME] [--delay 8] [--password X] [--circle x,y,z] [--log FILE]".into()),
+            "-h" | "--help" => return Err("usage: vimp-ghost [--server 127.0.0.1:30120] [--name Ghost] [--follow NAME] [--delay 8] [--password X] [--gap 2] [--car-gap 7] [--circle x,y,z] [--log FILE]".into()),
             _ => return Err(format!("unknown option {k} (--help)")),
         }
     }
@@ -143,8 +151,14 @@ fn main() {
     // Distinct states of the followed player received since the last log line (its update rate here).
     let mut received = 0u32;
     let mut their_detail: CarDetail = None;
+    // How much longer than `delay` the replay runs behind: it grows while the ghost waits at its gap.
+    let mut held_back = Duration::ZERO;
+    let mut last_frame = Instant::now();
+    let mut holding = false;
     loop {
         let frame = Instant::now();
+        let dt = frame.duration_since(last_frame);
+        last_frame = frame;
         c.tick();
         game.borrow_mut().step();
         let logs = std::mem::take(&mut game.borrow_mut().logs);
@@ -241,7 +255,7 @@ fn main() {
                 }
             }
             // Play back the moment `delay` ago.
-            let due = now.checked_sub(a.delay).unwrap_or(now);
+            let due = now.checked_sub(a.delay + held_back).unwrap_or(now);
             while seen.len() > 1 && seen[1].at <= due {
                 seen.pop_front();
             }
@@ -286,6 +300,30 @@ fn main() {
                     e.look = items.to_vec();
                 }
             }
+            // Too near where the followed player is now: wait there (the replay clock stands still)
+            // until they move on, standing or braking.
+            let live_now = seen.back().map(|x| (x.state.pos, x.state.vehicle != 0));
+            let blended = blended.map(|mut m| {
+                if let Some((live, live_in_car)) = live_now {
+                    let d = ((live[0] - m.state.pos[0]).powi(2) + (live[1] - m.state.pos[1]).powi(2)).sqrt();
+                    let gap = if live_in_car || m.car.is_some() { a.car_gap } else { a.gap };
+                    let near = d < gap;
+                    if near != holding {
+                        holding = near;
+                        if near {
+                            say!("vimp-ghost: waiting {gap:.0} m behind them");
+                        }
+                    }
+                    if near {
+                        held_back = (held_back + dt).min(Duration::from_secs(60));
+                        m.state.vel = [0.0; 3];
+                        if let Some(c) = m.car.as_mut() {
+                            c.pedals = Some([0.0, 1.0, 0.0]);
+                        }
+                    }
+                }
+                m
+            });
             if let Some(m) = blended {
                 let mut g = game.borrow_mut();
                 let mut s = m.state;
