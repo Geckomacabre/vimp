@@ -153,6 +153,8 @@ struct Foot {
     moving: bool,
     /// The gait it was last tasked at, and since when it is off by more than `ped_snap` (stuck).
     blend: Option<f32>,
+    /// A different gait the plan asks for while moving, and since when ([`GAIT_HOLD_MS`]).
+    pending: Option<(f32, u64)>,
     off_since: Option<u64>,
     was_jumping: bool,
     jump_until_ms: u64,
@@ -228,6 +230,12 @@ impl Remote {
 
 /// A replayed jump is left alone this long (ms).
 const JUMP_PLAY_MS: u64 = 800;
+/// A moving ped changes gait (run <-> sprint, catch-up) only once the new one has been wanted this
+/// long: faster gaits after GAIT_UP_MS, slower ones after GAIT_HOLD_MS. Each change re-tasks it at another move blend, and the game starts the locomotion over:
+/// a runner trailing by about the catch-up distance flipped gait every few frames and stood still
+/// for 0.3-0.5 s each time (2026-12-08 trace: 84% of its stops came within 600 ms of a change).
+const GAIT_HOLD_MS: u64 = 600;
+const GAIT_UP_MS: u64 = 250;
 
 struct NetEnt {
     kind: EntityKind,
@@ -2851,6 +2859,7 @@ fn drive_on_foot(g: &mut dyn Game, mc: &MotionConfig, r: &mut Foot, ped: GameRef
         r.placed = true;
         r.moving = false;
         r.blend = None;
+        r.pending = None;
         r.off_since = None;
         r.next_task_ms = 0;
         r.jump_until_ms = 0;
@@ -2865,7 +2874,24 @@ fn drive_on_foot(g: &mut dyn Game, mc: &MotionConfig, r: &mut Foot, ped: GameRef
     if in_jump {
         return false;
     }
-    let blend = plan.and_then(|p| p.blend);
+    let mut blend = plan.and_then(|p| p.blend);
+    match (blend, r.blend) {
+        (Some(new), Some(old)) if r.moving && new != old => {
+            let since = match r.pending {
+                // Counted while it keeps asking for a faster (or a slower) gait, whichever.
+                Some((p, s)) if (p > old) == (new > old) => s,
+                _ => now_ms,
+            };
+            r.pending = Some((new, since));
+            let hold = if new > old { GAIT_UP_MS } else { GAIT_HOLD_MS };
+            if now_ms.saturating_sub(since) < hold {
+                blend = Some(old);
+            } else {
+                r.pending = None;
+            }
+        }
+        _ => r.pending = None,
+    }
     let moving = blend.is_some();
     if moving == r.moving && blend == r.blend && now_ms < r.next_task_ms {
         return false;
@@ -3140,4 +3166,50 @@ fn steer_vehicle(g: &mut dyn Game, mc: &MotionConfig, e: &mut NetEnt, entity: Ga
     let vel = motion::vehicle_velocity(mc, t, cur.unwrap_or(t.pos));
     let r = motion::vehicle_rotation_dt(mc, t, rot, dt_ms as f32 / 1000.0);
     g.steer_entity(entity, vel, r, t);
+}
+
+#[cfg(test)]
+mod gait_hold_tests {
+    use super::*;
+    use crate::stub::StubGame;
+
+    /// A runner whose copy hovers around the catch-up distance keeps one gait: a change is made
+    /// only after it has been wanted for GAIT_HOLD_MS.
+    #[test]
+    fn gait_changes_only_after_the_hold() {
+        let mut g = StubGame::new(5, [0.0; 3]);
+        let ped = g.player.unwrap();
+        let mc = MotionConfig::default();
+        let mut r = Foot::default();
+        // Running north at 5 m/s (RUN); the copy alternately 0.5 m and 1.5 m behind.
+        let t = PlayerState { pos: [0.0, 10.0, 0.0], vel: [0.0, 5.0, 0.0], ..Default::default() };
+        drive_on_foot(&mut g, &mc, &mut r, ped, &t, Some([0.0, 9.5, 0.0]), 0);
+        drive_on_foot(&mut g, &mc, &mut r, ped, &t, Some([0.0, 9.5, 0.0]), 10);
+        assert_eq!(r.blend, Some(motion::RUN));
+        for (i, behind) in [1.5f32, 0.5, 1.5, 0.5, 1.5, 0.5].iter().enumerate() {
+            let now = 100 + i as u64 * 50;
+            drive_on_foot(&mut g, &mc, &mut r, ped, &t, Some([0.0, 10.0 - behind, 0.0]), now);
+            assert_eq!(r.blend, Some(motion::RUN), "flip-flopping at {now} ms changes nothing");
+        }
+        // Behind for good: sprint once the hold has passed.
+        let mut now = 1000;
+        while now < 1000 + GAIT_UP_MS {
+            drive_on_foot(&mut g, &mc, &mut r, ped, &t, Some([0.0, 8.5, 0.0]), now);
+            assert_eq!(r.blend, Some(motion::RUN));
+            now += 50;
+        }
+        drive_on_foot(&mut g, &mc, &mut r, ped, &t, Some([0.0, 8.5, 0.0]), now + 50);
+        assert_eq!(r.blend, Some(motion::SPRINT));
+        // Slowing again waits the longer hold.
+        drive_on_foot(&mut g, &mc, &mut r, ped, &t, Some([0.0, 10.0, 0.0]), now + 100);
+        drive_on_foot(&mut g, &mc, &mut r, ped, &t, Some([0.0, 10.0, 0.0]), now + 400);
+        assert_eq!(r.blend, Some(motion::SPRINT));
+        drive_on_foot(&mut g, &mc, &mut r, ped, &t, Some([0.0, 10.0, 0.0]), now + 100 + GAIT_HOLD_MS);
+        assert_eq!(r.blend, Some(motion::RUN));
+        let now = now + 100 + GAIT_HOLD_MS;
+        // Stopping is at once.
+        let stand = PlayerState { pos: [0.0, 10.0, 0.0], ..Default::default() };
+        drive_on_foot(&mut g, &mc, &mut r, ped, &stand, Some([0.0, 10.0, 0.0]), now + 100);
+        assert_eq!(r.blend, None);
+    }
 }
