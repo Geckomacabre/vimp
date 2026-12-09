@@ -1210,7 +1210,9 @@ impl LarpGame {
                     if gadget_refused_by(finished, exists, has) && self.gadget_refused.insert(weapon) {
                         ffi::log(&format!("vimp: gadget: the game refused {weapon:#010x} to a player's copy: copies show it as a prop from now on"));
                     }
-                    self.gadget_fallback(ped, weapon, if finished { "the game did not give it" } else { "its give timed out" });
+                    if exists {
+                        self.gadget_fallback(ped, weapon, if finished { "the game did not give it" } else { "its give timed out" });
+                    }
                 }
             }
             // The hand: the copy's player's weapon (a stowed give may have taken it), or put away
@@ -2193,7 +2195,7 @@ impl Game for LarpGame {
                 Give::Had => {
                     self.n.call("SET_CURRENT_PED_WEAPON", &hold_args(ped, w));
                 }
-                Give::Off if is_gadget => {
+                Give::Off if is_gadget && self.gadget_props => {
                     self.check_hand(ped, w);
                     self.gadget_fallback(ped, w, "larp cannot give");
                     return;
