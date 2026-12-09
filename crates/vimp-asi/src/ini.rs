@@ -21,6 +21,9 @@ host = 0
 rendezvous =
 ; Hosting: also put your server on the rendezvous service's public list (1). Off by default.
 public = 0
+; Streamer mode (1): no IP address, address code or room code is shown on screen (the F7 menu,
+; the status line, what you type into Join, chat). Share your code some other way.
+streamer_mode = 0
 ; Keys (VK names: F1..F12, or a letter).
 menu_key = F7
 chat_key = T

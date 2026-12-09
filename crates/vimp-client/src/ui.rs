@@ -185,6 +185,51 @@ pub struct Ui {
     /// The co-op compass: a row per other player (name, distance, direction, wanted level),
     /// shown above the chat.
     pub compass: Vec<String>,
+    /// Streamer mode (`streamer_mode` in vimp.ini): no IP address, address code or room code is
+    /// drawn (the menu, the status line, what is typed into Join, chat).
+    pub streamer: bool,
+}
+
+/// Streamer mode: every IPv4 address (with its port) in `s` replaced by "[hidden]".
+pub fn hide_ips(s: &str) -> String {
+    let b: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_ascii_digit() && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == '.')) {
+            // Four dot-separated runs of 1-3 digits, then an optional :port.
+            let mut j = i;
+            let mut parts = 0;
+            loop {
+                let start = j;
+                while j < b.len() && b[j].is_ascii_digit() && j - start < 3 {
+                    j += 1;
+                }
+                if j == start || (j < b.len() && b[j].is_ascii_digit()) {
+                    break;
+                }
+                parts += 1;
+                if parts == 4 || j >= b.len() || b[j] != '.' || !b.get(j + 1).is_some_and(|c| c.is_ascii_digit()) {
+                    break;
+                }
+                j += 1;
+            }
+            if parts == 4 && !b.get(j).is_some_and(|c| c.is_ascii_alphanumeric() || *c == '.') {
+                if b.get(j) == Some(&':') && b.get(j + 1).is_some_and(|c| c.is_ascii_digit()) {
+                    j += 1;
+                    while j < b.len() && b[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                }
+                out.push_str("[hidden]");
+                i = j;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    out
 }
 
 impl Default for Ui {
@@ -199,6 +244,7 @@ impl Default for Ui {
             history: Vec::new(),
             nui_focus: false,
             compass: Vec::new(),
+            streamer: false,
         }
     }
 }
@@ -220,6 +266,13 @@ impl Ui {
     }
 
     pub fn add_chat(&mut self, author: &str, text: &str, rgb: u32, now_ms: u64) {
+        let hidden;
+        let text = if self.streamer {
+            hidden = hide_ips(text);
+            hidden.as_str()
+        } else {
+            text
+        };
         // Long lines are split so the panel stays narrow.
         let mut rest: Vec<char> = text.chars().collect();
         let mut first = true;
@@ -366,9 +419,20 @@ impl Ui {
     pub fn menu_text(&self, s: &Status) -> Option<String> {
         let mut p = Panel::new();
         p.row('H', &[(1, "h", "vimp multiplayer"), (24, "d", if s.hosting { "hosting" } else if s.connected { "online" } else { "offline" })]);
-        p.row('P', &[(1, "d", &s.line)]);
+        let mut line = s.line.clone();
+        if self.streamer {
+            // Address and room codes carry the address: hidden too, wherever they appear.
+            for code in s.join_code.iter().chain(std::iter::once(&self.join_text)).filter(|c| !c.trim().is_empty()) {
+                line = line.replace(code.trim(), "[hidden]");
+            }
+            line = hide_ips(&line);
+            if line.starts_with("looking up room ") || line.starts_with("connecting to ") {
+                line = line.split(' ').take(2).collect::<Vec<_>>().join(" ") + " [hidden]...";
+            }
+        }
+        p.row('P', &[(1, "d", &line)]);
         if let Some(code) = &s.join_code {
-            p.row('P', &[(1, "d", "join code"), (12, "v", code)]);
+            p.row('P', &[(1, "d", "join code"), (12, "v", if self.streamer { "hidden (streamer mode)" } else { code })]);
         }
         p.rule();
         match &self.mode {
@@ -378,7 +442,7 @@ impl Ui {
                     let band = if i == *index { 'S' } else { 'P' };
                     let (label, value) = match item {
                         Item::Host => (if s.hosting { "Stop hosting" } else { "Host a server" }, String::new()),
-                        Item::Join => ("Join", if self.join_text.is_empty() { "ip:port or code".into() } else { self.join_text.clone() }),
+                        Item::Join => ("Join", if self.join_text.is_empty() { "ip:port or code".into() } else if self.streamer { "*".repeat(self.join_text.chars().count().min(12)) } else { self.join_text.clone() }),
                         Item::Players => ("Players", s.players.len().to_string()),
                         Item::Coop => ("Co-op", String::new()),
                         Item::Disconnect => ("Disconnect", String::new()),
@@ -391,7 +455,8 @@ impl Ui {
             }
             Mode::Typing { join: true } => {
                 p.row('T', &[(1, "#5db6e5", "JOIN")]);
-                p.row('S', &[(1, "t", &format!("{}_", self.input))]);
+                let shown = if self.streamer { "*".repeat(self.input.chars().count()) } else { self.input.clone() };
+                p.row('S', &[(1, "t", &format!("{shown}_"))]);
                 p.row('P', &[(1, "d", "ip:port, address code or room code")]);
                 p.row('P', &[(1, "d", "Enter joins, Esc goes back")]);
             }
@@ -470,6 +535,32 @@ mod tests {
             };
             ui.key(vk, true, shift);
         }
+    }
+
+    #[test]
+    fn streamer_mode_hides_addresses_and_codes() {
+        assert_eq!(hide_ips("connecting to 203.0.113.10:30120..."), "connecting to [hidden]...");
+        assert_eq!(hide_ips("from 127.0.0.1 and 10.0.0.2:5"), "from [hidden] and [hidden]");
+        assert_eq!(hide_ips("v1.2.3.4a 1.2.3 2026.12.08 999.1.1.1.1"), "v1.2.3.4a 1.2.3 2026.12.08 999.1.1.1.1");
+        assert_eq!(hide_ips("12 of 49 items"), "12 of 49 items");
+        let mut ui = Ui { streamer: true, ..Default::default() };
+        ui.add_chat("Ann", "join me at 198.51.100.7:30120", 0, 0);
+        assert_eq!(ui.chat.back().unwrap().text, "join me at [hidden]");
+        let s = Status { line: "hosting; code ABCDE-FGHIJ".into(), hosting: true, join_code: Some("ABCDE-FGHIJ".into()), ..Default::default() };
+        ui.key(vk::F7, true, false);
+        let t = ui.menu_text(&s).unwrap();
+        assert!(!t.contains("ABCDE") && t.contains("hidden (streamer mode)"), "{t}");
+        ui.key(vk::DOWN, true, false);
+        ui.key(vk::RETURN, true, false);
+        typed(&mut ui, "127.0.0.1:30120");
+        let t = ui.menu_text(&Status::default()).unwrap();
+        assert!(!t.contains("127.0.0.1") && t.contains("***************_"), "{t}");
+        assert_eq!(ui.key(vk::RETURN, true, false), Some(UiAction::Join("127.0.0.1:30120".into())), "still joins");
+        let t = ui.menu_text(&Status { line: "connecting to XYZ12-34567...".into(), ..Default::default() });
+        assert!(t.is_none() || !t.unwrap().contains("XYZ12"));
+        ui.key(vk::F7, true, false);
+        let t = ui.menu_text(&Status { line: "looking up room QWERTY...".into(), ..Default::default() }).unwrap();
+        assert!(!t.contains("QWERTY"), "{t}");
     }
 
     #[test]
