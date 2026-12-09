@@ -422,6 +422,11 @@ fn run() {
     larp.body_weapons = ini.get("body_weapons").is_empty() || ini.flag("body_weapons");
     larp.weapon_hide = ini.flag("weapon_hide");
     larp.gadget_props = ini.get("gadget_props").is_empty() || ini.flag("gadget_props");
+    // `rod_rot = x y z`: the fishing rod prop's turn in a copy's hand (degrees).
+    let rod: Vec<f32> = ini.get("rod_rot").split_whitespace().filter_map(|v| v.parse().ok()).collect();
+    if let ([x, y, z], Ok(mut r)) = (rod.as_slice(), gadget::ROD_ROT.lock()) {
+        *r = [*x, *y, *z];
+    }
     ffi::log(&format!(
         "vimp: copies' weapons: body_weapons {}, weapon_hide {}, gadget_props {}",
         u8::from(larp.body_weapons),

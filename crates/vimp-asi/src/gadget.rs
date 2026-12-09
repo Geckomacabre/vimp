@@ -59,19 +59,25 @@ fn first_valid(g: &mut dyn PropGame, models: &[u64; 2], from: usize) -> Option<u
 /// the ped (2), the bone index, the offset and the rotation (a Vector3 each, 2 cells, zero), then
 /// 0, 0, 0, 0 and rotation order 2.
 pub fn attach_args(obj: GameRef, ped: GameRef, bone: u64) -> [u64; 14] {
-    attach_args_rot(obj, ped, bone, 0.0)
+    attach_args_rot(obj, ped, bone, [0.0; 3])
 }
 
 /// As [`attach_args`], turned `rot_x` degrees about X (a Vector3 is 2 cells: x and y in the first).
 /// The rod hung tip down with no turn (2026-12-09): it is turned 180.
-pub fn attach_args_rot(obj: GameRef, ped: GameRef, bone: u64, rot_x: f32) -> [u64; 14] {
-    [obj[0], obj[1], ped[0], ped[1], bone, 0, 0, u64::from(rot_x.to_bits()), 0, 0, 0, 0, 0, 2]
+pub fn attach_args_rot(obj: GameRef, ped: GameRef, bone: u64, rot: [f32; 3]) -> [u64; 14] {
+    let xy = u64::from(rot[0].to_bits()) | (u64::from(rot[1].to_bits()) << 32);
+    [obj[0], obj[1], ped[0], ped[1], bone, 0, 0, xy, u64::from(rot[2].to_bits()), 0, 0, 0, 0, 2]
 }
 
-/// The turn a gadget's prop needs in the hand.
-pub fn turn_of(model: u64) -> f32 {
-    if model == model_key("w_sports_fishingrod_01_rod_01") || model == vimp_proto::model::joaat("w_sports_fishingrod_01_rod_01") as u64 { 180.0 } else { 0.0 }
+/// The rod's turn in the hand (degrees x y z), from vimp.ini `rod_rot` (default 0 180 0: with no
+/// turn, and with 180 about X, it hung tip down, 2026-12-09).
+pub static ROD_ROT: std::sync::Mutex<[f32; 3]> = std::sync::Mutex::new([0.0, 180.0, 0.0]);
+
+/// The turn for a gadget's prop.
+pub fn rot_for(weapon: u32) -> [f32; 3] {
+    if weapon == ROD { ROD_ROT.lock().map(|r| *r).unwrap_or([0.0; 3]) } else { [0.0; 3] }
 }
+
 
 /// SET_ENTITY_COLLISION(obj, 0, 0, 0): the scripts turn a prop's collision off before they attach it.
 pub fn collision_off_args(obj: GameRef) -> [u64; 5] {
@@ -88,7 +94,7 @@ pub trait PropGame {
     /// None while it is being made; the object, or why there is none.
     fn made(&mut self, t: Ticket) -> Option<Result<GameRef, String>>;
     /// Attached to the ped's right hand: the bone index used.
-    fn attach(&mut self, obj: GameRef, ped: GameRef) -> Result<i64, String>;
+    fn attach(&mut self, obj: GameRef, ped: GameRef, weapon: u32) -> Result<i64, String>;
     fn remove(&mut self, obj: GameRef);
     fn log(&mut self, line: &str);
 }
@@ -206,7 +212,7 @@ impl GadgetProps {
                         g.log(&format!("vimp: gadget: the {name} prop was made but the copy is gone: removed"));
                         continue;
                     }
-                    match g.attach(obj, ped) {
+                    match g.attach(obj, ped, p.weapon) {
                         Ok(bone) => {
                             self.props.insert(ped, Prop { weapon: p.weapon, state: State::On(obj) });
                             g.log(&format!("vimp: gadget: the {name} prop made and attached to a player's copy's right hand (bone index {bone})"));
@@ -294,7 +300,7 @@ mod tests {
             }
             Some(r)
         }
-        fn attach(&mut self, obj: GameRef, ped: GameRef) -> Result<i64, String> {
+        fn attach(&mut self, obj: GameRef, ped: GameRef, _weapon: u32) -> Result<i64, String> {
             self.attached.push((obj, ped));
             Ok(42)
         }

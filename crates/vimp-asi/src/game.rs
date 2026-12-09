@@ -1616,7 +1616,7 @@ impl gadget::PropGame for LarpGame {
 
     /// SET_ENTITY_COLLISION(obj, 0, 0, 0), GET_PED_BONE_INDEX(ped, tag) for PH_R_Hand (else
     /// SKEL_R_Hand), then ATTACH_ENTITY_TO_ENTITY (14 cells) and IS_ENTITY_ATTACHED read back.
-    fn attach(&mut self, obj: GameRef, ped: GameRef) -> Result<i64, String> {
+    fn attach(&mut self, obj: GameRef, ped: GameRef, weapon: u32) -> Result<i64, String> {
         self.n.call("SET_ENTITY_COLLISION", &gadget::collision_off_args(obj));
         let mut bone = -1i64;
         for tag in [gadget::PH_R_HAND, gadget::SKEL_R_HAND] {
@@ -1634,8 +1634,9 @@ impl gadget::PropGame for LarpGame {
         if bone < 0 {
             return Err("the copy has no right hand bone".into());
         }
-        let turn = self.n.call("GET_ENTITY_MODEL", &[obj[0], obj[1]]).map_or(0.0, |r| gadget::turn_of(r[0]));
-        if self.n.call("ATTACH_ENTITY_TO_ENTITY", &gadget::attach_args_rot(obj, ped, bone as u64, turn)).is_none() {
+        let rot = gadget::rot_for(weapon);
+        ffi::log(&format!("vimp: gadget: attaching turned {:?} (x y z degrees)", rot));
+        if self.n.call("ATTACH_ENTITY_TO_ENTITY", &gadget::attach_args_rot(obj, ped, bone as u64, rot)).is_none() {
             return Err("ATTACH_ENTITY_TO_ENTITY is not in this build".into());
         }
         if !self.flag("IS_ENTITY_ATTACHED", obj) {
