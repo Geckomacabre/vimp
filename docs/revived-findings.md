@@ -493,9 +493,9 @@ things a few times (A2, A106, A107, A119, A123, B102, B117); both are listed.
 | (none) | Shot down stays down, killed stays dead | to check |
 | (none) | Clothing changes on players; a gun put away | to check |
 | (none) | Pedestrians flee a joiner's gunshots | taken (T15, unconfirmed); their second rule (people in front of a gun pointed their way) not taken |
-| (none) | Teleport menu with named places | to check |
+| (none) | Teleport menu with named places | waiting for the ground taken (T16); teleport to a player equal (`/tp`, `/summon` with consent, the menu's "Teleport to the nearest friend"); named places not taken (their list is a file each tester supplies, none ships) |
 | (none) | Crash or rejoin under the same name; bad connections | rejoin taken (T4); bad connections equal (vimp-net: heartbeats, a 10 s timeout, interpolation that holds a frozen player still) |
-| (none) | Death slow motion stays local | to check |
+| (none) | Death slow motion stays local | equal: vimp syncs no time scale, so a player's death slow motion is their game's alone |
 | (none) | Server pacing: join backlog, NPC combat and wanted limits | wanted (with all co-op messages) taken (T14); NPC combat equal (40 a second a player, owner only); join backlog equal by design (T14: why) |
 | (none) | Tester kit; Send-Logs; Join-Larp remembers answers; ten sessions of logs | Send-Logs taken (R4); ten sessions of logs taken (T7); remembering answers equal (vimp-launcher.ini keeps the name, folders, port, host settings, favourite and 12 recent servers, the last list); the tester kit equal (vimp's packs: launcher, play.bat, README, the updater) |
 | (none) | Launcher Legal, Saves and Sessions pages | Legal taken (T7); Saves equal (vimp's launcher has a Saves page); Sessions page open: the client logs it would read are larp's play logs, and a page of per-session stats is a feature of its own |
@@ -903,3 +903,24 @@ pedestrian near her copy at Bob's running once; one 80 m off and one in a car ar
 
 **In game.** Another player fires in a street: the people around them run off on your screen, as
 they would from your own shots.
+
+## T16. A long teleport waits for the ground (their teleport menu)
+
+**What they found.** [ReVIved-MP](https://github.com/DerpyLeader/ReVIved-MP), the F8 teleport menu
+(to a player or a named place, A74 notes): far teleports wait for the destination's collision to
+load and land on its ground, instead of dropping the player through a world not loaded yet.
+
+**What vimp had.** `/tp`, `/summon` (with the other player's consent) and scripts' teleports, all
+straight to the spot: far away, the ground there may not be loaded yet.
+
+**What we did** (`Client::teleport`): a teleport of more than 150 m holds the player where it lands
+(FREEZE_ENTITY_POSITION, called as the title's scripts call it) until the game says the collision
+around it is loaded (HAS_COLLISION_LOADED_AROUND_ENTITY, the entity's two cells as at the title's
+call sites), at most 10 s, then lets go; the log says how long it took. Named places are not taken:
+their list is a file each tester points at, and none ships with ReVIved.
+
+**Tests.** `coop_quick_chat_teleport_and_summon` (loopback) now has Bob, summoned 450 m away with the
+ground not loaded, held there until it is.
+
+**In game.** `/tp` to a friend across the map: you stand still for a moment where you land, then
+walk normally ("teleport landed after N s" in the log), never falling through the street.

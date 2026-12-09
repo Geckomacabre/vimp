@@ -2634,6 +2634,19 @@ impl Game for LarpGame {
         self.last_local = None;
     }
 
+    /// HAS_COLLISION_LOADED_AROUND_ENTITY(ped): the title's call sites pass the entity's two
+    /// cells the game's scripts, `v_00828C_0`).
+    fn ground_loaded(&mut self) -> bool {
+        let Some(ped) = self.ped() else { return true };
+        self.n.call("HAS_COLLISION_LOADED_AROUND_ENTITY", &[ped[0], ped[1]]).is_none_or(|r| r[0] & 0xFF != 0)
+    }
+
+    /// FREEZE_ENTITY_POSITION(ped, on): as the title's scripts call it (entity, 1).
+    fn hold_local(&mut self, on: bool) {
+        let Some(ped) = self.ped() else { return };
+        self.n.call("FREEZE_ENTITY_POSITION", &[ped[0], ped[1], u64::from(on)]);
+    }
+
     fn show_menu(&mut self, text: Option<&str>) {
         let Some(l) = ffi::larp() else { return };
         match text {

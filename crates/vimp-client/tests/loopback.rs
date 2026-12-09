@@ -1674,9 +1674,15 @@ fn coop_quick_chat_teleport_and_summon() {
     rig.clients[a].0.chat("/summon");
     rig.until("Bob is asked", |r| hud_has(r, b, "wants to bring you"));
     assert!(rig.g(b).teleports.is_empty(), "nothing happens without consent");
+    // Ann's place is 450 m off and not loaded in Bob's game yet: he is held there until it is.
+    rig.g(b).ground_missing = true;
     rig.clients[b].0.chat("/accept");
     let to = rig.g(b).teleports.last().unwrap().0;
     assert!(dist(to, [104.0, 300.0, 30.0]) < 0.1, "beside Ann: {to:?}");
+    rig.run_for(300);
+    assert!(rig.g(b).held, "held while the ground loads");
+    rig.g(b).ground_missing = false;
+    rig.until("let go once the ground is there", |r| !r.g(b).held);
     rig.until("Ann hears Bob accepted", |r| hud_has(r, a, "Bob accepted"));
     rig.clients[b].0.chat("/accept");
     assert_eq!(rig.g(b).teleports.len(), 1, "a summon is used once");

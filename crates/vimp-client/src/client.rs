@@ -203,6 +203,10 @@ struct Boarding {
 /// running, at most once in [`SCARE_EVERY_MS`] for each shooter.
 const SCARE_RADIUS_M: f32 = 30.0;
 const SCARE_EVERY_MS: u64 = 1000;
+/// A teleport longer than this (m) waits for the ground ([`Client::teleport`]), at most
+/// [`LANDING_MS`].
+const LONG_TELEPORT_M: f32 = 150.0;
+const LANDING_MS: u64 = 10_000;
 const BOARD_NEAR_M: f32 = 10.0;
 const BOARD_LOST_M: f32 = 15.0;
 const ENTER_MS: u64 = 6000;
@@ -341,6 +345,8 @@ pub struct Client {
     remotes: BTreeMap<u16, Remote>,
     /// When the next "your vehicle is not sent" line may be logged.
     next_vehicle_warn_ms: u64,
+    /// A long teleport waiting for the ground: when it began ([`Client::teleport`]).
+    landing: Option<u64>,
     /// The next look at the seat the local player is getting into ([`Client::jack_guard`]).
     next_jack_check_ms: u64,
     /// When each remote player's gunfire last sent this game's pedestrians running.
@@ -462,6 +468,7 @@ impl Client {
             remotes: BTreeMap::new(),
             next_vehicle_warn_ms: 0,
             next_jack_check_ms: 0,
+            landing: None,
             scared_by: HashMap::new(),
             my_vehicle_sent: 0,
             used_vehicles: Vec::new(),
@@ -1158,9 +1165,35 @@ impl Client {
     }
 
     /// `/tp [player]`: next to them (the nearest other player when none is named).
+    /// Moves the local player; a long way (more than [`LONG_TELEPORT_M`]) and it is held there until
+    /// the game has loaded the ground around it, so it does not fall through the unloaded world
+    /// (at most [`LANDING_MS`], then let go anyway).
+    fn teleport(&mut self, pos: [f32; 3], heading: f32) {
+        let from = self.world.borrow().local.map(|l| l.state.pos);
+        let mut g = self.game.borrow_mut();
+        g.teleport_local(pos, heading);
+        if from.is_none_or(|f| dist(f, pos) > LONG_TELEPORT_M) {
+            g.hold_local(true);
+            drop(g);
+            self.landing = Some(self.now_ms());
+        }
+    }
+
+    /// See [`Client::teleport`]: lets go once the ground is there.
+    fn land(&mut self, now_ms: u64) {
+        let Some(since) = self.landing else { return };
+        let loaded = self.game.borrow_mut().ground_loaded();
+        if loaded || now_ms >= since + LANDING_MS {
+            self.game.borrow_mut().hold_local(false);
+            self.landing = None;
+            let took = now_ms.saturating_sub(since) as f32 / 1000.0;
+            self.log(&format!("vimp: teleport landed after {took:.1} s{}", if loaded { "" } else { " (the ground did not load: let go)" }));
+        }
+    }
+
     fn teleport_to(&mut self, who: Option<&str>) -> String {
         let Some((_, name, pos)) = self.find_player(who) else { return "no such player here".into() };
-        self.game.borrow_mut().teleport_local(co::beside(pos), f32::NAN);
+        self.teleport(co::beside(pos), f32::NAN);
         self.log(&format!("vimp: teleported to {name}"));
         format!("teleported to {name}")
     }
@@ -1183,7 +1216,7 @@ impl Client {
         if !accept {
             return format!("declined {name}");
         }
-        self.game.borrow_mut().teleport_local(co::beside(pos), f32::NAN);
+        self.teleport(co::beside(pos), f32::NAN);
         self.log(&format!("vimp: went to {name} (summoned)"));
         format!("went to {name}")
     }
@@ -1234,6 +1267,7 @@ impl Client {
             t = self.tick_times.part("scripts", t);
             self.remote_players(now_ms);
             self.jack_guard(now_ms);
+            self.land(now_ms);
             t = self.tick_times.part("players", t);
             self.net_entities(now_ms);
             t = self.tick_times.part("entities", t);
@@ -2057,7 +2091,7 @@ impl Client {
         let reqs = std::mem::take(&mut self.world.borrow_mut().requests);
         for r in reqs {
             match r {
-                ScriptRequest::Teleport { pos, heading } => self.game.borrow_mut().teleport_local(pos, heading),
+                ScriptRequest::Teleport { pos, heading } => self.teleport(pos, heading),
                 ScriptRequest::Disconnect => self.disconnect("script"),
                 ScriptRequest::Create { kind, model, pos, heading, local_id, networked } => {
                     // Spawned here first; registered when it exists (see net_entities).

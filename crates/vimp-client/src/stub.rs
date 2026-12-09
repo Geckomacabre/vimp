@@ -111,6 +111,10 @@ pub struct StubGame {
     /// Peds get in and out of vehicles by task (`ped_enter` / `ped_leave`); the tasks given (the
     /// ped, the vehicle and seat getting in, None getting out). The test finishes them.
     pub board_tasks: bool,
+    /// The ground at the local player is not loaded yet (`ground_loaded` says no).
+    pub ground_missing: bool,
+    /// The local player is held in place (`hold_local`).
+    pub held: bool,
     /// Peds told to run from a copy (`scare_peds`): (copy, ped).
     pub scared: Vec<(GameRef, GameRef)>,
     /// The local player is getting into this vehicle's seat (`entering`), until seated or stopped.
@@ -802,6 +806,12 @@ impl Game for StubGame {
         if !heading.is_nan() {
             self.local.heading = heading;
         }
+    }
+    fn ground_loaded(&mut self) -> bool {
+        !self.ground_missing
+    }
+    fn hold_local(&mut self, on: bool) {
+        self.held = on;
     }
     fn show_menu(&mut self, text: Option<&str>) {
         self.menu = text.map(str::to_string);

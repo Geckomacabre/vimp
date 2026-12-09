@@ -359,6 +359,12 @@ pub trait Game {
 
     /// Moves the local player (radians; a NaN heading keeps the current one).
     fn teleport_local(&mut self, pos: [f32; 3], heading: f32);
+    /// The world's collision is loaded around the local player (after a long teleport).
+    fn ground_loaded(&mut self) -> bool {
+        true
+    }
+    /// Holds the local player where it is (a long teleport waiting for the ground), or lets go.
+    fn hold_local(&mut self, _on: bool) {}
     /// The side panel (overlay text format) or none.
     fn show_menu(&mut self, text: Option<&str>);
     /// The small bottom-right panel or none.
