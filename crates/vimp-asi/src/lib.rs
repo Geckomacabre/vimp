@@ -261,6 +261,7 @@ impl App {
             }
         }
         self.client.hosting = false;
+        self.client.share = None;
     }
 
     /// What the launcher handed this start: join, host, or nothing (story mode).
@@ -319,6 +320,11 @@ impl App {
         if let Some(s) = &self.server {
             for l in s.log.try_iter() {
                 ffi::log(&l);
+            }
+            if let Ok(r) = s.room.lock()
+                && self.client.share != *r
+            {
+                self.client.share.clone_from(&r);
             }
         }
         // The plugin's own work around the tick (spawns, keys, the listen server's log).

@@ -313,6 +313,9 @@ pub struct Client {
     /// Where the session stands (logged; not shown in game, as it may hold an address).
     pub status_line: String,
     pub hosting: bool,
+    /// When hosting: what others join with (a join link or room code, never an address), shown
+    /// in the online menu. Set by the embedder.
+    pub share: Option<String>,
     /// The player left the session (Disconnect, `/disconnect`): the embedder stops hosting too.
     pub left_session: bool,
     rv_sent_ms: u64,
@@ -398,6 +401,7 @@ impl Client {
             shown_hud: None,
             status_line: "not connected".into(),
             hosting: false,
+            share: None,
             left_session: false,
             rv_sent_ms: 0,
             script_spawns: Vec::new(),
@@ -2774,7 +2778,7 @@ impl Client {
         {
             me.2 = s.rtt_ms as u32;
         }
-        Status { hosting: self.hosting, connected: self.phase == Phase::Ready, players }
+        Status { hosting: self.hosting, connected: self.phase == Phase::Ready, players, share: self.share.clone().filter(|_| self.hosting) }
     }
 
     fn draw(&mut self, now_ms: u64) {

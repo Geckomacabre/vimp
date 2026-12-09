@@ -36,7 +36,8 @@ pub struct ListenServer {
     pub log: mpsc::Receiver<String>,
     commands: mpsc::Sender<String>,
     pub addr: SocketAddr,
-    /// The room code, once a rendezvous service gave one.
+    /// What others join with (never an address): the master list's join link
+    /// (`vimp://join/<id>`) once listed, else the rendezvous service's room code.
     pub room: Arc<std::sync::Mutex<Option<String>>>,
 }
 
@@ -147,10 +148,11 @@ fn serve(
         for l in s.take_log() {
             let _ = log.send(format!("vimp server: {l}"));
         }
+        let share = s.join_id().map(|id| format!("vimp://join/{id}")).or_else(|| s.room_code.clone());
         if let Ok(mut r) = room.lock()
-            && *r != s.room_code
+            && *r != share
         {
-            r.clone_from(&s.room_code);
+            *r = share;
         }
         stop.load(Ordering::Relaxed)
     });
