@@ -845,6 +845,16 @@ fn police_chase_a_wanted_follower_in_both_games() {
     rig.until("Bob's maximum wanted level is 0", |r| r.g(b).max_wanted == Some(0));
     rig.g(a).wanted = Some(0);
     rig.until("Bob's maximum is back", |r| r.g(b).max_wanted == Some(5));
+    // Leaving while held at 0 gives it back too.
+    let c = rig.add_sharing("Cid", [150.0, 210.0, 30.0]);
+    rig.g(c).wanted = Some(0);
+    rig.until("Cid follows Ann", |r| r.c(c).role == vimp_client::Role::Follower(ida));
+    rig.g(a).wanted = Some(1);
+    rig.until("Cid's maximum wanted level is 0", |r| r.g(c).max_wanted == Some(0));
+    rig.clients[c].0.disconnect("left");
+    assert_eq!(rig.g(c).max_wanted, Some(5), "given back on leaving");
+    rig.g(a).wanted = Some(0);
+    rig.until("Bob's maximum is back again", |r| r.g(b).max_wanted == Some(5));
 
     // Bob is wanted: Ann's officer goes after Bob's copy in Ann's game.
     let bob_at_ann = rig.c(a).remote_peds().into_iter().find(|(p, _)| *p == idb).unwrap().1;

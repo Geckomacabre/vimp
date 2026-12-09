@@ -718,7 +718,16 @@ impl Client {
         {
             let mut g = self.game.borrow_mut();
             self.sync.reset(&mut *g);
+            // Police: a maximum wanted level held at 0 for a host's chase is given back.
+            if let Some(police::Cap::Restore(l)) = self.watcher.want(false, 0) {
+                g.set_max_wanted(l);
+            }
         }
+        self.police_armed.clear();
+        self.police_copies.clear();
+        self.dispatch = police::Dispatch::default();
+        self.outfit_reads = population::OutfitReads::default();
+        self.npc_outfits.clear();
         self.looks.reset();
         self.loadouts.reset();
         self.coop_reset();
