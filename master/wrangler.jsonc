@@ -1,0 +1,15 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "vimp-master",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-01-01",
+  "workers_dev": true,
+  // No request logs: callers' addresses are not kept anywhere (see README).
+  "observability": { "enabled": false },
+  "durable_objects": {
+    "bindings": [{ "name": "REGISTRY", "class_name": "RegistryObject" }]
+  },
+  // SQLite-backed Durable Objects are on the Workers Free plan; nothing else to set up.
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["RegistryObject"] }],
+  "vars": { "ALLOW_PRIVATE_IPS": "0" }
+}
