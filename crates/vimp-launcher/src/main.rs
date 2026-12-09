@@ -1184,6 +1184,11 @@ fn wrapped(text: impl Into<String>, size: f32, col: Color32, width: f32, rows: u
     j
 }
 
+/// `s` without IP addresses in streamer mode (`on`).
+fn hid(s: &str, on: bool) -> String {
+    if on { streamer::hide_ips(s) } else { s.to_string() }
+}
+
 fn players_text(r: &Row) -> String {
     if r.up() { format!("{} / {}", r.clients, r.max_clients) } else { "-".into() }
 }
@@ -1215,7 +1220,7 @@ impl App {
     fn fit_zoom(&self, ctx: &egui::Context) {
         let native = ctx.native_pixels_per_point().unwrap_or(1.0);
         let px_h = ctx.content_rect().height() * ctx.pixels_per_point();
-        let z = (px_h / native / DESIGN_H).clamp(0.85, 1.5);
+        let z = (px_h / native / DESIGN_H).clamp(0.7, 1.5);
         if (ctx.zoom_factor() - z).abs() > 0.005 {
             ctx.set_zoom_factor(z);
         }
@@ -1315,7 +1320,7 @@ impl App {
         let search = Rect::from_min_max(pos2(full.left() + 297.0, cy - 20.0), pos2((filter.left() - 24.0).min(right_limit), cy + 20.0));
         let f = &mut self.settings.filters;
         let direct = list::direct_text(&f.search).is_some();
-        let masked = self.settings.streamer && direct;
+        let masked = self.settings.streamer && (direct || streamer::hide_ips(&f.search) != f.search);
         let resp = input_box(ui, search, &mut f.search, "Search or type > and enter an IP address", masked, 17.0);
         let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         if let Some(t) = list::direct_text(&self.settings.filters.search).map(str::to_string) {
@@ -1362,7 +1367,13 @@ impl App {
             self.toast = Some((m.clone(), Instant::now()));
         }
         let since = self.toast.as_ref().map_or(0.0, |(_, t)| t.elapsed().as_secs_f32());
-        if since > 9.0 || self.connect.is_some() {
+        if self.connect.is_some() {
+            return;
+        }
+        if since > 9.0 {
+            // Gone: the same message again shows again.
+            self.message = None;
+            self.toast = None;
             return;
         }
         let a = if since > 8.0 { 9.0 - since } else { 1.0 };
@@ -1446,7 +1457,7 @@ fn paint_row(ui: &egui::Ui, rect: Rect, r: &Row, hovered: bool, streamer: bool, 
     if r.lan {
         chips.push(("LAN".into(), CYAN));
     }
-    chips.extend(r.tags.iter().map(|t| (t.clone(), theme::mix(DIM, TEXT, 0.4))));
+    chips.extend(r.tags.iter().map(|t| (hid(t, streamer), theme::mix(DIM, TEXT, 0.4))));
     let col_left = rect.left() + rect.width() * 0.64;
     let mut x = col_left;
     let mut any = false;
@@ -1465,7 +1476,7 @@ fn paint_row(ui: &egui::Ui, rect: Rect, r: &Row, hovered: bool, streamer: bool, 
     let nw = ng.size().x;
     p.galley(pos2(left, cy - ng.size().y / 2.0), ng, TEXT);
     let second = match &r.state {
-        Some(list::State::NoAnswer(w)) => w.clone(),
+        Some(list::State::NoAnswer(w)) => hid(w, streamer),
         Some(list::State::NotAsked) => "room code: set a rendezvous service to ask it".into(),
         Some(list::State::Asking) if !up => "asking...".into(),
         _ => s.description.clone(),
@@ -1521,6 +1532,12 @@ impl App {
         match a {
             Some(Act::Open(k)) => self.open_detail(&k),
             Some(Act::Join(k)) => {
+                // A locked server needs its password: typed on its page, beside Connect.
+                if self.password.is_empty() && self.row(&k).is_some_and(|r| r.password == Some(true)) {
+                    self.open_detail(&k);
+                    self.message = Some(("this server needs a password: type it beside Connect".into(), AMBER));
+                    return;
+                }
                 self.selected = Some(k.clone());
                 self.connect_to(&k);
             }
@@ -1635,6 +1652,7 @@ impl App {
         let page_rows = self.page_rows();
         let counts = list::tag_counts(&page_rows);
         let mut changed = false;
+        let source_before = self.source;
         let mut clicked_inside = false;
         egui::Area::new(egui::Id::unique("filter-menu")).order(egui::Order::Foreground).fixed_pos(rect.min).show(ctx, |ui| {
             let (r, resp) = ui.allocate_exact_size(rect.size(), Sense::click());
@@ -1745,7 +1763,7 @@ impl App {
         if changed {
             self.remember_tab();
             self.changed();
-            if self.demo.is_none() && self.source != Source::Lan {
+            if self.demo.is_none() && self.source != source_before && self.source != Source::Lan {
                 self.refresh();
             }
         }
@@ -1904,6 +1922,7 @@ impl App {
             ("Found", found),
             ("Tags", r.tags.join(", ")),
         ];
+        let chips = chips.map(|(k, v)| (k, hid(&v, streamer)));
         let mut x = col.left();
         let ch = 28.0;
         for (k, val) in chips.iter().filter(|(_, v)| !v.is_empty()) {
@@ -1934,9 +1953,11 @@ impl App {
         } else {
             "This server does not list its players."
         };
-        chip_box_panel(ui, left, &format!("RESOURCES ({})", r.mods.len()), &r.mods, "This server lists no resources.", None);
+        let mods: Vec<String> = r.mods.iter().map(|m| hid(m, streamer)).collect();
+        let names: Vec<String> = r.players.iter().map(|m| hid(m, streamer)).collect();
+        chip_box_panel(ui, left, &format!("RESOURCES ({})", mods.len()), &mods, "This server lists no resources.", None);
         let count = if up { r.clients.to_string() } else { "-".into() };
-        chip_box_panel(ui, right, &format!("PLAYERS ({count})"), &r.players, players_empty, (more > 0).then(|| format!("and {more} more")));
+        chip_box_panel(ui, right, &format!("PLAYERS ({count})"), &names, players_empty, (more > 0).then(|| format!("and {more} more")));
     }
 }
 
@@ -2219,12 +2240,13 @@ impl App {
         theme::heart(&p, hr.center(), 9.0, r.favourite, if r.favourite { ACCENT_TEXT } else if h.hovered() { TEXT } else { DIM }, 1.6);
         // Tags at the bottom right: the game type first.
         let mut chips: Vec<String> = Vec::new();
+        let on = self.settings.streamer;
         if !r.gametype.is_empty() {
-            chips.push(r.gametype.clone());
+            chips.push(hid(&r.gametype, on));
         }
         for t in &r.tags {
             if !chips.iter().any(|c| c.eq_ignore_ascii_case(t)) {
-                chips.push(t.clone());
+                chips.push(hid(t, on));
             }
         }
         let mut x = hero.right() - 44.0;
@@ -3001,7 +3023,7 @@ fn main() -> eframe::Result {
     let a = args();
     let shot = a.shot.is_some();
     let size = a.size.unwrap_or(if shot { [1920.0, 1080.0] } else { [1600.0, 900.0] });
-    let mut viewport = egui::ViewportBuilder::default().with_title("vimp").with_inner_size(size).with_min_inner_size([1100.0, 660.0]);
+    let mut viewport = egui::ViewportBuilder::default().with_title("vimp").with_inner_size(size).with_min_inner_size([1100.0, 720.0]);
     if shot {
         // A screenshot run is drawn off every screen, takes no focus and has no taskbar button.
         viewport = viewport.with_active(false).with_taskbar(false).with_position(a.pos.unwrap_or([-5000.0, -5000.0]));

@@ -310,7 +310,7 @@ pub fn visible(rows: &[Row], f: &Filters, ours: u16) -> Vec<usize> {
 }
 
 /// A name's text in coloured pieces: `^0`..`^9` start a colour (None: the default), as server
-/// names in FiveM-style cfgs often have.
+/// names in server.cfg often have.
 pub fn spans(name: &str) -> Vec<(String, Option<u8>)> {
     let mut out: Vec<(String, Option<u8>)> = Vec::new();
     let mut colour = None;
