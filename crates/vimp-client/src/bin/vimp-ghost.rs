@@ -333,6 +333,16 @@ fn main() {
                         if let Some(c) = m.car.as_mut() {
                             c.pedals = Some([0.0, 1.0, 0.0]);
                         }
+                    } else if !held_back.is_zero() {
+                        // Make the wait up again once they move on: the stretch they stood still through
+                        // (the wait itself) plays 4x, moving plays 1.25x, until it is `delay` behind again.
+                        // It never caught up, and after 5 min of fishing it followed 5 min late (2026-12-08).
+                        let still = m.state.vel[0].hypot(m.state.vel[1]) < 0.3;
+                        let drain = if still { dt * 3 } else { dt / 4 };
+                        held_back = held_back.saturating_sub(drain);
+                        if held_back.is_zero() {
+                            say!("vimp-ghost: caught up ({:.0} s behind again)", a.delay.as_secs_f32());
+                        }
                     }
                 }
                 m
