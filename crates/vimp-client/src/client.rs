@@ -664,6 +664,13 @@ impl Client {
         self.ui.add_chat("vimp", "left the session: story mode (online play starts from the vimp launcher)", 0x9FD8FF, now);
     }
 
+    /// A goodbye the embedder keeps for when the game's process ends with no frame to come (see
+    /// [`vimp_net::Host::parting`]): the server then lets the others know at once instead of after
+    /// its timeout. `None` unless connected.
+    pub fn parting(&self) -> Option<vimp_net::Parting> {
+        self.net.as_ref()?.parting(self.conn, "game closed")
+    }
+
     /// Leaves the server: scripts stop, replicas go.
     pub fn disconnect(&mut self, reason: &str) {
         if let Some(mut h) = self.net.take() {

@@ -429,7 +429,7 @@ things a few times (A2, A106, A107, A119, A123, B102, B117); both are listed.
 | A79 | Shooter-decides damage | taken (R1) |
 | A80 | Ambient world sync (traffic, NPCs) | to check |
 | A81 | A car's velocity from the real client | to check |
-| A84 | Clean leave when the game closes | to check |
+| A84 | Clean leave when the game closes | taken (T11) |
 | A85 | UI pass: tags, session bar, map blips | to check |
 | A86, B102 | Car colours; car paint is fitted items | taken (round one, 3) |
 | A87 | World tick on every frame | to check |
@@ -771,3 +771,24 @@ still blends.
 
 **In game.** Have the other player die and respawn at a hospital, or use `tp`: their copy should
 vanish from the old place and appear at the new one, with nothing in between.
+
+## T11. A clean leave when the game closes (their A84)
+
+**What they found.** [ReVIved-MP](https://github.com/DerpyLeader/ReVIved-MP), A84 (from their B92):
+when the game exits, their DLL says goodbye from its unload (`DLL_PROCESS_DETACH`), so the others
+see the player leave at once instead of after the server's timeout. It only runs when the game ends
+normally; a killed process runs nothing (their runner's forced stop could not show it).
+
+**What vimp had.** A goodbye only when leaving from the menu or `/disconnect`; closing the game
+left the player standing in everyone's world for vimp-net's 10 s timeout.
+
+**What we did.** vimp-net gives a `Parting` (a copy of the socket, the server's address and the
+disconnect packet); the plugin renews it every 3 s and whenever it joins, and its `DllMain` sends
+it (twice, non-blocking, nothing else under the loader lock) when the game's process ends.
+
+**Tests.** `a_parting_says_goodbye_after_the_host_is_gone` (vimp-net): the client host is never run
+again, only the parting is sent, and the server sees "game closed".
+
+**In game.** Two players; one quits the game from its own menu (or the window's X): on the other
+screen their copy goes at once, with "left" in chat, not 10 s later. Killing the game in Task
+Manager still takes the 10 s.

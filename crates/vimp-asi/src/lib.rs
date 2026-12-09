@@ -69,6 +69,30 @@ static STARTED: AtomicBool = AtomicBool::new(false);
 static EXTERNAL: Mutex<Vec<([u64; 2], vimp_proto::EntityKind)>> = Mutex::new(Vec::new());
 /// Joined and playing (set each frame): `vimp_network_entity` answers 0 otherwise.
 static PLAYING: AtomicBool = AtomicBool::new(false);
+/// The goodbye to the server for when the game exits (sent from `DllMain`), renewed by the frame.
+static PARTING: Mutex<Option<vimp_net::Parting>> = Mutex::new(None);
+/// How often the frame renews [`PARTING`] (a reconnect changes the session it names).
+const PARTING_EVERY: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The game is closing (its own quit, the window's X, Alt+F4: the process exits normally): the
+/// server is told at once, so the others see this player leave now and not after its 10 s
+/// timeout. Nothing else runs here (the loader lock is held): one non-blocking send on a socket
+/// that is already open. A killed process (Task Manager) runs nothing, and times out as before.
+#[unsafe(no_mangle)]
+pub extern "system" fn DllMain(_module: *mut c_void, reason: u32, _reserved: *mut c_void) -> i32 {
+    const DLL_PROCESS_DETACH: u32 = 0;
+    if reason == DLL_PROCESS_DETACH {
+        let _ = std::panic::catch_unwind(|| {
+            // try_lock: a thread the exit stopped may hold it.
+            if let Ok(p) = PARTING.try_lock()
+                && let Some(p) = p.as_ref()
+            {
+                p.send();
+            }
+        });
+    }
+    1
+}
 
 const VK_SHIFT: u32 = 0x10;
 const VK_LSHIFT: u32 = 0xA0;
@@ -218,6 +242,8 @@ struct App {
     dir: PathBuf,
     shift: bool,
     panics: u32,
+    /// Who [`PARTING`] was last taken as, and when.
+    parting: (Option<u16>, std::time::Instant),
 }
 
 impl App {
@@ -310,6 +336,14 @@ impl App {
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.client.tick()));
         let tick_took = tick_start.elapsed();
         PLAYING.store(self.client.player_id().is_some(), Ordering::Release);
+        let playing = self.client.player_id();
+        if playing != self.parting.0 || self.parting.1.elapsed() >= PARTING_EVERY {
+            self.parting = (playing, std::time::Instant::now());
+            let p = if playing.is_some() { self.client.parting() } else { None };
+            if let Ok(mut slot) = PARTING.try_lock() {
+                *slot = p;
+            }
+        }
         if r.is_err() {
             self.panics += 1;
             ffi::log("vimp: internal error in a tick (panic); carrying on");
@@ -399,7 +433,7 @@ fn run() {
     if ffi::larp().is_none() {
         ffi::log("vimp: Larp's plugin table (larp_set_host) is missing: no menu, and remote players cannot be spawned");
     }
-    let mut app = App { client, game, server: None, ini, dir, shift: false, panics: 0 };
+    let mut app = App { client, game, server: None, ini, dir, shift: false, panics: 0, parting: (None, std::time::Instant::now()) };
     app.start_session(taken);
     ffi::log(&format!("vimp: ready (online: {} opens the menu, {} chat)", app.ini.get("menu_key"), app.ini.get("chat_key")));
     loop {
