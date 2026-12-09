@@ -813,6 +813,58 @@ fn population_is_shared_by_the_nearest_host() {
     rig.until("Bob's car and driver clones are gone", |r| clone_of(r, CAR).is_none() && clone_of(r, DRIVER).is_none());
 }
 
+/// Police across players with shared population: Ann hosts, Bob follows. While Ann is wanted
+/// Bob's game gives him no stars of his own; when Bob is wanted Ann's officer is sent after Bob's
+/// copy there, and the rounds it fires (counted by its ammo) are fired at Bob by its copy in his
+/// game, hurting him.
+#[test]
+fn police_chase_a_wanted_follower_in_both_games() {
+    const COP: u64 = 0xC0B;
+    const PISTOL: u32 = 0x1B06_D571;
+    let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
+    let a = rig.add_sharing("Ann", [100.0, 200.0, 30.0]);
+    rig.until("Ann joined", |r| r.c(a).phase == Phase::Ready);
+    let b = rig.add_sharing("Bob", [150.0, 200.0, 30.0]);
+    rig.until("Bob joined", |r| r.c(b).phase == Phase::Ready);
+    let (ida, idb) = (rig.c(a).me(), rig.c(b).me());
+    rig.g(a).wanted = Some(0);
+    rig.g(b).wanted = Some(0);
+    let cop = {
+        let mut g = rig.g(a);
+        let cop = g.make_ambient(EntityKind::Ped, COP, [140.0, 200.0, 30.0]);
+        let e = g.entities.get_mut(&cop).unwrap();
+        (e.police, e.weapon, e.ammo) = (true, PISTOL, Some(30));
+        cop
+    };
+    rig.until("roles: Ann hosts Bob", |r| r.c(a).role == vimp_client::Role::Host(vec![idb]) && r.c(b).role == vimp_client::Role::Follower(ida));
+    let clone = |r: &Rig| r.g(b).entities.iter().find(|(_, e)| e.model == COP && !e.ambient).map(|(k, _)| *k);
+    rig.until("Bob's copy of the officer holds its pistol", |r| clone(r).is_some_and(|c| r.g(b).entities[&c].weapon == PISTOL));
+
+    // Ann is wanted, Bob is not: no stars for Bob meanwhile; back to 5 when it is over.
+    rig.g(a).wanted = Some(2);
+    rig.until("Bob's maximum wanted level is 0", |r| r.g(b).max_wanted == Some(0));
+    rig.g(a).wanted = Some(0);
+    rig.until("Bob's maximum is back", |r| r.g(b).max_wanted == Some(5));
+
+    // Bob is wanted: Ann's officer goes after Bob's copy in Ann's game.
+    let bob_at_ann = rig.c(a).remote_peds().into_iter().find(|(p, _)| *p == idb).unwrap().1;
+    rig.g(b).wanted = Some(3);
+    rig.until("the officer is sent after Bob's copy", |r| r.g(a).entities[&cop].combat_target == Some(bob_at_ann));
+    assert_eq!(rig.g(a).entities[&cop].combat_tasks, 1, "once, not every pass");
+    rig.run_for(400);
+    // It fires three rounds at Ann's: three bullets at Bob in Bob's game, each hurting.
+    rig.g(a).entities.get_mut(&cop).unwrap().ammo = Some(27);
+    rig.until("three bullets at Bob", |r| clone(r).is_some_and(|c| r.g(b).entities[&c].bullets.len() == 3));
+    let bob = rig.g(b).player.unwrap();
+    let bob_pos = rig.g(b).entities[&bob].pos;
+    let c = clone(&rig).unwrap();
+    for (to, damage) in rig.g(b).entities[&c].bullets.clone() {
+        assert_eq!(damage, vimp_client::police::NPC_BULLET_DAMAGE);
+        assert!(dist(to, bob_pos) < 1.0, "at Bob: {to:?}");
+    }
+    assert!(rig.g(a).entities[&cop].bullets.is_empty(), "Ann's own officer fires for real; nothing replayed there");
+}
+
 /// Shared population is off by default, and takes both: Ann has it on, Bob does not. Ann's game
 /// shares nothing (nobody to share with), Bob's keeps its own ambient ped and makes its population.
 #[test]
@@ -1200,7 +1252,7 @@ fn vehicle_details_reach_replicas_and_late_joiners() {
 fn old_protocol_is_refused_clearly() {
     use vimp_net::{Channel, Event};
     use vimp_proto::{ClientMsg, PROTOCOL_VERSION, ServerMsg};
-    assert_eq!(PROTOCOL_VERSION, 12);
+    assert_eq!(PROTOCOL_VERSION, 13);
     let mut rig = Rig::new(Box::new(OneResource { data: Vec::new(), lie: false }), ServerConfig::default());
     let mut old = vimp_net::Host::client("127.0.0.1:0".parse().unwrap()).unwrap();
     let conn = old.connect(rig.server.local_addr(), Instant::now());
@@ -1226,7 +1278,7 @@ fn old_protocol_is_refused_clearly() {
     }
     assert!(said, "connected");
     match answers.first() {
-        Some(Ok(ServerMsg::Reject { reason })) => assert!(reason.contains("protocol 8") && reason.contains("(12)"), "{reason}"),
+        Some(Ok(ServerMsg::Reject { reason })) => assert!(reason.contains("protocol 8") && reason.contains("(13)"), "{reason}"),
         other => panic!("expected a Reject, got {other:?}"),
     }
     assert!(rig.server.take_log().iter().all(|l| !l.contains("joined: Old")));

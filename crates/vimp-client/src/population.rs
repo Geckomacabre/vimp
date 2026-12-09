@@ -48,6 +48,8 @@ pub struct PopulationConfig {
     pub cull_range: f32,
     /// Most replicas being made at once.
     pub max_spawning: usize,
+    /// Police across players with it (see [`crate::police`]).
+    pub police: bool,
 }
 
 impl Default for PopulationConfig {
@@ -63,6 +65,7 @@ impl Default for PopulationConfig {
             priority: 1,
             cull_range: 400.0,
             max_spawning: 3,
+            police: true,
         }
     }
 }

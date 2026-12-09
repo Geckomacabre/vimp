@@ -76,6 +76,8 @@ const JASON: u64 = 0xFBF1_DAE4_1545_B75D; // player_story000_01
 /// The unarmed weapon the scripts use (a copy whose player put the weapon away holds it), when
 /// _GET_DEFAULT_UNARMED_WEAPON_HASH(ped) cannot say.
 const UNARMED: u32 = 0x5595_784F;
+/// The cop relationship group's hash (GET_PED_RELATIONSHIP_GROUP_HASH): police (ReVIved-MP A116).
+const REL_GROUP_COP: u32 = 0xA49E_591C;
 /// _GET_DEFAULT_UNARMED_WEAPON_HASH(ped) -> hash (unnamed in this build's table).
 const DEFAULT_UNARMED: u64 = 0x12D1_91DE_F700_EF66;
 /// SET_IK_TARGET's part for the right arm (1 the head's look-at, 3 the left arm).
@@ -489,7 +491,8 @@ impl LarpGame {
 
     /// GET_CURRENT_PED_WEAPON(ped, &hash, 0, 0) -> bool; the hash is 32 bits (compared as i32
     /// right after): the game's scripts. Unarmed: 0.
-    fn current_weapon(&mut self, ped: GameRef) -> u32 {
+    /// The weapon in a ped's hand, 0 unarmed.
+    fn weapon_in_hand(&mut self, ped: GameRef) -> u32 {
         let mut out = [0u64; 4];
         let p = out.as_mut_ptr() as u64;
         let w = match self.n.call("GET_CURRENT_PED_WEAPON", &[ped[0], ped[1], p, 0, 0]) {
@@ -497,7 +500,11 @@ impl LarpGame {
             None => 0,
         };
         // Unarmed reads as the unarmed weapon's hash: sent as 0 (the copies put theirs away).
-        let w = if w == UNARMED || w == self.unarmed(ped) { 0 } else { w };
+        if w == UNARMED || w == self.unarmed(ped) { 0 } else { w }
+    }
+
+    fn current_weapon(&mut self, ped: GameRef) -> u32 {
+        let w = self.weapon_in_hand(ped);
         if w != self.held_logged {
             // Which hash a held tool (binoculars, flashlight) reads as, for the copies.
             self.held_logged = w;
@@ -1814,6 +1821,15 @@ impl Game for LarpGame {
         );
     }
 
+    /// As [`Self::fire_shot`], with `damage` in the bullet (the scripts' calls pass 1 to 100).
+    fn fire_bullet(&mut self, shooter: GameRef, from: [f32; 3], to: [f32; 3], weapon: u32, damage: i32) {
+        let w = if weapon == 0 { 0x2F82_4957 } else { weapon };
+        self.n.call(
+            "SHOOT_SINGLE_BULLET_BETWEEN_COORDS",
+            &[pack_xy(from[0], from[1]), f2c(from[2]), pack_xy(to[0], to[1]), f2c(to[2]), damage.max(0) as u64, 1, u64::from(w), shooter[0], shooter[1], 1, f2c(-1.0), 0],
+        );
+    }
+
     fn ped_aim(&mut self, ped: GameRef, at: Option<[f32; 3]>, heading: f32) {
         if at.is_some() {
             self.set_heading(ped, heading);
@@ -2365,6 +2381,38 @@ impl Game for LarpGame {
         if let Some(ped) = self.ped() {
             self.n.call("CLEAR_PLAYER_WANTED_LEVEL", &[ped[0], ped[1]]);
         }
+    }
+
+    /// GET_CURRENT_PED_WEAPON, GET_PED_RELATIONSHIP_GROUP_HASH(ped) against the cop group,
+    /// GET_CURRENT_TARGET_FOR_PED(ped) -> entity, and the rounds for the weapon. Only for a ped
+    /// with its task part (`pedguard::TASKS`): officers in cars and far peds can lack parts.
+    fn ped_combat(&mut self, ped: GameRef) -> Option<vimp_client::police::PedCombat> {
+        if pedguard::has(ped, &pedguard::TASKS) != Some(true) {
+            return None;
+        }
+        let weapon = self.weapon_in_hand(ped);
+        let police = self.n.call("GET_PED_RELATIONSHIP_GROUP_HASH", &[ped[0], ped[1]]).is_some_and(|r| r[0] as u32 == REL_GROUP_COP);
+        let target = self.n.call("GET_CURRENT_TARGET_FOR_PED", &[ped[0], ped[1]]).map(|r| [r[0], r[1]]).filter(|t| *t != [0, 0]);
+        let ammo = if weapon != 0 { self.ammo(ped, weapon) } else { None };
+        Some(vimp_client::police::PedCombat { weapon, target, police, ammo })
+    }
+
+    /// TASK_COMBAT_PED(ped, target, 0, 16, 0, 0), on a ped with the parts the task-giving code
+    /// reads unchecked (`pedguard`).
+    fn task_combat(&mut self, ped: GameRef, target: GameRef) {
+        if [&pedguard::TASKS, &pedguard::TASK_GIVE_A, &pedguard::TASK_GIVE_B].iter().any(|p| pedguard::has(ped, p) != Some(true)) {
+            return;
+        }
+        self.n.call("TASK_COMBAT_PED", &[ped[0], ped[1], target[0], target[1], 0, 16, 0, 0]);
+    }
+
+    /// GET_MAX_WANTED_LEVEL() / SET_MAX_WANTED_LEVEL(level).
+    fn max_wanted(&mut self) -> Option<u8> {
+        self.n.call("GET_MAX_WANTED_LEVEL", &[]).map(|r| (r[0] as u32).min(6) as u8)
+    }
+
+    fn set_max_wanted(&mut self, level: u8) {
+        self.n.call("SET_MAX_WANTED_LEVEL", &[u64::from(level)]);
     }
 
     /// BLIP_ADD_FOR_ENTITY(style, entity, 0xEA2BE367, 0, 0, 0, 1), with the style and arguments

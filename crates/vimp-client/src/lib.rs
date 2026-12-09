@@ -10,6 +10,7 @@ pub mod loadout;
 pub mod coop;
 pub mod motion;
 pub mod netstats;
+pub mod police;
 pub mod population;
 pub mod scripted;
 pub mod session;

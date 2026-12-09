@@ -449,6 +449,7 @@ fn population_config(ini: &Ini) -> PopulationConfig {
         max_peds: ini.num("shared_population_peds", d.max_peds).clamp(0, 32),
         max_vehicles: ini.num("shared_population_vehicles", d.max_vehicles).clamp(0, 32),
         cleanup: on("population_cleanup", d.cleanup),
+        police: on("police_sync", d.police),
         priority: ini.num("population_priority", d.priority),
         cull_range: ini.num("cull_range", d.cull_range).clamp(0.0, 5000.0),
         ..d

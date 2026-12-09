@@ -173,7 +173,8 @@ they check both. vimp does not call the other three.
 - **Damage between players and on NPCs, damage from cars:** done in round two, see R1 below.
 - **Vehicle condition** (A114): the same natives vimp already uses (doors, windows, tyres, health
   on the 0-1 scale). Nothing new.
-- **NPC outfits as one asset** (A115), **police across players** (A116), **robbery pieces** (A123):
+- **NPC outfits as one asset** (A115), **police across players** (A116, done in round two, R2),
+  **robbery pieces** (A123):
   real findings (dress a copy from the original's outfit asset reference; wanted player hosts its
   area, officers' shots by ammo; two state bits per breakable object at +0xB0 and +0xEE), each a
   feature of its own. `bag.rs` already has the reference reading and streaming the first needs;
@@ -231,3 +232,60 @@ passing at 15 m/s sends 120 with weapon 0, applied once at Ann's).
 screen. Shoot an NPC the other player's game owns (shared population on): it should bleed and
 react there, and the log should show few "did not take" lines. Check copies no longer die early on
 your screen while their player lives.
+
+## R2. Police across players (their A116)
+
+**What they found.** [ReVIved-MP](https://github.com/DerpyLeader/ReVIved-MP), A116 and their test
+notes from 2026-12-08:
+- police are the peds in relationship group 0xA49E591C (the series' "COP"); none near a player
+  until about a minute after it is wanted;
+- the game's "is shooting" flag is up for a frame and their per-tick query never saw it, so an
+  armed NPC's shots are counted by its rounds going down;
+- the host of an area can send its police after a wanted follower's body with the game's combat
+  task, a few officers every 2 s, each officer once per player in 20 s (asked again sooner, the
+  task starts over and goes nowhere);
+- a player who only stands near a wanted host gets stars of its own from the armed police copies
+  around it; keeping that player's maximum wanted level at 0 while the host is wanted stops it;
+- officers sitting in cars, and some on foot, lack parts of a full ped, so what is asked of them
+  has to check for the part first (their task part check).
+
+**What vimp had.** Each player's wanted level travels already (`CoopMsg::Wanted`, compass stars,
+`shared_wanted` lets a friend's escape clear yours). Shared population (`population.rs`) makes one
+game the host of an area and streams its peds to the followers, but nothing about their guns.
+
+**What we did** (`vimp-client/src/police.rs`, on with shared population, `police_sync = 1`):
+- **Armed peds.** The population host looks at the peds it owns four times a second (`Game::
+  ped_combat`: the weapon in hand, the combat target, police or not, the rounds left). An armed
+  one is reported as a new message, `EntityCombat` (protocol 13): weapon, the player it fights,
+  police and fighting flags, a wrapping shot count from its rounds going down (a drop over 8 is a
+  reload or refill). Sent on change (at most every 120 ms) and every 3 s; "no weapon" when it puts
+  the gun away, dies or goes. The server relays it only from the entity's owner, at most 40 a
+  second a player.
+- **Their copies.** A follower puts the weapon in the copy's hand and fires each new shot (at most
+  4 a report, none from the first report) from the copy at the player it fights, spread around the
+  chest. A bullet at the follower itself carries 8 damage; at someone else none (their own game
+  plays its copy's shots at them).
+- **Dispatch.** The host sends its officers within 80 m of a wanted follower's copy after that
+  copy (TASK_COMBAT_PED), at most 4 every 2 s, each officer once per player in 20 s, skipping one
+  already after it.
+- **Watchers.** A follower whose host is wanted, and who was not wanted itself then, has its
+  maximum wanted level set to 0 (read first, 5 if unreadable) and put back when the host's level
+  goes to 0. A follower already wanted is in the chase and left alone, so `shared_wanted` works as
+  before.
+- **Guards** (`pedguard.rs`): the target and group queries only on peds with their task part
+  (lookup RVA 0x4DA10F0); the combat task only when the two parts the task-giving code reads
+  unchecked are there too (0x4E371C0, 0x4EF6280). The lookups' first bytes are checked against
+  this build before use.
+
+**Tests.** `police::tests` (shots by ammo, reload and refill ignored, report timing, only new
+shots played, wrapping counts, dispatch limits and the 20 s rule, the watcher cap), the loopback
+test `police_chase_a_wanted_follower_in_both_games` (Bob gets no stars while Ann is wanted and his
+maximum comes back; Ann's officer goes after Bob's copy once; three rounds gone at Ann's are three
+bullets with damage at Bob in his game), and the protocol round-trip fuzz with the new message.
+
+**In game.** Two PCs with `shared_population = 1`. Host gets 2+ stars with the follower nearby: the
+follower should get no stars and see officers aim and fire at the host's copy (muzzle flash,
+sound). Follower gets stars: officers on the host's screen should go after the follower's copy,
+and their shots should hurt the follower on their own screen. Watch for a crash when officers in
+cars are near (the guards should skip them). Not seen on their side either: whether the combat
+task makes officers actually attack a copy.

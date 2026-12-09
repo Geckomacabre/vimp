@@ -289,6 +289,25 @@ pub trait Game {
     }
     /// Clears the local player's wanted level.
     fn clear_wanted(&mut self) {}
+
+    // ---- police across players (`crate::police`). The defaults know nothing and do nothing.
+
+    /// A ped's gun, combat target, whether it is police, and its rounds (None: not readable).
+    fn ped_combat(&mut self, _ped: GameRef) -> Option<crate::police::PedCombat> {
+        None
+    }
+    /// Sends `ped` to fight `target` (the game's combat task).
+    fn task_combat(&mut self, _ped: GameRef, _target: GameRef) {}
+    /// The game's maximum wanted level, and setting it.
+    fn max_wanted(&mut self) -> Option<u8> {
+        None
+    }
+    fn set_max_wanted(&mut self, _level: u8) {}
+    /// A bullet from `shooter` that hurts what it hits by `damage` (0: as [`Game::fire_shot`]).
+    fn fire_bullet(&mut self, shooter: GameRef, from: [f32; 3], to: [f32; 3], weapon: u32, damage: i32) {
+        let _ = damage;
+        self.fire_shot(shooter, from, to, weapon);
+    }
     /// Puts a map blip on an entity (another player's copy); the blip, if made.
     fn blip_entity(&mut self, _entity: GameRef) -> Option<GameRef> {
         None

@@ -6,6 +6,8 @@
 //!
 //! - HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY on a ped reads the component of lookup RVA 0x4F03110.
 //! - CLEAR_PED_TASKS_IMMEDIATELY reads the component of lookup RVA 0x4E59150.
+//! - The ped's task part is found by lookup RVA 0x4DA10F0 (queries about targets read it); the
+//!   title's task-giving code reads those of 0x4E371C0 and 0x4EF6280 unchecked.
 
 use std::sync::OnceLock;
 
@@ -18,6 +20,9 @@ pub struct Part {
 
 pub static DAMAGE: Part = Part { rva: 0x4F0_3110, head: *b"\x89\xc8\x25\x00\x00\x3e\x00\x3d\x00\x00\x06\x00\x75\x23\x81\xe1", ok: OnceLock::new() };
 pub static CLEAR_TASKS: Part = Part { rva: 0x4E5_9150, head: *b"\x89\xc8\x25\x00\x00\x3e\x00\x3d\x00\x00\x06\x00\x75\x3a\x81\xe1", ok: OnceLock::new() };
+pub static TASKS: Part = Part { rva: 0x4DA_10F0, head: *b"\x89\xc8\x25\x00\x00\x3e\x00\x3d\x00\x00\x06\x00\x75\x3a\x81\xe1", ok: OnceLock::new() };
+pub static TASK_GIVE_A: Part = Part { rva: 0x4E3_71C0, head: *b"\x89\xc8\x25\x00\x00\x3e\x00\x3d\x00\x00\x06\x00\x75\x34\x81\xe1", ok: OnceLock::new() };
+pub static TASK_GIVE_B: Part = Part { rva: 0x4EF_6280, head: *b"\x89\xc8\x25\x00\x00\x3e\x00\x3d\x00\x00\x06\x00\x75\x3a\x81\xe1", ok: OnceLock::new() };
 
 /// A ped's object id is a ped's (the type bits these lookups test).
 pub fn is_ped_id(id: u32) -> bool {

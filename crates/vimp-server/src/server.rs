@@ -829,6 +829,16 @@ impl Server {
                     p.loadout_pending = true;
                 }
             }
+            ClientMsg::EntityCombat(c) => {
+                // A population host's armed ped: only its owner speaks for it.
+                let mut w = self.world.borrow_mut();
+                let now_ms = w.now_ms;
+                let owns = w.entities.get(&c.entity).is_some_and(|e| e.owner == id);
+                if !owns || !w.players.get_mut(&id).is_some_and(|p| p.combat.take(now_ms)) {
+                    return;
+                }
+                w.send(Target::AllExcept(id), ServerMsg::EntityCombat(c));
+            }
             ClientMsg::Damage { victim, amount, weapon } => {
                 // FiveM's weapon damage event: the attacker's game saw the hit; the victim's owner
                 // applies it. Self-damage and damage to unowned entities go nowhere.
@@ -904,7 +914,8 @@ impl Server {
                 loadout: None,
                 loadout_sent_ms: 0,
                 loadout_pending: false,
-                hits: crate::world::HitBudget::default(),
+                hits: crate::world::RateBudget::hits(),
+                combat: crate::world::RateBudget::combat(),
             },
         );
         self.conn_player.insert(conn, id);

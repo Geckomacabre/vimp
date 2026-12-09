@@ -18,6 +18,7 @@ use vimp_proto::{
 
 use crate::combat::{self, CombatConfig, HealthTrack};
 use crate::coop::{self as co, CoopConfig, CoopState};
+use crate::police;
 use crate::population::{self, PopulationConfig, Role};
 
 use crate::game::{Game, GameRef, SpawnStatus, Ticket, valid};
@@ -360,6 +361,15 @@ pub struct Client {
     last_shot_ms: Option<u64>,
     /// What the local player did lately that can hurt a replica (shots, the car it drives).
     blame: combat::Blame,
+    /// Police across players (`crate::police`): as a population host, its armed peds, when they
+    /// are next looked at, and the officers sent after wanted followers; as a follower, the armed
+    /// copies, the maximum wanted level kept at 0 while the host is wanted, and bullets fired.
+    police_armed: HashMap<u32, police::Armed>,
+    police_scan_ms: u64,
+    dispatch: police::Dispatch,
+    police_copies: HashMap<u32, police::Copy>,
+    watcher: police::Watcher,
+    police_bullets: u32,
     /// Population: our role, our game's ambient entities found (by probing), those asked to be
     /// networked, those networked (net id -> entity), the probe cycle and the next selection.
     pub role: Role,
@@ -449,6 +459,12 @@ impl Client {
             shared: HashSet::new(),
             last_shot_ms: None,
             blame: combat::Blame::default(),
+            police_armed: HashMap::new(),
+            police_scan_ms: 0,
+            dispatch: police::Dispatch::default(),
+            police_copies: HashMap::new(),
+            watcher: police::Watcher::default(),
+            police_bullets: 0,
             role: Role::Solo,
             pop_known: HashMap::new(),
             pop_pending: HashSet::new(),
@@ -1125,6 +1141,7 @@ impl Client {
             self.net_entities(now_ms);
             t = self.tick_times.part("entities", t);
             self.population(now_ms);
+            self.police(now_ms);
             t = self.tick_times.part("population", t);
             self.net_report(now_ms);
             let out = std::mem::take(&mut self.world.borrow_mut().out);
@@ -1435,6 +1452,7 @@ impl Client {
             ServerMsg::ChatLine { author, text, rgb } => self.ui.add_chat(&author, &text, rgb, now_ms),
             ServerMsg::Shot { player, from, to, weapon } => self.on_shot(player, from, to, weapon),
             ServerMsg::Damage { attacker, victim, amount, weapon } => self.on_damage(attacker, victim, amount, weapon),
+            ServerMsg::EntityCombat(c) => self.on_entity_combat(c),
             ServerMsg::Population { host, followers } => {
                 let me = self.world.borrow().me;
                 let role = Role::from_msg(me, host, followers);
@@ -2315,6 +2333,142 @@ impl Client {
             Value::Array(vec![Value::Int(vh), Value::Int(ah), Value::Int(0), Value::Int(0), Value::Int(0), Value::Bool(fatal), Value::Int(i64::from(weapon)), Value::Int(i64::from(amount))]),
         ];
         self.scripts.local_event(&self.world, "gameEventTriggered", args);
+    }
+
+    // ---- police across players (`crate::police`)
+
+    /// A player's copy here (its ped).
+    fn copy_of(&self, player: u16) -> Option<GameRef> {
+        match self.remotes.get(&player).map(|r| &r.ped) {
+            Some(Slot::Live { entity, .. }) => Some(*entity),
+            _ => None,
+        }
+    }
+
+    fn police(&mut self, now_ms: u64) {
+        let pc = self.cfg.population;
+        let on = pc.enabled && pc.police;
+        let me = self.world.borrow().me;
+        let Some(local) = self.world.borrow().local else { return };
+        // A follower: no stars of its own for standing near the host's chase.
+        let host_wanted = match self.role {
+            Role::Follower(h) if on => self.coop.wanted.get(&h).is_some_and(|l| *l > 0),
+            _ => false,
+        };
+        if let Some(cap) = self.watcher.want(host_wanted, self.coop.my_wanted.unwrap_or(0)) {
+            let line = {
+                let mut g = self.game.borrow_mut();
+                match cap {
+                    police::Cap::Lower => {
+                        let before = g.max_wanted();
+                        g.set_max_wanted(0);
+                        self.watcher.lowered(before);
+                        "vimp: police: the player whose NPCs you see is wanted: you get no stars of your own meanwhile".to_string()
+                    }
+                    police::Cap::Restore(l) => {
+                        g.set_max_wanted(l);
+                        format!("vimp: police: the chase is over; your maximum wanted level is {l} again")
+                    }
+                }
+            };
+            self.log(&line);
+        }
+        self.police_copies.retain(|id, _| self.ents.contains_key(id));
+        let followers = match &self.role {
+            Role::Host(f) if on => f.clone(),
+            _ => {
+                self.police_armed.clear();
+                return;
+            }
+        };
+        if now_ms < self.police_scan_ms {
+            return;
+        }
+        self.police_scan_ms = now_ms + police::SCAN_MS;
+        let copies: Vec<(u16, GameRef)> = followers.iter().filter_map(|f| self.copy_of(*f).map(|c| (*f, c))).collect();
+        let owned: Vec<(u32, GameRef)> = self
+            .ents
+            .iter()
+            .filter(|(_, e)| e.owner == me && e.kind == EntityKind::Ped)
+            .filter_map(|(id, e)| if let Slot::Live { entity, .. } = e.slot { Some((*id, entity)) } else { None })
+            .collect();
+        let mut out = Vec::new();
+        let mut officers = Vec::new();
+        let mut seen = HashSet::new();
+        let mut wanted = Vec::new();
+        {
+            let mut g = self.game.borrow_mut();
+            for (id, e) in owned {
+                let Some(c) = g.ped_combat(e) else { continue };
+                if c.police
+                    && let Some(at) = g.entity_pos(e)
+                {
+                    officers.push((e, at, c.target));
+                }
+                if c.weapon == 0 || g.is_dead(e) {
+                    continue;
+                }
+                seen.insert(id);
+                let target = c.target.and_then(|t| if t == local.ped { Some(me) } else { copies.iter().find(|(_, p)| *p == t).map(|(f, _)| *f) }).unwrap_or(SERVER_ID);
+                if let Some(m) = self.police_armed.entry(id).or_default().update(id, &c, target, now_ms) {
+                    out.push(m);
+                }
+            }
+            for &(f, copy) in &copies {
+                if self.coop.wanted.get(&f).is_some_and(|l| *l > 0)
+                    && let Some(at) = g.entity_pos(copy)
+                {
+                    wanted.push((f, copy, at));
+                }
+            }
+            for (cop, copy) in self.dispatch.pass(now_ms, &wanted, &officers) {
+                g.task_combat(cop, copy);
+            }
+        }
+        let gone: Vec<u32> = self.police_armed.keys().filter(|k| !seen.contains(k)).copied().collect();
+        for k in gone {
+            self.police_armed.remove(&k);
+            out.push(police::Armed::gone(k));
+        }
+        for m in out {
+            self.send(Channel::Reliable, &ClientMsg::EntityCombat(m));
+        }
+    }
+
+    /// A population host's armed ped: its copy here holds the gun and fires the new shots at the
+    /// player it fights (hurting only us: another player's game plays its own copy's shots).
+    fn on_entity_combat(&mut self, c: vimp_proto::EntityCombat) {
+        let pc = self.cfg.population;
+        if !pc.police || !self.cfg.combat.combat {
+            return;
+        }
+        let me = self.world.borrow().me;
+        let Some(copy) = self.ents.get(&c.entity).filter(|e| e.owner != me && e.kind == EntityKind::Ped).and_then(|e| if let Slot::Live { entity, .. } = e.slot { Some(entity) } else { None }) else {
+            return;
+        };
+        if c.weapon == 0 {
+            if self.police_copies.remove(&c.entity).is_some_and(|p| p.weapon != 0) {
+                self.game.borrow_mut().ped_weapon(copy, 0);
+            }
+            return;
+        }
+        let rec = self.police_copies.entry(c.entity).or_default();
+        let had = rec.weapon;
+        let fresh = rec.heard(&c);
+        let target = if c.target == me { self.world.borrow().local.map(|l| l.ped) } else { self.copy_of(c.target) };
+        let mut g = self.game.borrow_mut();
+        if had != c.weapon {
+            g.ped_weapon(copy, c.weapon);
+        }
+        let (Some(t), Some(at)) = (target, g.entity_pos(copy)) else { return };
+        let Some(aim) = g.entity_pos(t) else { return };
+        for i in 0..u32::from(fresh) {
+            let to = police::spread(aim, self.police_bullets.wrapping_add(i));
+            let from = combat::muzzle(at, to);
+            let damage = if c.target == me { police::NPC_BULLET_DAMAGE } else { 0 };
+            g.fire_bullet(copy, from, to, c.weapon, damage);
+        }
+        self.police_bullets = self.police_bullets.wrapping_add(u32::from(fresh));
     }
 
     // ---- networked entities

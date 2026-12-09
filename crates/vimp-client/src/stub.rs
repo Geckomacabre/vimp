@@ -62,6 +62,13 @@ pub struct StubEntity {
     pub carried: Vec<u32>,
     pub pointing: Option<[f32; 3]>,
     pub points: u32,
+    /// Police sync: police or not, rounds for its weapon, its combat target (set by a test or
+    /// `task_combat`), combat tasks given, and bullets with damage fired (to, damage).
+    pub police: bool,
+    pub ammo: Option<i32>,
+    pub combat_target: Option<GameRef>,
+    pub combat_tasks: u32,
+    pub bullets: Vec<([f32; 3], i32)>,
 }
 
 #[derive(Debug, Default)]
@@ -127,11 +134,13 @@ pub struct StubGame {
     pub own_props: std::collections::HashSet<GameRef>,
     /// Vehicles made undamageable (`guard_replica`).
     pub guarded: std::collections::HashSet<GameRef>,
+    /// The maximum wanted level (`set_max_wanted`; None: not readable).
+    pub max_wanted: Option<u8>,
 }
 
 impl StubGame {
     pub fn new(model: u64, pos: [f32; 3]) -> Self {
-        let mut g = Self { spawn_ticks: 2, clock: Some((12, 0, 0)), weather_state: (0x614A_1F91, 0x614A_1F91, 0.0), ..Default::default() };
+        let mut g = Self { spawn_ticks: 2, clock: Some((12, 0, 0)), weather_state: (0x614A_1F91, 0x614A_1F91, 0.0), max_wanted: Some(5), ..Default::default() };
         let r = g.make(EntityKind::Ped, model, pos, 0.0);
         g.player = Some(r);
         g.local = PlayerState { pos, model, health: 200, ..Default::default() };
@@ -179,6 +188,11 @@ impl StubGame {
                 carried: Vec::new(),
                 pointing: None,
                 points: 0,
+                police: false,
+                ammo: None,
+                combat_target: None,
+                combat_tasks: 0,
+                bullets: Vec::new(),
             },);
         r
     }
@@ -448,6 +462,28 @@ impl Game for StubGame {
         if let Some(e) = self.entities.get_mut(&shooter) {
             e.shots.push((from, to, weapon));
         }
+    }
+    fn fire_bullet(&mut self, shooter: GameRef, from: [f32; 3], to: [f32; 3], weapon: u32, damage: i32) {
+        self.fire_shot(shooter, from, to, weapon);
+        if let Some(e) = self.entities.get_mut(&shooter) {
+            e.bullets.push((to, damage));
+        }
+    }
+    fn ped_combat(&mut self, ped: GameRef) -> Option<crate::police::PedCombat> {
+        let e = self.entities.get(&ped)?;
+        Some(crate::police::PedCombat { weapon: e.weapon, target: e.combat_target, police: e.police, ammo: e.ammo })
+    }
+    fn task_combat(&mut self, ped: GameRef, target: GameRef) {
+        if let Some(e) = self.entities.get_mut(&ped) {
+            e.combat_target = Some(target);
+            e.combat_tasks += 1;
+        }
+    }
+    fn max_wanted(&mut self) -> Option<u8> {
+        self.max_wanted
+    }
+    fn set_max_wanted(&mut self, level: u8) {
+        self.max_wanted = Some(level);
     }
     fn ped_aim(&mut self, ped: GameRef, at: Option<[f32; 3]>, heading: f32) {
         if let Some(e) = self.entities.get_mut(&ped) {

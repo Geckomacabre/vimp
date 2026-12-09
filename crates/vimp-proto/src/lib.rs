@@ -19,8 +19,8 @@ pub mod weather;
 pub use codec::DecodeError;
 pub use coop::{CoopMsg, QUICK_CHAT};
 pub use msg::{
-    BagId, ClientMsg, EntityKind, EntityState, FileInfo, MAX_LOADOUT, MAX_LOOK_ITEMS, PROTOCOL_TAG, PROTOCOL_VERSION, PlayerState, ResourceInfo, SERVER_ID, ServerMsg, Victim,
-    WorldState, entity_flags, file_hash, flags, manifest_hash,
+    BagId, ClientMsg, EntityCombat, EntityKind, EntityState, FileInfo, MAX_LOADOUT, MAX_LOOK_ITEMS, PROTOCOL_TAG, PROTOCOL_VERSION, PlayerState, ResourceInfo, SERVER_ID, ServerMsg, Victim,
+    WorldState, combat_flags, entity_flags, file_hash, flags, manifest_hash,
 };
 pub use value::Value;
 pub use vehicle::{MAX_FITTED, MAX_LOOKS, MAX_MODS, MAX_PLATE, VehicleDetail, detail, vehicle_flags};
@@ -149,6 +149,9 @@ mod fuzz {
                 weather: self.next() as u32,
             }
         }
+        fn combat(&mut self) -> EntityCombat {
+            EntityCombat { entity: self.next() as u32, weapon: self.next() as u32, target: self.next() as u16, flags: self.next() as u8, shots: self.next() as u8 }
+        }
         fn weapons(&mut self) -> Vec<u32> {
             (0..self.below(MAX_LOADOUT as u64 + 1)).map(|_| self.next() as u32).collect()
         }
@@ -156,7 +159,7 @@ mod fuzz {
             (0..self.below(MAX_LOOK_ITEMS as u64 + 1)).map(|_| self.next()).collect()
         }
         fn client(&mut self) -> ClientMsg {
-            match self.below(19) {
+            match self.below(20) {
                 0 => ClientMsg::Hello { proto: self.next() as u16, name: self.s(), build: self.s(), password: self.s() },
                 1 => ClientMsg::ResourcesReady { manifest: [self.next() as u8; 16] },
                 2 => ClientMsg::RequestFile { resource: self.s(), path: self.s() },
@@ -175,11 +178,12 @@ mod fuzz {
                 15 => ClientMsg::Look { model: self.next(), items: self.items() },
                 16 => ClientMsg::VehicleDetails(self.details()),
                 17 => ClientMsg::Loadout { weapons: self.weapons() },
+                18 => ClientMsg::EntityCombat(self.combat()),
                 _ => ClientMsg::Bye,
             }
         }
         fn server(&mut self) -> ServerMsg {
-            match self.below(24) {
+            match self.below(25) {
                 0 => ServerMsg::Welcome {
                     proto: self.next() as u16,
                     player_id: self.next() as u16,
@@ -229,6 +233,7 @@ mod fuzz {
                 20 => ServerMsg::Look { player: self.next() as u16, model: self.next(), items: self.items() },
                 21 => ServerMsg::VehicleDetails(self.details()),
                 22 => ServerMsg::Loadout { player: self.next() as u16, weapons: self.weapons() },
+                23 => ServerMsg::EntityCombat(self.combat()),
                 _ => ServerMsg::Kick { reason: self.s() },
             }
         }

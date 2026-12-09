@@ -105,6 +105,9 @@ shared_population_peds = 12
 ; Showing another player's population: remove your game's own ambient peds and cars in the
 ; shared area (1).
 population_cleanup = 1
+; Police with shared NPCs (1): the host's police go after a wanted friend too, officers' shots
+; show in both games, and a friend standing near a wanted host isn't given stars of their own.
+police_sync = 1
 ; Others' cars, peds and objects further than this are not made in your game (m; 0: all).
 cull_range = 400
 ; Time and weather sync: your game shows the server's clock and weather (1), and may be the one

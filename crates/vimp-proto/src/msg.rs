@@ -14,7 +14,7 @@ use crate::vehicle::{VehicleDetail, read_details, write_details};
 
 macro_rules! protocol_version {
     () => {
-        12
+        13
     };
 }
 /// Bumped on every incompatible change; Hello carries it and the server refuses others.
@@ -57,6 +57,35 @@ pub mod flags {
 pub mod entity_flags {
     /// Dead (a ped) or destroyed (a vehicle) in its owner's game.
     pub const DEAD: u8 = 1;
+}
+
+/// [`ClientMsg::EntityCombat`] flags.
+pub mod combat_flags {
+    /// It has a target (a player) it fights.
+    pub const FIGHTING: u8 = 1;
+    /// Police (the game's cop relationship group).
+    pub const POLICE: u8 = 2;
+}
+
+/// What an armed ped of the sender's (a shared NPC it owns) does with its gun: `weapon` in hand
+/// (0: none any more), the player it fights (`target`, [`SERVER_ID`] none), [`combat_flags`],
+/// and `shots`, a count of shots fired that wraps (the receiver plays the difference).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EntityCombat {
+    pub entity: u32,
+    pub weapon: u32,
+    pub target: u16,
+    pub flags: u8,
+    pub shots: u8,
+}
+
+impl EntityCombat {
+    fn write(&self, w: &mut Writer) {
+        w.var(u64::from(self.entity)).u32(self.weapon).u16(self.target).u8(self.flags).u8(self.shots);
+    }
+    fn read(r: &mut Reader) -> Result<Self> {
+        Ok(Self { entity: r.var()? as u32, weapon: r.u32()?, target: r.u16()?, flags: r.u8()?, shots: r.u8()? })
+    }
 }
 
 /// Who a [`ClientMsg::Damage`] is for: a player's ped or a networked entity.
@@ -413,6 +442,8 @@ pub enum ClientMsg {
     /// The weapons this player carries (32-bit hashes, at most [`MAX_LOADOUT`]), sent when they
     /// change (`share_loadout`): copies carry them too.
     Loadout { weapons: Vec<u32> },
+    /// An armed ped this client owns (police sync): relayed to everyone else.
+    EntityCombat(EntityCombat),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -465,6 +496,8 @@ pub enum ServerMsg {
     VehicleDetails(Vec<(u32, VehicleDetail)>),
     /// Another player's carried weapons (as [`ClientMsg::Loadout`]); kept for late joiners.
     Loadout { player: u16, weapons: Vec<u32> },
+    /// An armed ped's owner says what it does (as [`ClientMsg::EntityCombat`]).
+    EntityCombat(EntityCombat),
 }
 
 fn write_look(w: &mut Writer, model: u64, items: &[u64]) {
@@ -605,6 +638,10 @@ impl ClientMsg {
                 w.u8(19);
                 write_loadout(&mut w, weapons);
             }
+            ClientMsg::EntityCombat(c) => {
+                w.u8(20);
+                c.write(&mut w);
+            }
         }
         w.into_inner()
     }
@@ -642,6 +679,7 @@ impl ClientMsg {
             17 => ClientMsg::VehicleDetails(read_details(&mut r)?),
             18 => ClientMsg::Coop { to: r.u16()?, msg: CoopMsg::read(&mut r)? },
             19 => ClientMsg::Loadout { weapons: read_loadout(&mut r)? },
+            20 => ClientMsg::EntityCombat(EntityCombat::read(&mut r)?),
             t => return Err(DecodeError::BadTag("client message", u64::from(t))),
         };
         r.finish()?;
@@ -754,6 +792,10 @@ impl ServerMsg {
                 w.u8(24).u16(*player);
                 write_loadout(&mut w, weapons);
             }
+            ServerMsg::EntityCombat(c) => {
+                w.u8(25);
+                c.write(&mut w);
+            }
         }
         w.into_inner()
     }
@@ -827,6 +869,7 @@ impl ServerMsg {
             22 => ServerMsg::VehicleDetails(read_details(&mut r)?),
             23 => ServerMsg::Coop { from: r.u16()?, msg: CoopMsg::read(&mut r)? },
             24 => ServerMsg::Loadout { player: r.u16()?, weapons: read_loadout(&mut r)? },
+            25 => ServerMsg::EntityCombat(EntityCombat::read(&mut r)?),
             t => return Err(DecodeError::BadTag("server message", u64::from(t))),
         };
         r.finish()?;
