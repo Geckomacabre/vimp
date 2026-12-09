@@ -74,6 +74,20 @@ What was **seen in a real two-player game** is kept apart from what is only writ
 
 Both players need the same protocol. The launcher shows it and updates everything by itself.
 
+### 📡 Host a public server
+
+Public servers are on the launcher's **Internet** tab, as on FiveM:
+
+1. Get a listing key: open the master list's page (`https://vimp-master.<...>.workers.dev`) and
+   press **Get a listing key**, or `curl -X POST <master>/keys`. Keep it secret.
+2. Put it in `server.cfg`: `sv_licenseKey "vimp_..."` (a game that hosts: `license_key =` and
+   `public = 1` in `vimp.ini`, or the launcher's **Settings > Listing key**).
+3. Open **UDP 30120** on your router (port forwarding) to the PC that hosts.
+
+The server logs its join link (`https://<master>/join/<id>` and `vimp://join/<id>`); anyone can
+open it to join. `sv_listed 0` keeps a keyed server off the list. Listing makes the server's IP
+public, as on FiveM; the launcher's streamer mode still hides it on screen.
+
 ## 🛠️ Building
 
 ```
@@ -204,9 +218,11 @@ favourites and recent servers in `vimp-launcher.ini`; passwords are not saved.
   featured servers beside it, a search box (type `>` and an address or code, then Enter, to
   connect) and a Filter menu: hide empty, full or locked servers, same protocol only, all /
   internet / LAN, and the tags with how many servers have each (click to filter); a sort by
-  players, ping or name. Servers come from the internet list (a rendezvous service's public list),
-  the LAN (a status broadcast on UDP 30120-30123), favourites, history and direct connect
-  (`ip:port`, an address code or a room code). Names keep their `^0`-`^9` colours. A server's page
+  players, ping or name. Servers come from the master list (read once a minute; each server is
+  then asked for its status by the launcher itself, so a listed server that does not answer
+  shows as not answering), optionally a rendezvous service's public list, the LAN (a status
+  broadcast on UDP 30120-30123), favourites, history and direct connect (`ip:port`, an address
+  code, a room code or a join link). Names keep their `^0`-`^9` colours. A server's page
   has Connect, its join code, its details, resources and players. Another protocol can't be
   joined.
 - **Streamer mode** (Settings): no IP address, address code or room code is shown anywhere in the
@@ -214,9 +230,14 @@ favourites and recent servers in `vimp-launcher.ini`; passwords are not saved.
 - **Connect / Host** checks the pack, then starts `play.ps1` with the launcher's settings; a
   connecting screen follows the steps (server, pack, game start, join) and can be cancelled while
   the server is asked.
+- **Join links:** `vimp://join/<id>` opens the launcher and connects (the scheme is registered
+  for the current user at the first start); a pasted `https://<master>/join/<id>` works in the
+  search box (`>`) and Direct connect. A listed server's page has **Copy link**.
+- **Master list** (Settings): `master_url` in `vimp-launcher.ini`, empty for vimp's.
 - **Rendezvous service:** the launcher's own setting, or else the pack's `vimp.ini`
-  `rendezvous`. With **Settings > Internet list** on, its public list is read; with **when I host,
-  put my server on that list** on, your hosted game registers as public.
+  `rendezvous`. With **Settings > Internet list** on, its public list is read too; with **when I
+  host, put my server on the internet list** on, your hosted game is listed (master list with a
+  listing key, rendezvous list with a service).
 - **Settings > Your server:** the name, description, tags, game mode, icon, banner and most
   players the browser shows when you host, with a preview row. They reach the game as
   `VIMP_SERVER_*` (vimp.ini's `server_*` keys) and override the listen server's server.cfg.
@@ -267,7 +288,9 @@ Every key can also be set by an environment variable `VIMP_<KEY>` (`VIMP_NAME`, 
 | `join` | | Join this on load (`ip:port`, address code or room code) |
 | `host` | 0 | Host on load |
 | `rendezvous` | | `host:port` of a rendezvous service (room codes, hole punching) |
-| `public` | 0 | When hosting, list your server on the rendezvous service |
+| `public` | 0 | When hosting, list your server: on the master list (with `license_key`) and the rendezvous service's list (with `rendezvous`) |
+| `license_key` | | When hosting: your master list listing key (empty: the listen server.cfg's `sv_licenseKey`) |
+| `master` | | Another master list (https; empty: vimp's) |
 | `server_name`, `server_description`, `server_tags`, `server_gametype` | | When hosting: what the server browser shows (empty: the listen server's server.cfg's) |
 | `server_icon`, `server_banner` | | When hosting: https addresses of PNG images for the browser |
 | `server_max_players` | 0 | When hosting: most players (0: server.cfg's `sv_maxclients`) |
@@ -308,6 +331,8 @@ FiveM's console syntax. vimp understands:
 - Time and weather: `sv_worldSync host|server|off` (host), `sv_weather <type>`,
   `sv_time <h>[:<m>]`, `sv_freezeTime 0|1`, `sv_clockMsPerMinute <ms>` (2000),
   `sv_weatherTransition <s>` (15)
+- The master list: `sv_licenseKey "<key>"` (listed while set), `sv_listed 0|1`, `sv_master
+  "<https address>"` (empty: vimp's), `sets locale "en-US"`; see [master/README.md](master/README.md)
 - `sv_rendezvous <host:port>`, `sv_public 0|1`
 - The server browser's details: `sv_projectDesc "<text>"` (or `sv_description`), `sets tags "a,
   b"` (or `sv_tags`), `sets gametype <mode>` (or `sv_gametype`), `sv_icon "<https PNG address>"`,
