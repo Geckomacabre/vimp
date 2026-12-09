@@ -333,7 +333,19 @@ impl App {
         let exe_dir = exe_dir();
         let ini_path = exe_dir.join(settings::FILE);
         let demo = a.demo.then(|| Demo { rows: vimp_launcher::demo::rows() });
-        let mut settings = if demo.is_some() { Settings { name: "Player".into(), ..Default::default() } } else { Settings::load(&ini_path) };
+        let mut settings = if demo.is_some() {
+            let host = vimp_launcher::launch::HostListing {
+                name: "^6Player's ^7Night Drive".into(),
+                description: "Slow cruises along the beach, photo stops, no racing.".into(),
+                tags: "cruise, chill, eu".into(),
+                gametype: "Cruise".into(),
+                max_players: 16,
+                ..Default::default()
+            };
+            Settings { name: "Player".into(), host, ..Default::default() }
+        } else {
+            Settings::load(&ini_path)
+        };
         let browser = if demo.is_some() { Browser::offline(settings.port) } else { Browser::new(settings.port) };
         if let Some(d) = &demo {
             for r in d.rows.iter().filter(|r| r.favourite) {
@@ -560,6 +572,7 @@ impl App {
             rendezvous: self.rendezvous(),
             port: self.settings.port,
             public: self.settings.list_my_server,
+            listing: self.settings.host.clone(),
             mode,
         }
     }
@@ -1970,6 +1983,8 @@ impl App {
                     ui.end_row();
                 });
             });
+            ui.add_space(12.0);
+            changed |= self.host_settings(ui);
             ui.add_space(10.0);
             ui.label(RichText::new(if self.demo.is_some() { "Demo mode: settings are not saved.".to_string() } else { format!("Saved in {}", self.ini_path.display()) }).color(FAINT).size(12.0));
         });
@@ -1977,6 +1992,75 @@ impl App {
             self.changed();
             self.recheck_pack();
         }
+    }
+}
+
+/// Settings > Your server: what the browser shows when this PC hosts, with a preview.
+impl App {
+    fn host_settings(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut changed = false;
+        theme::card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            theme::section(ui, "Your server");
+            ui.label(RichText::new("What the server browser shows when you host. Empty: the pack's vimp.ini (server_name, server_tags...), else the listen server's server.cfg.").color(FAINT).size(12.0));
+            ui.add_space(8.0);
+            let h = &mut self.settings.host;
+            egui::Grid::new("s-host").num_columns(2).spacing([24.0, 10.0]).min_col_width(150.0).show(ui, |ui| {
+                ui.label("Name");
+                ui.vertical(|ui| {
+                    changed |= ui.add(egui::TextEdit::singleline(&mut h.name).hint_text("e.g. ^5Vice ^7Nights").desired_width(420.0)).changed();
+                    ui.label(RichText::new("^1 to ^9 colour what follows (^7 back to white).").color(FAINT).size(12.0));
+                });
+                ui.end_row();
+                ui.label("Description");
+                changed |= ui.add(egui::TextEdit::multiline(&mut h.description).hint_text("What players find there").desired_rows(2).desired_width(420.0)).changed();
+                ui.end_row();
+                ui.label("Tags");
+                changed |= ui.add(egui::TextEdit::singleline(&mut h.tags).hint_text("racing, freeroam, eu").desired_width(420.0)).changed();
+                ui.end_row();
+                ui.label("Game mode");
+                changed |= ui.add(egui::TextEdit::singleline(&mut h.gametype).hint_text("Freeroam").desired_width(200.0)).changed();
+                ui.end_row();
+                ui.label("Icon");
+                changed |= ui.add(egui::TextEdit::singleline(&mut h.icon).hint_text("https://.../icon.png").desired_width(420.0)).changed();
+                ui.end_row();
+                ui.label("Banner");
+                changed |= ui.add(egui::TextEdit::singleline(&mut h.banner).hint_text("https://.../banner.png").desired_width(420.0)).changed();
+                ui.end_row();
+                ui.label("Max players");
+                changed |= ui.add(egui::DragValue::new(&mut h.max_players).range(0..=1024)).on_hover_text("0: server.cfg's sv_maxclients").changed();
+                ui.end_row();
+            });
+            // The descriptions are one line in the ini.
+            if h.description.contains(['\r', '\n']) {
+                h.description = h.description.replace(['\r', '\n'], " ");
+            }
+            ui.add_space(10.0);
+            theme::section(ui, "Preview");
+            let h = self.settings.host.clone();
+            let name = if h.name.trim().is_empty() { format!("{}'s server", clean_name(&self.settings.name)) } else { h.name.trim().to_string() };
+            let preview = Row {
+                key: "preview".into(),
+                name,
+                address: format!("this PC, UDP {}", self.settings.port),
+                state: Some(list::State::Up),
+                clients: 1,
+                max_clients: if h.max_players == 0 { 8 } else { h.max_players },
+                ping_ms: Some(1),
+                password: Some(false),
+                protocol: Some(self.ours()),
+                description: h.description.trim().to_string(),
+                tags: vimp_proto::status::parse_tags(&h.tags),
+                public: self.settings.list_my_server,
+                ..Default::default()
+            };
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
+            paint_row(ui, r, &preview, false, false, false, self.ours());
+            if !self.settings.list_my_server {
+                ui.label(RichText::new("Not on the internet list: turn on \"when I host, put my server on that list\" above. LAN players see it anyway.").color(FAINT).size(12.0));
+            }
+        });
+        changed
     }
 }
 

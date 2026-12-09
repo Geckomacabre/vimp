@@ -209,6 +209,9 @@ favourites and recent servers in `vimp-launcher.ini`; passwords are not saved.
 - **Rendezvous service:** the launcher's own setting, or else the pack's `vimp.ini`
   `rendezvous`. With **Settings > Internet list** on, its public list is read; with **when I host,
   put my server on that list** on, your hosted game registers as public.
+- **Settings > Your server:** the name, description, tags, game mode, icon, banner and most
+  players the browser shows when you host, with a preview row. They reach the game as
+  `VIMP_SERVER_*` (vimp.ini's `server_*` keys) and override the listen server's server.cfg.
 - **Status query:** Quake/FiveM style `getinfo` on the server's port, answered with hostname,
   players, protocol and whether a password is needed. The launcher pads its question to 1200
   bytes; newer servers then add the browser's details (`desc`, `tags`, `gametype`, `icon`,
@@ -256,6 +259,9 @@ Every key can also be set by an environment variable `VIMP_<KEY>` (`VIMP_NAME`, 
 | `host` | 0 | Host on load |
 | `rendezvous` | | `host:port` of a rendezvous service (room codes, hole punching) |
 | `public` | 0 | When hosting, list your server on the rendezvous service |
+| `server_name`, `server_description`, `server_tags`, `server_gametype` | | When hosting: what the server browser shows (empty: the listen server's server.cfg's) |
+| `server_icon`, `server_banner` | | When hosting: https addresses of PNG images for the browser |
+| `server_max_players` | 0 | When hosting: most players (0: server.cfg's `sv_maxclients`) |
 | `menu_key`, `chat_key` | F7, T | |
 | `server_cfg` | `vimp-server\server.cfg` | The listen server's config |
 | `natives`, `natives_json` | the Script Hook VI folder's `native-names.txt` | Native names (and optional signatures) for scripts |
@@ -294,6 +300,11 @@ FiveM's console syntax. vimp understands:
   `sv_time <h>[:<m>]`, `sv_freezeTime 0|1`, `sv_clockMsPerMinute <ms>` (2000),
   `sv_weatherTransition <s>` (15)
 - `sv_rendezvous <host:port>`, `sv_public 0|1`
+- The server browser's details: `sv_projectDesc "<text>"` (or `sv_description`), `sets tags "a,
+  b"` (or `sv_tags`), `sets gametype <mode>` (or `sv_gametype`), `sv_icon "<https PNG address>"`,
+  `sets banner_detail "<https PNG address>"` (or `sv_banner`; quote addresses, as `//` starts a
+  comment), with `sv_hostname` (`^1`-`^9`
+  colour codes work) and `sv_maxclients`. `sets` convars set later at the console count too.
 - `set`/`sets`/`setr` (convars; `setr` ones reach clients), `ensure`/`start`/`stop`/`restart`,
   `exec`, `add_ace`/`remove_ace`/`add_principal`/`remove_principal`
 

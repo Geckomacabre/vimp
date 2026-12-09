@@ -21,6 +21,17 @@ host = 0
 rendezvous =
 ; Hosting: also put your server on the rendezvous service's public list (1). Off by default.
 public = 0
+; Hosting: what the server browser shows about your server. Empty: the listen server's
+; server.cfg's (sv_hostname, sv_projectDesc, sets tags, sets gametype, sv_icon, sets
+; banner_detail, sv_maxclients). Tags are comma separated; icon and banner are https addresses of
+; PNG images; server_max_players 0 keeps server.cfg's.
+server_name =
+server_description =
+server_tags =
+server_gametype =
+server_icon =
+server_banner =
+server_max_players = 0
 ; Keys (VK names: F1..F12, or a letter).
 menu_key = F7
 chat_key = T

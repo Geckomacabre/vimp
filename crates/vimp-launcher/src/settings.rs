@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use crate::launch::{Console, KEEP_RAM_MAX};
+use crate::launch::{Console, HostListing, KEEP_RAM_MAX};
 use crate::list::{Filters, SortBy};
 use crate::update::Token;
 
@@ -35,6 +35,8 @@ pub struct Settings {
     pub show_public: bool,
     /// Hosting: put this PC's server on that list (off by default).
     pub list_my_server: bool,
+    /// Hosting: the server's name, description, tags... in the browser (empty: vimp.ini's).
+    pub host: HostListing,
     /// The list shown last (all, public, lan, favourites, recent, home).
     pub tab: String,
     /// The list's filters and sort (the search box is not saved).
@@ -59,6 +61,7 @@ impl Default for Settings {
             port: 30120,
             show_public: false,
             list_my_server: false,
+            host: HostListing::default(),
             tab: "all".into(),
             filters: Filters::default(),
             favourites: Vec::new(),
@@ -104,6 +107,13 @@ impl Settings {
                 "port" => s.port = v.parse().ok().filter(|p| *p != 0).unwrap_or(s.port),
                 "show_public" => s.show_public = v == "1",
                 "list_my_server" => s.list_my_server = v == "1",
+                "host_name" => s.host.name = v.to_string(),
+                "host_description" => s.host.description = v.to_string(),
+                "host_tags" => s.host.tags = v.to_string(),
+                "host_gametype" => s.host.gametype = v.to_string(),
+                "host_icon" => s.host.icon = v.to_string(),
+                "host_banner" => s.host.banner = v.to_string(),
+                "host_max_players" => s.host.max_players = v.parse().unwrap_or(0),
                 "tab" => s.tab = v.to_ascii_lowercase(),
                 "filters" => s.filters.set_flags(v),
                 "sort" => s.filters.sort = SortBy::parse(v),
@@ -130,6 +140,13 @@ impl Settings {
         t += &one("port", &self.port.to_string());
         t += &one("show_public", if self.show_public { "1" } else { "0" });
         t += &one("list_my_server", if self.list_my_server { "1" } else { "0" });
+        t += &one("host_name", &self.host.name);
+        t += &one("host_description", &self.host.description);
+        t += &one("host_tags", &self.host.tags);
+        t += &one("host_gametype", &self.host.gametype);
+        t += &one("host_icon", &self.host.icon);
+        t += &one("host_banner", &self.host.banner);
+        t += &one("host_max_players", &self.host.max_players.to_string());
         t += &one("tab", &self.tab);
         t += &one("filters", &self.filters.flags());
         t += &one("sort", self.filters.sort.key());
@@ -201,6 +218,7 @@ mod tests {
     fn round_trip() {
         let mut s = Settings { name: "Ann".into(), console: Console::SeriesS, keep_ram_gb: 0, run_world: true, port: 30121, rendezvous: "rv.example.net:30199".into(), ..Default::default() };
         s.filters = Filters { hide_empty: true, same_protocol: true, sort: SortBy::Ping, ..Default::default() };
+        s.host = HostListing { name: "^5Ann's ^7server".into(), description: "Drift and chill".into(), tags: "drift, eu".into(), icon: "https://example.com/i.png".into(), max_players: 12, ..Default::default() };
         s.toggle_favourite("10.0.0.2:30120", "Bob's | box\n");
         s.add_recent("ABC123", "");
         s.add_recent("10.0.0.2:30120", "Bob");

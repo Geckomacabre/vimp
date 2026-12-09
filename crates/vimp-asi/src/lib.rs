@@ -232,7 +232,16 @@ impl App {
         let cfg = self.ini.path("server_cfg", &self.dir, self.dir.join("vimp-server").join("server.cfg"));
         let rv = Some(self.ini.get("rendezvous").to_string()).filter(|s| !s.is_empty());
         self.client.disconnect("hosting");
-        match ListenServer::start(&cfg, port, rv, self.ini.flag("public")) {
+        let listing = vimp_server::Listing {
+            name: self.ini.get("server_name").to_string(),
+            description: self.ini.get("server_description").to_string(),
+            tags: self.ini.get("server_tags").to_string(),
+            gametype: self.ini.get("server_gametype").to_string(),
+            icon: self.ini.get("server_icon").to_string(),
+            banner: self.ini.get("server_banner").to_string(),
+            max_players: Some(self.ini.num("server_max_players", 0u16)).filter(|n| *n != 0),
+        };
+        match ListenServer::start(&cfg, port, rv, self.ini.flag("public"), listing) {
             Ok(s) => {
                 ffi::log(&format!("vimp: hosting on udp {}", s.addr));
                 self.client.hosting = true;

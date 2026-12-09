@@ -8,7 +8,7 @@ pub mod server;
 pub mod world;
 pub mod worldsync;
 
-pub use config::Boot;
+pub use config::{Boot, Listing};
 pub use scripted::ResourceScripts;
 pub use server::{NoScripts, Scripts, Server, ServerConfig, Shared, Verdict};
 pub use world::{Phase, Target, World};

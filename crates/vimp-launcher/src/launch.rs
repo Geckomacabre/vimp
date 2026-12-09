@@ -59,7 +59,49 @@ pub struct LaunchSpec {
     pub port: u16,
     /// Hosting: on the rendezvous service's public list (`VIMP_PUBLIC`).
     pub public: bool,
+    /// Hosting: what the browser shows about the server (`VIMP_SERVER_*`).
+    pub listing: HostListing,
     pub mode: Mode,
+}
+
+/// What a host sets about its server for the browser; empty / 0: the pack's vimp.ini's, else
+/// the listen server's server.cfg's.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HostListing {
+    pub name: String,
+    pub description: String,
+    /// Comma separated.
+    pub tags: String,
+    pub gametype: String,
+    /// https addresses of PNG images.
+    pub icon: String,
+    pub banner: String,
+    pub max_players: u16,
+}
+
+impl HostListing {
+    /// The `VIMP_SERVER_*` variables for what is set.
+    pub fn env(&self) -> Vec<(String, String)> {
+        let one = |v: &str| v.chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>().trim().to_string();
+        let mut e = Vec::new();
+        for (k, v) in [
+            ("VIMP_SERVER_NAME", &self.name),
+            ("VIMP_SERVER_DESCRIPTION", &self.description),
+            ("VIMP_SERVER_TAGS", &self.tags),
+            ("VIMP_SERVER_GAMETYPE", &self.gametype),
+            ("VIMP_SERVER_ICON", &self.icon),
+            ("VIMP_SERVER_BANNER", &self.banner),
+        ] {
+            let v = one(v);
+            if !v.is_empty() {
+                e.push((k.to_string(), v));
+            }
+        }
+        if self.max_players != 0 {
+            e.push(("VIMP_SERVER_MAX_PLAYERS".into(), self.max_players.to_string()));
+        }
+        e
+    }
 }
 
 /// A player name as the server will take it: no control characters, 1..=32 characters; also
@@ -100,6 +142,7 @@ impl LaunchSpec {
                 e.push(("VIMP_HOST".into(), "1".into()));
                 e.push(("VIMP_JOIN".into(), String::new()));
                 e.push(("VIMP_PUBLIC".into(), if self.public && !self.rendezvous.trim().is_empty() { "1" } else { "0" }.into()));
+                e.extend(self.listing.env());
             }
         }
         if !self.rendezvous.trim().is_empty() {
@@ -313,6 +356,7 @@ mod tests {
             rendezvous: String::new(),
             port: 30120,
             public: false,
+            listing: HostListing::default(),
             mode,
         }
     }
@@ -359,6 +403,17 @@ mod tests {
         assert_eq!(get(&s.env().unwrap(), "VIMP_PUBLIC"), Some("0"), "listing needs a rendezvous service");
         s.rendezvous = "rv.example.net:30199".into();
         assert_eq!(get(&s.env().unwrap(), "VIMP_PUBLIC"), Some("1"));
+        // The browser's details: only what is set (vimp.ini's, else server.cfg's, otherwise).
+        assert!(!s.env().unwrap().iter().any(|(k, _)| k.starts_with("VIMP_SERVER_")));
+        s.listing = HostListing { name: "Ann's\nserver".into(), tags: "drift, chill".into(), max_players: 12, ..Default::default() };
+        let e = s.env().unwrap();
+        assert_eq!(get(&e, "VIMP_SERVER_NAME"), Some("Ann's server"));
+        assert_eq!(get(&e, "VIMP_SERVER_TAGS"), Some("drift, chill"));
+        assert_eq!(get(&e, "VIMP_SERVER_MAX_PLAYERS"), Some("12"));
+        assert_eq!(get(&e, "VIMP_SERVER_DESCRIPTION"), None);
+        // Joining does not send them.
+        s.mode = Mode::Join { target: "10.0.0.5".into(), password: String::new() };
+        assert!(!s.env().unwrap().iter().any(|(k, _)| k.starts_with("VIMP_SERVER_")));
     }
 
     #[test]
