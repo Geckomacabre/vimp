@@ -471,7 +471,7 @@ things a few times (A2, A106, A107, A119, A123, B102, B117); both are listed.
 | A122 | Stash bags dropped and picked up | to check |
 | A123 | Hand-played recorder with an F4 marker | taken (R4) |
 | A123, B124 | Smash-and-grab object state | to check |
-| A125 | A car per player when several ride one car | to check |
+| A125 | A car per player when several ride one car | equal, tested: a passenger never networks the car it sits in (only a driver does), and a third game shows one car with both riders, also after driving (loopback `two_riders_in_one_car_are_one_car_for_a_third`). Theirs is open and unreproduced; in game, check with three players |
 | A126 | Two crashes after an area hand-over | taken (R3) |
 | B90-B96, B100, B104, B110, B115, B119 | Their crates, builds, CI, reviews, releases | n/a |
 | B97 | Snapshot batches dropped when reordered | to check |

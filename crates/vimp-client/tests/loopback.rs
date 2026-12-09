@@ -1508,6 +1508,56 @@ fn a_friend_gets_in_as_a_passenger() {
     assert!(rig.c(a).entity_refs().iter().any(|(id, o, _)| *id == net && *o == rig.c(a).me()), "still Ann's car");
 }
 
+/// Three players, two of them in one car (ReVIved-MP's A125: a car per rider showed up in a
+/// three-PC session): Bob rides in Ann's car; Cid's game shows one car with both in it, and no
+/// game makes a second car for Bob, also after a while of driving.
+#[test]
+fn two_riders_in_one_car_are_one_car_for_a_third() {
+    let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
+    let a = rig.add("Ann", [100.0, 200.0, 30.0], "");
+    let b = rig.add("Bob", [106.0, 200.0, 30.0], "");
+    let c = rig.add("Cid", [112.0, 200.0, 30.0], "");
+    rig.until("all joined", |r| [a, b, c].iter().all(|i| r.c(*i).phase == Phase::Ready));
+    let (ida, idb) = (rig.c(a).me(), rig.c(b).me());
+    rig.until("everyone has the others' peds", |r| [a, b, c].iter().all(|i| r.c(*i).remote_peds().len() == 2));
+    let car = {
+        let mut g = rig.g(a);
+        let car = g.make(EntityKind::Vehicle, CAR, [103.0, 200.0, 30.0], 0.0);
+        g.local_vehicle = Some(car);
+        car
+    };
+    rig.until("the car is networked", |r| r.c(a).entity_refs().iter().any(|(_, _, g)| *g == Some(car)));
+    let net = rig.c(a).entity_refs().iter().find(|(_, _, g)| *g == Some(car)).unwrap().0;
+    let copy_at = |r: &Rig, i: usize| r.c(i).entity_refs().iter().find(|(id, _, _)| *id == net).and_then(|e| e.2);
+    rig.until("Bob's game has the car", |r| copy_at(r, b).is_some());
+    let copy = copy_at(&rig, b).unwrap();
+    {
+        let mut g = rig.g(b);
+        g.local_vehicle = Some(copy);
+        g.local_seat = Some(0);
+    }
+    let seat_of = |r: &Rig, i: usize, who: u16| {
+        let peds = r.c(i).remote_peds();
+        let p = peds.iter().find(|(id, _)| *id == who)?.1;
+        r.g(i).entities[&p].vehicle
+    };
+    rig.until("Cid sees Ann driving and Bob beside her in one car", |r| {
+        let Some(cc) = copy_at(r, c) else { return false };
+        seat_of(r, c, ida) == Some((cc, -1)) && seat_of(r, c, idb) == Some((cc, 0))
+    });
+    for i in 0..40 {
+        let p = [103.0 + i as f32 * 0.5, 200.0, 30.0];
+        rig.g(a).walk(p, 0.0, [10.0, 0.0, 0.0]);
+        rig.g(b).local.pos = p;
+        rig.run_for(10);
+    }
+    rig.run_for(300);
+    for i in [a, b, c] {
+        assert_eq!(rig.c(i).entity_refs().len(), 1, "one networked car in game {i}: {:?}", rig.c(i).entity_refs());
+        assert_eq!(rig.g(i).of_kind(EntityKind::Vehicle).len(), 1, "one car in game {i}");
+    }
+}
+
 /// `stance_sync = 1` on both: Ann falls (ragdoll) and her copy at Bob's goes down and is not
 /// walked meanwhile; she gets up and it gets up where she is. She crouches and it crouches.
 /// With it off (the default) her falls are not sent.
