@@ -1,11 +1,13 @@
-//! vimp launcher: the window. A server browser (internet list, LAN, favourites, history, direct
-//! connect) with a detail panel and a connecting screen, Host, the pack check, pack updates,
-//! saves (import, back up) and settings; the game is started through the pack's play.ps1 (see
-//! launch.rs), the pack is kept up to date from GitHub Releases (see update.rs), saves are found,
-//! imported and backed up by saves.rs. The look is in theme.rs, the list's filters in list.rs.
+//! vimp launcher: the window. Over a darkened GTA VI scene: Home (play, last server, top
+//! servers, featured server, host, story mode, news), the server list (search, `> address`
+//! direct connect, filters with tag counts, featured servers), a server's page (header,
+//! details, resources, players) and the connecting screen; saves and settings. The game is started
+//! through the pack's play.ps1 (see launch.rs), the pack is kept up to date from GitHub Releases
+//! (see update.rs), saves are found, imported and backed up by saves.rs. The look is in theme.rs,
+//! the list's filters in list.rs, streamer mode in streamer.rs.
 //!
-//! `--demo` shows invented servers and starts nothing (see demo.rs); `--shot <file.png>` saves
-//! the window's first settled frame and closes (for screenshots without touching the screen).
+//! `--demo` shows invented servers and starts nothing (see demo.rs); `--shot <file.png>` renders
+//! the demo off-screen, saves a frame and closes (for screenshots without touching the screen).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::collections::HashMap;
@@ -13,8 +15,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Align2, Color32, CornerRadius, Rect, RichText, Sense, Stroke, StrokeKind, Vec2, pos2, vec2};
 use eframe::egui::text::{LayoutJob, TextFormat, TextWrapping};
+use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Rect, RichText, Sense, Stroke, StrokeKind, Vec2, pos2, vec2};
 use vimp_launcher::browser::{Browser, Status, Verdict, key_of, resolve};
 use vimp_launcher::launch::{Console, KEEP_RAM_MAX, LaunchSpec, Mode, Outcome, Running, Said, clean_name, newest_log, parse_line};
 use vimp_launcher::list::{self, Row, SortBy};
@@ -22,21 +24,32 @@ use vimp_launcher::pack::{self, PackReport};
 use vimp_launcher::query::TIMEOUT;
 use vimp_launcher::saves::{self, Found, Imported, Layout, When};
 use vimp_launcher::settings::{self, Settings};
-use vimp_launcher::theme::{self, AMBER, CARD, CYAN, DIM, FAINT, GREEN, Icon, LINE, PANEL, PINK, RED, TEXT, bold_font, font};
+use vimp_launcher::streamer;
+use vimp_launcher::theme::{self, ACCENT, ACCENT_TEXT, AMBER, CYAN, DIM, FAINT, GREEN, Icon, LINE, PICKED, PINK, RED, TEXT, bold_font, font, glass, glass_hi};
 use vimp_launcher::update::{self, Applied, Feed, Token};
 use vimp_proto::status::ServerInfo;
 
 const REFRESH_EVERY: Duration = Duration::from_secs(20);
-const RAIL_W: f32 = 76.0;
-const DETAIL_W: f32 = 380.0;
-const ROW_H: f32 = 58.0;
+/// The layout is drawn for a window 1080 points high; other sizes are zoomed to it.
+const DESIGN_H: f32 = 1080.0;
+const TOP_H: f32 = 100.0;
+/// The top bar's middle.
+const BAR_Y: f32 = 56.0;
+const ROW_PITCH: f32 = 40.0;
+/// The background scene and the news picture (GTA VI loading-screen layers, darkened and blurred).
+const BG_PNG: &[u8] = include_bytes!("../assets/vi-bg.png");
+const NEWS_PNG: &[u8] = include_bytes!("../assets/vi-news.png");
+const SITE: &str = "https://github.com/Geckomacabre/vimp";
+const RELEASES: &str = "https://github.com/Geckomacabre/vimp/releases";
+/// The Discord invite (empty: none yet; the link says so).
+const DISCORD: &str = "";
 
 /// What the update thread tells the window.
 enum UpdMsg {
     Off(String),
     Progress(String, f32),
     /// The newest release: its version, its protocol and the size of what it changes here.
-    Latest { version: String, protocol: Option<u16>, changes: Vec<String> },
+    Latest { version: String, protocol: Option<u16>, changes: Vec<String>, news: News },
     UpToDate,
     Done(Result<Applied, String>),
 }
@@ -79,7 +92,8 @@ fn spawn_update(pack: PathBuf, token: Option<Token>, self_exe: Option<PathBuf>, 
             Ok(c) => c,
             Err(e) => return send(UpdMsg::Done(Err(e))),
         };
-        send(UpdMsg::Latest { version: checked.latest.version.clone(), protocol: checked.latest.protocol, changes: checked.plan.lines() });
+        let news = News { title: checked.release.title.clone(), date: checked.release.date.clone(), notes: checked.release.notes.clone() };
+        send(UpdMsg::Latest { version: checked.latest.version.clone(), protocol: checked.latest.protocol, changes: checked.plan.lines(), news });
         if checked.plan.is_empty() {
             return send(UpdMsg::UpToDate);
         }
@@ -120,44 +134,38 @@ struct SavesUi {
     public_larp: Option<PathBuf>,
 }
 
-/// The pages of the left rail.
+/// The window's pages. Servers, History and Favourites are the server list's three tabs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Page {
     Home,
     Servers,
     Favourites,
     History,
+    /// One server's page (`App::selected`).
+    Detail,
     Saves,
     Settings,
 }
 
 impl Page {
-    fn title(self) -> &'static str {
-        match self {
-            Page::Home => "Home",
-            Page::Servers => "Servers",
-            Page::Favourites => "Favourites",
-            Page::History => "History",
-            Page::Saves => "Saves",
-            Page::Settings => "Settings",
-        }
-    }
-
-    fn icon(self) -> Icon {
-        match self {
-            Page::Home => Icon::Home,
-            Page::Servers => Icon::Servers,
-            Page::Favourites => Icon::Star,
-            Page::History => Icon::History,
-            Page::Saves => Icon::Saves,
-            Page::Settings => Icon::Settings,
-        }
-    }
-
     fn lists(self) -> bool {
         matches!(self, Page::Servers | Page::Favourites | Page::History)
     }
+
+    /// Pages under the server list's top bar (search, tabs, filter).
+    fn browsing(self) -> bool {
+        self.lists() || self == Page::Detail
+    }
 }
+
+/// A release's notes, for the news column.
+#[derive(Clone, Debug, Default)]
+struct News {
+    title: String,
+    date: String,
+    notes: String,
+}
+
 
 /// Which servers the Servers page lists.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -234,6 +242,7 @@ struct Demo {
 struct Shot {
     path: PathBuf,
     asked: bool,
+    frames: u32,
     done: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -245,7 +254,12 @@ struct App {
     browser: Browser,
     page: Page,
     source: Source,
+    /// The server whose page is open (or was last opened).
     selected: Option<String>,
+    /// Where the server page's Back goes.
+    back_to: Page,
+    /// The server page was opened from Home.
+    prev_home: bool,
     direct: String,
     password: String,
     pack: PackReport,
@@ -254,6 +268,8 @@ struct App {
     game: Option<Running>,
     outcome: Option<Outcome>,
     message: Option<(String, Color32)>,
+    /// The message shown at the bottom, and since when (it goes after a while).
+    toast: Option<(String, Instant)>,
     show_output: bool,
     /// A Connect waiting for the server's status: (target, since).
     pending: Option<(String, Instant)>,
@@ -261,6 +277,8 @@ struct App {
     upd_rx: Option<mpsc::Receiver<UpdMsg>>,
     /// The newest release: version and protocol (once a check has read it).
     latest: Option<(String, Option<u16>)>,
+    /// The newest release's notes (Home's news column).
+    news: Option<News>,
     /// What the newest release changes here (shown while it installs).
     upd_changes: Vec<String>,
     /// The launcher as it was started (its path still holds the newest launcher after an update).
@@ -273,6 +291,15 @@ struct App {
     /// Each server's last answer, shown while it is asked again.
     last: HashMap<String, (ServerInfo, u32)>,
     connect: Option<Connect>,
+    /// The Filter menu, the sort menu and the Direct connect box are open.
+    filter_open: bool,
+    sort_open: bool,
+    direct_open: bool,
+    /// Home's top servers: the one shown, and since when (they take turns).
+    hero: usize,
+    hero_at: Instant,
+    bg: Option<egui::TextureHandle>,
+    news_img: Option<egui::TextureHandle>,
     demo: Option<Demo>,
     shot: Option<Shot>,
     started: Instant,
@@ -284,7 +311,8 @@ fn exe_dir() -> PathBuf {
 }
 
 /// The command line: `--demo`, `--page <p>`, `--select <n|key>`, `--connect <phase>`,
-/// `--search <text>`, `--shot <png>`, `--size <WxH>`, `--pos <x,y>`; `--after-update <from>` from the updater.
+/// `--search <text>`, `--filter`, `--sort`, `--direct`, `--streamer`, `--shot <png>`,
+/// `--size <WxH>`, `--pos <x,y>`; `--after-update <from>` from the updater.
 #[derive(Default)]
 struct Args {
     demo: bool,
@@ -292,6 +320,10 @@ struct Args {
     select: Option<String>,
     connect: Option<String>,
     search: Option<String>,
+    filter: bool,
+    sort: bool,
+    direct: bool,
+    streamer: bool,
     shot: Option<PathBuf>,
     size: Option<[f32; 2]>,
     pos: Option<[f32; 2]>,
@@ -308,6 +340,10 @@ fn args() -> Args {
             "--select" => a.select = it.next(),
             "--connect" => a.connect = it.next(),
             "--search" => a.search = it.next(),
+            "--filter" => a.filter = true,
+            "--sort" => a.sort = true,
+            "--direct" => a.direct = true,
+            "--streamer" => a.streamer = true,
             "--shot" => a.shot = it.next().map(PathBuf::from),
             "--size" => {
                 a.size = it.next().and_then(|s| {
@@ -325,6 +361,8 @@ fn args() -> Args {
             _ => {}
         }
     }
+    // A screenshot is always of the demo: nothing real is asked, shown or started.
+    a.demo |= a.shot.is_some();
     a
 }
 
@@ -342,7 +380,7 @@ impl App {
                 max_players: 16,
                 ..Default::default()
             };
-            Settings { name: "Player".into(), host, ..Default::default() }
+            Settings { name: "Player".into(), host, streamer: a.streamer, show_public: true, ..Default::default() }
         } else {
             Settings::load(&ini_path)
         };
@@ -362,7 +400,7 @@ impl App {
             "recent" => (Page::History, Source::All),
             "public" | "internet" => (Page::Servers, Source::Internet),
             "lan" => (Page::Servers, Source::Lan),
-            _ => (Page::Servers, Source::All),
+            _ => (Page::Home, Source::All),
         };
         let mut app = Self {
             exe_dir,
@@ -373,6 +411,8 @@ impl App {
             page,
             source,
             selected: None,
+            back_to: Page::Servers,
+            prev_home: false,
             direct: String::new(),
             password: String::new(),
             pack: PackReport::default(),
@@ -381,11 +421,13 @@ impl App {
             game: None,
             outcome: None,
             message: None,
+            toast: None,
             show_output: false,
             pending: None,
             upd: if demo.is_some() { Upd::UpToDate } else { Upd::Checking("starting".into(), 0.0) },
             upd_rx: None,
             latest: None,
+            news: None,
             upd_changes: Vec::new(),
             self_exe: std::env::current_exe().ok(),
             restart_from: None,
@@ -393,8 +435,15 @@ impl App {
             saves: SavesUi { public_larp: saves::public_larp_dir(), ..Default::default() },
             last: HashMap::new(),
             connect: None,
+            filter_open: a.filter,
+            sort_open: a.sort,
+            direct_open: a.direct,
+            hero: 0,
+            hero_at: Instant::now(),
+            bg: None,
+            news_img: None,
             demo,
-            shot: a.shot.clone().map(|path| Shot { path, asked: false, done: Default::default() }),
+            shot: a.shot.clone().map(|path| Shot { path, asked: false, frames: 0, done: Default::default() }),
             started: Instant::now(),
             styled: false,
         };
@@ -406,6 +455,7 @@ impl App {
                 "home" => Page::Home,
                 "favourites" => Page::Favourites,
                 "history" => Page::History,
+                "detail" => Page::Detail,
                 "saves" => Page::Saves,
                 "settings" => Page::Settings,
                 _ => Page::Servers,
@@ -421,9 +471,15 @@ impl App {
         }
         if app.demo.is_some() {
             app.installed = Some("demo".into());
-            app.message = Some(("Demo mode: invented servers; nothing is started or saved.".into(), CYAN));
             let rows = app.all_rows();
-            app.selected = a.select.as_ref().map(|s| s.parse::<usize>().ok().and_then(|i| app.visible_rows().get(i).map(|r| r.key.clone())).unwrap_or_else(|| s.clone()));
+            let pick = |app: &App, s: &String| {
+                let list_page = if app.page == Page::Detail { Page::Servers } else { app.page };
+                s.parse::<usize>().ok().and_then(|i| app.visible_rows_of(list_page).get(i).map(|r| r.key.clone())).unwrap_or_else(|| s.clone())
+            };
+            app.selected = a.select.as_ref().map(|s| pick(&app, s));
+            if app.page == Page::Detail && app.selected.is_none() {
+                app.selected = rows.first().map(|r| r.key.clone());
+            }
             if let Some(ph) = a.connect.as_deref() {
                 let key = app.selected.clone().or_else(|| rows.first().map(|r| r.key.clone())).unwrap_or_default();
                 app.open_connect(&key);
@@ -436,6 +492,9 @@ impl App {
             }
             return app;
         }
+        if app.page == Page::Detail {
+            app.page = Page::Servers;
+        }
         app.recheck_pack();
         app.message = app.browser.error.clone().map(|e| (e, RED));
         if let Some(from) = &a.after_update {
@@ -444,6 +503,7 @@ impl App {
         app.check_updates(a.after_update.is_some());
         app
     }
+
 
     fn check_updates(&mut self, after_update: bool) {
         if self.upd_rx.is_some() || self.game.is_some() || self.demo.is_some() {
@@ -465,8 +525,9 @@ impl App {
                     finished = true;
                 }
                 Ok(UpdMsg::Progress(line, f)) => self.upd = Upd::Checking(line, f),
-                Ok(UpdMsg::Latest { version, protocol, changes }) => {
+                Ok(UpdMsg::Latest { version, protocol, changes, news }) => {
                     self.latest = Some((version, protocol));
+                    self.news = Some(news);
                     self.upd_changes = changes;
                 }
                 Ok(UpdMsg::UpToDate) => {
@@ -752,8 +813,13 @@ impl App {
         self.all_rows().into_iter().find(|r| r.key == key)
     }
 
-    /// The rows of the page shown (before filters).
+    /// The rows of the list page shown, or of the list a server page was opened from (before
+    /// filters).
     fn page_rows(&self) -> Vec<Row> {
+        self.page_rows_of(if self.page.lists() { self.page } else { self.back_to })
+    }
+
+    fn page_rows_of(&self, page: Page) -> Vec<Row> {
         let all = self.all_rows();
         let port = self.settings.port;
         let saved = |list: &[settings::Saved]| -> Vec<Row> {
@@ -762,7 +828,7 @@ impl App {
                 .filter_map(|k| all.iter().find(|r| r.key == k).cloned())
                 .collect()
         };
-        match self.page {
+        match page {
             Page::Favourites => saved(&self.settings.favourites),
             Page::History => saved(&self.settings.recent),
             _ => match self.source {
@@ -775,7 +841,11 @@ impl App {
 
     /// The rows shown, filtered and sorted (History keeps its order unless sorted by name/ping).
     fn visible_rows(&self) -> Vec<Row> {
-        let rows = self.page_rows();
+        self.visible_rows_of(if self.page.lists() { self.page } else { self.back_to })
+    }
+
+    fn visible_rows_of(&self, page: Page) -> Vec<Row> {
+        let rows = self.page_rows_of(page);
         list::visible(&rows, &self.settings.filters, self.ours()).into_iter().map(|i| rows[i].clone()).collect()
     }
 
@@ -784,6 +854,8 @@ impl App {
             return;
         }
         self.page = p;
+        self.filter_open = false;
+        self.sort_open = false;
         self.remember_tab();
         if p.lists() && self.demo.is_none() {
             self.refresh();
@@ -905,35 +977,36 @@ impl App {
         self.connect = Some(c);
     }
 
+    /// The connecting screen: a box over the darkened window with the steps, a bar and Cancel.
     fn connect_overlay(&mut self, ctx: &egui::Context) {
         let Some(c) = &self.connect else { return };
         let ph = self.phase(c);
         let row = self.row(&c.key);
-        let name = c.name.clone();
+        let streamer = self.settings.streamer;
+        let (name, title_name) = match &row {
+            Some(r) => (r.shown(streamer).title, r.shown(streamer).name),
+            None => {
+                let n = self.scrub(&c.name);
+                (n.clone(), n)
+            }
+        };
         let (reached, failed) = match &ph {
-            Phase::Failed(why) => (c.reached, Some(why.clone())),
+            Phase::Failed(why) => (c.reached, Some(self.scrub(why))),
             p => (p.step(), None),
         };
-        let output_line = self.game.as_ref().and_then(|g| g.output.iter().rev().find(|l| !l.trim().is_empty()).cloned());
+        let output_line = self.game.as_ref().and_then(|g| g.output.iter().rev().find(|l| !l.trim().is_empty()).cloned()).map(|l| self.scrub(&l));
+        let ours = self.ours();
         let mut cancel = false;
         let screen = ctx.content_rect();
         egui::Area::new(egui::Id::unique("connect-overlay")).order(egui::Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
             let (r, _) = ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
             let p = ui.painter();
-            p.rect_filled(r, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(9, 9, 13, 250));
-            // A soft glow of the server's colour behind the card.
-            let card = Rect::from_center_size(r.center(), vec2(520.0, 500.0));
-            for i in 0..8 {
-                let grow = 4.0 + i as f32 * 8.0;
-                p.rect_filled(card.expand(grow), CornerRadius::same((16.0 + grow) as u8), PINK.gamma_multiply(0.007));
-            }
-            p.rect(card, CornerRadius::same(16), theme::PANEL, Stroke::new(1.0, LINE), StrokeKind::Inside);
-            let banner = Rect::from_min_size(card.min + vec2(8.0, 8.0), vec2(card.width() - 16.0, 104.0));
-            let clip = p.with_clip_rect(banner);
-            theme::drawn_banner(&clip, banner, &name, 11.0);
-            let tile = Rect::from_min_size(pos2(card.left() + 28.0, banner.bottom() - 36.0), Vec2::splat(64.0));
-            p.rect_filled(tile.expand(3.0), CornerRadius::same(16), theme::PANEL);
-            theme::initial_tile(p, tile, &name, 14.0);
+            p.rect_filled(r, CornerRadius::ZERO, Color32::from_black_alpha(165));
+            let card = Rect::from_center_size(r.center(), vec2(600.0, 440.0));
+            p.rect_filled(card, CornerRadius::same(4), glass(242));
+            // The server's icon and name.
+            let tile = Rect::from_min_size(card.min + vec2(32.0, 32.0), Vec2::splat(64.0));
+            theme::initial_tile(p, tile, &name, 4.0);
             let title = if failed.is_some() {
                 "Could not connect"
             } else if ph == Phase::Joined {
@@ -941,69 +1014,63 @@ impl App {
             } else {
                 "Connecting"
             };
-            p.text(pos2(tile.right() + 16.0, banner.bottom() + 2.0), Align2::LEFT_TOP, title, bold_font(22.0), TEXT);
-            let job = name_job(row.as_ref().map_or(name.as_str(), |r| r.name.as_str()), 14.0, false, card.width() - 140.0, false);
-            let g = ui.painter().layout_job(job);
-            p.galley(pos2(tile.right() + 16.0, banner.bottom() + 34.0), g, TEXT);
+            p.text(pos2(tile.right() + 18.0, tile.top() + 4.0), Align2::LEFT_TOP, title, font(15.0), DIM);
+            let g = p.layout_job(name_job(&title_name, 24.0, false, card.right() - tile.right() - 50.0, false, TEXT));
+            p.galley(pos2(tile.right() + 18.0, tile.top() + 26.0), g, TEXT);
             let steps = ["Asking the server", "Checking your pack", "Starting the game", "Joining the server"];
-            let mut y = banner.bottom() + 92.0;
+            let mut y = tile.bottom() + 46.0;
             for (i, s) in steps.iter().enumerate() {
-                let at = pos2(card.left() + 40.0, y);
-                let dot = Rect::from_center_size(at, Vec2::splat(26.0));
-                let (state_col, label_col) = if failed.is_some() && i == reached {
-                    p.circle_filled(at, 13.0, RED.gamma_multiply(0.2));
+                let at = pos2(card.left() + 46.0, y);
+                let dot = Rect::from_center_size(at, Vec2::splat(24.0));
+                let label_col = if failed.is_some() && i == reached {
+                    p.circle_filled(at, 12.0, RED.gamma_multiply(0.25));
                     theme::icon(p, dot.shrink(6.0), Icon::Cross, RED);
-                    (RED, TEXT)
+                    TEXT
                 } else if i < reached || ph == Phase::Joined {
-                    p.circle_filled(at, 13.0, GREEN.gamma_multiply(0.18));
+                    p.circle_filled(at, 12.0, GREEN.gamma_multiply(0.2));
                     theme::icon(p, dot.shrink(6.0), Icon::Check, GREEN);
-                    (GREEN, TEXT)
+                    TEXT
                 } else if i == reached && failed.is_none() {
-                    p.circle_stroke(at, 12.0, Stroke::new(2.0, LINE));
+                    p.circle_stroke(at, 11.0, Stroke::new(2.0, LINE));
                     let t = ui.input(|i| i.time) as f32;
                     let a0 = t * 5.0;
-                    let arc: Vec<_> = (0..=16).map(|k| a0 + k as f32 / 16.0 * 4.2).map(|a| at + vec2(a.cos(), a.sin()) * 12.0).collect();
-                    p.add(egui::Shape::line(arc, Stroke::new(2.5, PINK)));
-                    (PINK, TEXT)
+                    let arc: Vec<_> = (0..=16).map(|k| a0 + k as f32 / 16.0 * 4.2).map(|a| at + vec2(a.cos(), a.sin()) * 11.0).collect();
+                    p.add(egui::Shape::line(arc, Stroke::new(2.5, ACCENT_TEXT)));
+                    TEXT
                 } else {
-                    p.circle_stroke(at, 12.0, Stroke::new(1.5, LINE));
-                    (FAINT, FAINT)
+                    p.circle_stroke(at, 11.0, Stroke::new(1.5, LINE));
+                    FAINT
                 };
-                let _ = state_col;
-                p.text(pos2(at.x + 26.0, y), Align2::LEFT_CENTER, *s, font(15.0), label_col);
+                p.text(pos2(at.x + 26.0, y), Align2::LEFT_CENTER, *s, font(16.0), label_col);
                 let note = match i {
                     0 if reached == 0 && failed.is_none() => Some("waiting for its status".to_string()),
-                    1 if reached >= 1 => Some(format!("protocol {}", self.ours())),
+                    1 if reached >= 1 => Some(format!("protocol {ours}")),
                     2 if reached == 2 => output_line.clone().or_else(|| Some("play.ps1 is starting the game".into())),
                     3 if reached == 3 => Some("the game joins once it has loaded".into()),
                     3 if ph == Phase::Joined => Some("joined".into()),
                     _ => None,
                 };
                 if let Some(n) = note {
-                    let g = ui.painter().layout_job({
-                        let mut j = LayoutJob::simple_singleline(n, font(12.5), DIM);
-                        j.wrap = TextWrapping::truncate_at_width(card.right() - (at.x + 210.0) - 28.0);
-                        j
-                    });
-                    p.galley(pos2(card.right() - 28.0 - g.size().x, y - g.size().y / 2.0), g, DIM);
+                    let g = p.layout_job(single(n, 13.0, DIM, card.right() - (at.x + 230.0) - 32.0));
+                    p.galley(pos2(card.right() - 32.0 - g.size().x, y - g.size().y / 2.0), g, DIM);
                 }
-                y += 42.0;
+                y += 40.0;
             }
             let frac = if ph == Phase::Joined { 1.0 } else { (reached as f32 + if failed.is_some() { 0.0 } else { 0.5 }) / 4.0 };
-            let bar = Rect::from_min_size(pos2(card.left() + 28.0, y - 6.0), vec2(card.width() - 56.0, 6.0));
-            theme::progress(p, bar, frac);
+            let bar = Rect::from_min_size(pos2(card.left() + 32.0, y - 4.0), vec2(card.width() - 64.0, 4.0));
+            p.rect_filled(bar, CornerRadius::same(2), glass_hi(255));
+            p.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * frac.clamp(0.0, 1.0), bar.height())), CornerRadius::same(2), ACCENT);
             if let Some(why) = &failed {
-                let g = ui.painter().layout(why.clone(), font(13.0), RED, card.width() - 56.0);
-                p.galley(pos2(card.left() + 28.0, bar.bottom() + 12.0), g, RED);
+                let g = p.layout(why.clone(), font(13.5), RED, card.width() - 64.0);
+                p.galley(pos2(card.left() + 32.0, bar.bottom() + 12.0), g, RED);
             }
             let label = match (&ph, failed.is_some()) {
                 (_, true) | (Phase::Joined, _) => "Close",
                 (Phase::Server, _) => "Cancel",
                 _ => "Hide",
             };
-            let btn = Rect::from_min_size(pos2(card.center().x - 80.0, card.bottom() - 62.0), vec2(160.0, 40.0));
-            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(btn));
-            let r = theme::ghost_button(&mut child, None, label, btn.size(), true);
+            let btn = Rect::from_min_size(pos2(card.right() - 32.0 - 140.0, card.bottom() - 32.0 - 40.0), vec2(140.0, 40.0));
+            let r = theme::flat_button(ui, btn, "connect-cancel", None, label, None, 15.0, true);
             let r = if label == "Hide" { r.on_hover_text("The game keeps starting; this screen just goes away.") } else { r };
             if r.clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 cancel = true;
@@ -1017,14 +1084,82 @@ impl App {
             self.connect = None;
         }
     }
+
+    /// Direct connect: an address, address code or room code (masked in streamer mode).
+    fn direct_modal(&mut self, ctx: &egui::Context) {
+        if !self.direct_open {
+            return;
+        }
+        let screen = ctx.content_rect();
+        let mut close = false;
+        let mut go = None;
+        egui::Area::new(egui::Id::unique("direct-modal")).order(egui::Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
+            let (r, bg) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter().rect_filled(r, CornerRadius::ZERO, Color32::from_black_alpha(150));
+            let card = Rect::from_center_size(r.center(), vec2(560.0, 300.0));
+            ui.painter().rect_filled(card, CornerRadius::same(4), glass(245));
+            let p = ui.painter().clone();
+            p.text(card.min + vec2(32.0, 30.0), Align2::LEFT_TOP, "Direct connect", font(24.0), TEXT);
+            p.text(card.min + vec2(32.0, 66.0), Align2::LEFT_TOP, "An address (ip:port), an address code or a room code.", font(14.0), DIM);
+            let field = Rect::from_min_size(card.min + vec2(32.0, 100.0), vec2(card.width() - 64.0, 40.0));
+            let resp = input_box(ui, field, &mut self.direct, "ip:port, address code or room code", self.settings.streamer, 16.0);
+            if self.direct.is_empty() && !self.settings.streamer {
+                resp.request_focus();
+            }
+            let pw = Rect::from_min_size(field.left_bottom() + vec2(0.0, 12.0), field.size());
+            input_box(ui, pw, &mut self.password, "Password (if it has one)", true, 16.0);
+            let typed = self.direct.trim().to_string();
+            let valid = !typed.is_empty() && (self.demo.is_some() || key_of(&typed, self.settings.port).is_some());
+            if !typed.is_empty() && !valid {
+                p.text(pos2(card.left() + 32.0, pw.bottom() + 14.0), Align2::LEFT_TOP, "not an address or code", font(13.5), AMBER);
+            }
+            let blocked = self.blocked();
+            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let cb = Rect::from_min_size(pos2(card.right() - 32.0 - 150.0, card.bottom() - 30.0 - 40.0), vec2(150.0, 40.0));
+            let c = theme::flat_button(ui, cb, "direct-go", None, "Connect", Some(ACCENT), 15.0, valid && blocked.is_none());
+            let c = match &blocked {
+                Some(b) => c.on_hover_text(b.clone()),
+                None => c,
+            };
+            let xb = Rect::from_min_size(pos2(cb.left() - 12.0 - 120.0, cb.top()), vec2(120.0, 40.0));
+            if theme::flat_button(ui, xb, "direct-cancel", None, "Cancel", None, 15.0, true).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                close = true;
+            }
+            if (c.clicked() || (enter && valid && blocked.is_none())) && valid {
+                go = Some(typed);
+            }
+            if bg.clicked() && !card.contains(bg.interact_pointer_pos().unwrap_or(card.center())) {
+                close = true;
+            }
+        });
+        if let Some(t) = go {
+            self.direct_open = false;
+            if self.demo.is_none()
+                && let Some(k) = key_of(&t, self.settings.port)
+            {
+                self.browser.ensure(&k);
+            }
+            self.connect_to(&t);
+        } else if close {
+            self.direct_open = false;
+        }
+    }
 }
 
-/// A server name in its colours, cut to `width`.
-fn name_job(name: &str, size: f32, strong: bool, width: f32, dim: bool) -> LayoutJob {
+/// A text box over the photo; `masked`: what is typed shows as dots.
+fn input_box(ui: &mut egui::Ui, r: Rect, text: &mut String, hint: &str, masked: bool, size: f32) -> egui::Response {
+    ui.painter().rect(r, CornerRadius::same(3), Color32::from_rgba_unmultiplied(40, 40, 52, 220), Stroke::new(1.0, Color32::from_white_alpha(70)), StrokeKind::Inside);
+    let inner = r.shrink2(vec2(12.0, 0.0));
+    let te = egui::TextEdit::singleline(text).hint_text(RichText::new(hint).color(DIM)).frame(egui::Frame::NONE).font(font(size)).password(masked).desired_width(inner.width()).align(egui::Align2::LEFT_CENTER);
+    ui.put(inner, te)
+}
+
+/// A server name in its colours (`base` where it has none), cut to `width`.
+fn name_job(name: &str, size: f32, strong: bool, width: f32, dim: bool, base: Color32) -> LayoutJob {
     let mut job = LayoutJob::default();
     let f = if strong { bold_font(size) } else { font(size) };
     for (t, c) in list::spans(name) {
-        let col = c.map_or(TEXT, theme::name_colour);
+        let col = c.map_or(base, theme::name_colour);
         job.append(&t, 0.0, TextFormat { font_id: f.clone(), color: if dim { col.gamma_multiply(0.45) } else { col }, ..Default::default() });
     }
     job.wrap = TextWrapping::truncate_at_width(width.max(20.0));
@@ -1032,222 +1167,435 @@ fn name_job(name: &str, size: f32, strong: bool, width: f32, dim: bool) -> Layou
 }
 
 fn single(text: impl Into<String>, size: f32, col: Color32, width: f32) -> LayoutJob {
-    let mut j = LayoutJob::simple_singleline(text.into(), font(size), col);
+    single_f(text, font(size), col, width)
+}
+
+fn single_f(text: impl Into<String>, f: FontId, col: Color32, width: f32) -> LayoutJob {
+    let mut j = LayoutJob::simple_singleline(text.into(), f, col);
     j.wrap = TextWrapping::truncate_at_width(width.max(10.0));
     j
 }
 
-/// The rail, the top bar and the status bar.
+/// Text wrapped to `width`, at most `rows` lines.
+fn wrapped(text: impl Into<String>, size: f32, col: Color32, width: f32, rows: usize) -> LayoutJob {
+    let mut j = LayoutJob::simple(text.into(), font(size), col, width);
+    j.wrap.max_rows = rows;
+    j.wrap.break_anywhere = false;
+    j
+}
+
+fn players_text(r: &Row) -> String {
+    if r.up() { format!("{} / {}", r.clients, r.max_clients) } else { "-".into() }
+}
+
+/// The people icon and a count, right-aligned at `right`; returns the left edge.
+fn players_at(p: &egui::Painter, right: f32, cy: f32, text: &str, size: f32, col: Color32) -> f32 {
+    let t = p.text(pos2(right, cy), Align2::RIGHT_CENTER, text, font(size), col);
+    theme::icon(p, Rect::from_center_size(pos2(t.left() - size * 0.75, cy), Vec2::splat(size)), Icon::Users, col);
+    t.left() - size * 1.4
+}
+
+/// Opens an address in the browser (never in the demo).
+fn open_url(url: &str) {
+    if !url.is_empty() {
+        let _ = std::process::Command::new("explorer.exe").arg(url).spawn();
+    }
+}
+
+/// What a click in the server list or on a card asks for.
+enum Act {
+    Open(String),
+    Join(String),
+    Fav(String),
+}
+
+/// The top bar, the background and the toast.
 impl App {
-    fn rail(&mut self, ui: &mut egui::Ui) {
-        let full = ui.max_rect();
+    /// The UI is drawn for 1080 points of height; the window's size zooms it (within limits).
+    fn fit_zoom(&self, ctx: &egui::Context) {
+        let native = ctx.native_pixels_per_point().unwrap_or(1.0);
+        let px_h = ctx.content_rect().height() * ctx.pixels_per_point();
+        let z = (px_h / native / DESIGN_H).clamp(0.85, 1.5);
+        if (ctx.zoom_factor() - z).abs() > 0.005 {
+            ctx.set_zoom_factor(z);
+        }
+    }
+
+    fn paint_background(&self, p: &egui::Painter, r: Rect) {
+        p.rect_filled(r, CornerRadius::ZERO, theme::BG);
+        if let Some(t) = &self.bg {
+            theme::cover(p, r, t, Color32::from_gray(172));
+        }
+        // Darker at the top and the bottom, as a vignette.
+        p.rect_filled(r, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(10, 9, 18, 85));
+        theme::gradient(p, Rect::from_min_max(r.min, pos2(r.right(), r.top() + 160.0)), [Color32::from_black_alpha(110), Color32::from_black_alpha(110), Color32::TRANSPARENT, Color32::TRANSPARENT]);
+        theme::gradient(p, Rect::from_min_max(pos2(r.left(), r.bottom() - 220.0), r.max), [Color32::TRANSPARENT, Color32::TRANSPARENT, Color32::from_black_alpha(120), Color32::from_black_alpha(120)]);
+    }
+
+    fn top_bar(&mut self, ui: &mut egui::Ui, full: Rect) {
         let p = ui.painter().clone();
-        let logo = Rect::from_center_size(pos2(full.center().x, full.top() + 36.0), Vec2::splat(40.0));
+        let cy = full.top() + BAR_Y;
+        let logo = Rect::from_center_size(pos2(full.left() + 44.0, cy), Vec2::splat(36.0));
         theme::logo(&p, logo);
-        let mut y = full.top() + 84.0;
-        let mut item = |ui: &mut egui::Ui, page: Page, y: f32| {
-            let r = Rect::from_center_size(pos2(full.center().x, y + 27.0), vec2(64.0, 54.0));
-            let resp = ui.interact(r, ui.scope_id().with(("rail", page.title())), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-            let on = self.page == page;
-            if on {
-                p.rect_filled(r, CornerRadius::same(10), theme::CARD);
-                p.rect_filled(Rect::from_min_size(pos2(full.left(), r.top() + 12.0), vec2(3.0, r.height() - 24.0)), CornerRadius::same(2), PINK);
-            } else if resp.hovered() {
-                p.rect_filled(r, CornerRadius::same(10), theme::CARD.gamma_multiply(0.6));
+        if ui.interact(logo, ui.scope_id().with("logo"), Sense::click()).on_hover_text("Home").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            self.set_page(Page::Home);
+        }
+        // Right: the close button, settings and saves, the counts.
+        let close = Rect::from_center_size(pos2(full.right() - 65.0, cy), Vec2::splat(40.0));
+        if theme::flat_button(ui, close, "close", Some(Icon::Cross), "", Some(glass_hi(215)), 16.0, true).on_hover_text("Close the launcher").clicked() {
+            if self.dirty.is_some() {
+                self.save_now();
             }
-            let col = if on { PINK } else if resp.hovered() { TEXT } else { DIM };
-            theme::icon(&p, Rect::from_center_size(pos2(r.center().x, r.top() + 20.0), Vec2::splat(22.0)), if on && page == Page::Favourites { Icon::StarFilled } else { page.icon() }, col);
-            p.text(pos2(r.center().x, r.bottom() - 11.0), Align2::CENTER_CENTER, page.title(), font(10.5), if on { TEXT } else { DIM });
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        let set = Rect::from_center_size(pos2(close.left() - 24.0 - 22.0, cy), Vec2::splat(44.0));
+        let on = self.page == Page::Settings;
+        if theme::flat_button(ui, set, "settings", Some(Icon::Settings), "", Some(if on { ACCENT } else { glass_hi(215) }), 18.0, true).on_hover_text("Settings").clicked() {
+            self.set_page(if on { Page::Home } else { Page::Settings });
+        }
+        let sv = Rect::from_center_size(pos2(set.left() - 22.0 - 0.0 - 22.0 + 0.0, cy), Vec2::splat(44.0));
+        let on = self.page == Page::Saves;
+        if theme::flat_button(ui, sv, "saves", Some(Icon::Saves), "", Some(if on { ACCENT } else { glass_hi(215) }), 18.0, true).on_hover_text("Saves").clicked() {
+            self.set_page(if on { Page::Home } else { Page::Saves });
+        }
+        let rows = self.all_rows();
+        let up: Vec<&Row> = rows.iter().filter(|r| r.up()).collect();
+        let players: u32 = up.iter().map(|r| u32::from(r.clients)).sum();
+        let right = sv.left() - 30.0;
+        players_at(&p, right, cy - 10.0, &players.to_string(), 14.0, DIM);
+        let t = p.text(pos2(right, cy + 11.0), Align2::RIGHT_CENTER, up.len().to_string(), font(14.0), DIM);
+        theme::icon(&p, Rect::from_center_size(pos2(t.left() - 11.0, cy + 11.0), Vec2::splat(13.0)), Icon::Servers, DIM);
+        let counts_left = t.left().min(right - 60.0) - 30.0;
+        if self.page.browsing() {
+            self.list_bar(ui, full, counts_left);
+        } else {
+            // Home, Saves, Settings: text links.
+            let mut x = full.left() + 110.0;
+            for (label, url) in [("GitHub", SITE), ("Releases", RELEASES), ("Discord", DISCORD)] {
+                let g = p.layout_no_wrap(label.to_string(), font(15.5), TEXT);
+                let r = Rect::from_min_size(pos2(x - 8.0, cy - 16.0), vec2(g.size().x + 16.0, 32.0));
+                let resp = ui.interact(r, ui.scope_id().with(("link", label)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                p.galley(pos2(x, cy - g.size().y / 2.0), g, if resp.hovered() { ACCENT_TEXT } else { TEXT });
+                if resp.clicked() {
+                    if self.demo.is_some() {
+                        self.message = Some((format!("Demo mode: {label} is not opened."), CYAN));
+                    } else if url.is_empty() {
+                        self.message = Some(("No Discord invite yet: see the GitHub page.".into(), AMBER));
+                    } else {
+                        open_url(url);
+                    }
+                }
+                x = r.right() + 46.0;
+            }
+        }
+    }
+
+    /// The server list's bar: the tabs, the search box, Filter and the sort.
+    fn list_bar(&mut self, ui: &mut egui::Ui, full: Rect, right_limit: f32) {
+        let p = ui.painter().clone();
+        let cy = full.top() + BAR_Y;
+        let mut x = full.left() + 131.0;
+        for (page, ic, tip) in [(Page::Servers, Icon::List, "Servers"), (Page::History, Icon::History, "History"), (Page::Favourites, Icon::Heart, "Favourites")] {
+            let r = Rect::from_center_size(pos2(x, cy), vec2(38.0, 40.0));
+            let resp = ui.interact(r, ui.scope_id().with(("tab", tip)), Sense::click()).on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand);
+            let on = self.page == page || (self.page == Page::Detail && self.back_to == page);
+            theme::icon(&p, Rect::from_center_size(r.center(), Vec2::splat(18.0)), ic, if on || resp.hovered() { TEXT } else { DIM });
+            if on {
+                p.rect_filled(Rect::from_center_size(pos2(x, cy + 21.0), vec2(38.0, 2.0)), CornerRadius::ZERO, TEXT);
+            }
             if resp.clicked() {
                 self.set_page(page);
             }
-        };
-        for page in [Page::Home, Page::Servers, Page::Favourites, Page::History, Page::Saves] {
-            item(ui, page, y);
-            y += 62.0;
+            x += 41.0;
         }
-        item(ui, Page::Settings, full.bottom() - 70.0);
-    }
-
-    fn top_bar(&mut self, ui: &mut egui::Ui) {
-        let full = ui.max_rect();
-        let p = ui.painter().clone();
-        p.line_segment([full.left_bottom(), full.right_bottom()], Stroke::new(1.0, LINE));
-        let (title, sub) = match self.page {
-            Page::Home => ("vimp".to_string(), "Play together".to_string()),
-            pg => {
-                let rows = self.page_rows();
-                let up = rows.iter().filter(|r| r.up()).count();
-                let players: u32 = rows.iter().filter(|r| r.up()).map(|r| u32::from(r.clients)).sum();
-                (pg.title().to_string(), if pg.lists() { format!("{up} online · {players} players") } else { String::new() })
-            }
-        };
-        let tr = p.text(pos2(full.left() + 24.0, full.center().y - if sub.is_empty() { 0.0 } else { 8.0 }), Align2::LEFT_CENTER, &title, bold_font(20.0), TEXT);
-        if !sub.is_empty() {
-            p.text(pos2(full.left() + 24.0, full.center().y + 12.0), Align2::LEFT_CENTER, &sub, font(12.0), DIM);
-        }
-        let _ = tr;
-        // The search box.
-        if self.page.lists() {
-            let w = (full.width() * 0.36).clamp(240.0, 460.0);
-            let r = Rect::from_center_size(pos2(full.left() + 210.0 + w / 2.0, full.center().y), vec2(w, 36.0));
-            p.rect(r, CornerRadius::same(18), theme::CARD, Stroke::new(1.0, LINE), StrokeKind::Inside);
-            theme::icon(&p, Rect::from_center_size(pos2(r.left() + 20.0, r.center().y), Vec2::splat(16.0)), Icon::Search, DIM);
-            let edit = Rect::from_min_max(pos2(r.left() + 36.0, r.top() + 4.0), pos2(r.right() - 14.0, r.bottom() - 4.0));
-            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(edit).layout(egui::Layout::left_to_right(egui::Align::Center)));
-            let te = egui::TextEdit::singleline(&mut self.settings.filters.search).hint_text("Search servers, tags, descriptions").frame(egui::Frame::NONE).font(font(14.0)).desired_width(edit.width());
-            if child.add(te).changed() {
-                // Search is not saved (filters are).
-            }
-        }
-        // Right side: refresh, pack, name.
-        let mut x = full.right() - 20.0;
-        let name = clean_name(&self.settings.name);
-        let mut right = |ui: &mut egui::Ui, w: f32, add: &mut dyn FnMut(&mut egui::Ui)| {
-            let r = Rect::from_min_size(pos2(x - w, full.center().y - 15.0), vec2(w, 30.0));
-            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::right_to_left(egui::Align::Center)));
-            add(&mut child);
-            x -= w + 10.0;
-        };
-        let name_w = p.layout_no_wrap(name.clone(), font(12.5), TEXT).size().x + 30.0;
-        right(ui, name_w, &mut |ui| {
-            theme::status_pill(ui, PINK, &name).on_hover_text("Your name in the game (Settings)");
-        });
-        let (dot, pack_text) = if self.demo.is_some() {
-            (CYAN, "Demo".to_string())
-        } else if let Some(p0) = self.pack.problems().first() {
-            let _ = p0;
-            (RED, "Pack needs attention".to_string())
-        } else if self.upd.busy() {
-            (AMBER, "Updating pack".to_string())
-        } else {
-            (GREEN, format!("Ready · protocol {}", self.pack.protocol()))
-        };
-        let pw = p.layout_no_wrap(pack_text.clone(), font(12.5), TEXT).size().x + 30.0;
-        let mut go_home = false;
-        right(ui, pw, &mut |ui| {
-            let r = theme::status_pill(ui, dot, &pack_text);
-            if ui.interact(r.rect, ui.scope_id().with("pack-pill"), Sense::click()).on_hover_text("Pack and updates (Home)").clicked() {
-                go_home = true;
-            }
-        });
-        if go_home {
-            self.set_page(Page::Home);
-        }
-        if self.page.lists() {
-            let waiting = self.browser.waiting();
-            let mut clicked = false;
-            right(ui, 34.0, &mut |ui| {
-                if waiting {
-                    ui.add(egui::Spinner::new().size(18.0).color(PINK));
-                } else if theme::icon_button(ui, Icon::Refresh, 32.0, "Refresh").clicked() {
-                    clicked = true;
+        // Filter and sort sit at the list's right edge; the search box fills the rest.
+        let list_right = list_columns(full).0.right();
+        let sort = Rect::from_min_max(pos2(list_right - 42.0, cy - 20.0), pos2(list_right, cy + 20.0));
+        let filter = Rect::from_min_max(pos2(sort.left() - 113.0, cy - 20.0), pos2(sort.left() - 1.0, cy + 20.0));
+        let search = Rect::from_min_max(pos2(full.left() + 297.0, cy - 20.0), pos2((filter.left() - 24.0).min(right_limit), cy + 20.0));
+        let f = &mut self.settings.filters;
+        let direct = list::direct_text(&f.search).is_some();
+        let masked = self.settings.streamer && direct;
+        let resp = input_box(ui, search, &mut f.search, "Search or type > and enter an IP address", masked, 17.0);
+        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if let Some(t) = list::direct_text(&self.settings.filters.search).map(str::to_string) {
+            let valid = !t.is_empty() && (self.demo.is_some() || key_of(&t, self.settings.port).is_some());
+            let hint = if t.is_empty() {
+                "type an address or code, then Enter"
+            } else if valid {
+                "Enter: connect"
+            } else {
+                "not an address or code"
+            };
+            let g = p.layout_no_wrap(hint.into(), font(13.0), if valid { ACCENT_TEXT } else { DIM });
+            p.galley(pos2(search.right() - 12.0 - g.size().x, cy - g.size().y / 2.0), g, DIM);
+            if enter && valid {
+                self.settings.filters.search.clear();
+                if self.demo.is_none()
+                    && let Some(k) = key_of(&t, self.settings.port)
+                {
+                    self.browser.ensure(&k);
                 }
-            });
-            if clicked {
-                self.refresh();
+                self.connect_to(&t);
             }
+        }
+        let active = self.settings.filters.flags() != "" || !self.settings.filters.tags.is_empty() || self.source != Source::All;
+        let fr = theme::flat_button(ui, filter, "filter", Some(Icon::Filter), "Filter", Some(ACCENT), 15.0, true);
+        if active {
+            p.circle_filled(filter.left_top() + vec2(3.0, 3.0), 4.0, ACCENT_TEXT);
+        }
+        if fr.clicked() {
+            self.filter_open = !self.filter_open;
+            self.sort_open = false;
+        }
+        let sr = theme::flat_button(ui, sort, "sort", Some(Icon::Sort), "", Some(glass_hi(215)), 16.0, true).on_hover_text("Sort");
+        if sr.clicked() {
+            self.sort_open = !self.sort_open;
+            self.filter_open = false;
         }
     }
 
-    fn status_bar(&mut self, ui: &mut egui::Ui) {
-        let full = ui.max_rect();
-        let p = ui.painter().clone();
-        p.line_segment([full.left_top(), full.right_top()], Stroke::new(1.0, LINE));
-        let mut right_w = 0.0;
-        let ver = format!("vimp {}{}", env!("CARGO_PKG_VERSION"), self.installed.as_ref().map(|v| format!(" · pack {v}")).unwrap_or_default());
-        let vr = p.text(pos2(full.right() - 16.0, full.center().y), Align2::RIGHT_CENTER, &ver, font(11.5), FAINT);
-        right_w += vr.width() + 24.0;
-        if self.game.is_some() {
-            let gr = p.text(pos2(vr.left() - 20.0, full.center().y), Align2::RIGHT_CENTER, "Game running", font(12.0), GREEN);
-            p.circle_filled(pos2(gr.left() - 9.0, full.center().y), 3.5, GREEN);
-            right_w += gr.width() + 36.0;
+    /// The last message, at the bottom of the window for a few seconds.
+    fn toast(&mut self, ui: &egui::Ui, full: Rect) {
+        let Some((m, c)) = self.message.clone() else { return };
+        if self.toast.as_ref().is_none_or(|(t, _)| *t != m) {
+            self.toast = Some((m.clone(), Instant::now()));
         }
-        if let Some((m, c)) = &self.message {
-            let g = p.layout_job(single(m.clone(), 12.5, *c, full.width() - right_w - 40.0));
-            p.galley(pos2(full.left() + 16.0, full.center().y - g.size().y / 2.0), g, *c);
+        let since = self.toast.as_ref().map_or(0.0, |(_, t)| t.elapsed().as_secs_f32());
+        if since > 9.0 || self.connect.is_some() {
+            return;
         }
+        let a = if since > 8.0 { 9.0 - since } else { 1.0 };
+        let text = self.scrub(&m);
+        let p = ui.painter();
+        let g = p.layout_job(single(text, 14.5, c, full.width() * 0.6));
+        let r = Rect::from_center_size(pos2(full.center().x, full.bottom() - 70.0), g.size() + vec2(36.0, 20.0));
+        p.rect_filled(r, CornerRadius::same(3), glass(240).gamma_multiply(a));
+        p.rect_filled(Rect::from_min_size(r.min, vec2(3.0, r.height())), CornerRadius::ZERO, c.gamma_multiply(a));
+        p.galley(r.min + vec2(18.0, 10.0), g, c);
+    }
+
+    /// Text as shown: in streamer mode without any address or code the launcher knows of.
+    fn scrub(&self, s: &str) -> String {
+        if !self.settings.streamer {
+            return s.to_string();
+        }
+        let mut secrets: Vec<String> = Vec::new();
+        for r in self.all_rows() {
+            secrets.push(r.key.clone());
+            secrets.extend(r.address.split_whitespace().map(str::to_string));
+        }
+        secrets.extend(self.settings.favourites.iter().chain(self.settings.recent.iter()).map(|s| s.target.clone()));
+        secrets.push(self.direct.clone());
+        secrets.push(self.rendezvous());
+        if let Some(t) = list::direct_text(&self.settings.filters.search) {
+            secrets.push(t.to_string());
+        }
+        if let Some(c) = &self.connect {
+            secrets.push(c.key.clone());
+            secrets.push(c.name.clone());
+        }
+        if let Some((k, _)) = &self.pending {
+            secrets.push(k.clone());
+        }
+        let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+        streamer::scrub(s, &refs)
+    }
+}
+
+/// The server list's two columns (the list, the featured servers) under the top bar.
+fn list_columns(full: Rect) -> (Rect, Rect) {
+    let top = full.top() + TOP_H + 25.0;
+    let bottom = full.bottom() - 50.0;
+    let feat_w = (full.width() * 0.285).clamp(380.0, 560.0);
+    let feat = Rect::from_min_max(pos2(full.right() - 48.0 - feat_w, top), pos2(full.right() - 48.0, bottom));
+    let list = Rect::from_min_max(pos2(full.left() + 48.0, top), pos2(feat.left() - 13.0, bottom));
+    (list, feat)
+}
+
+/// A server's icon: its initial on a tile of its own colour.
+fn server_icon(p: &egui::Painter, r: Rect, title: &str, up: bool) {
+    theme::initial_tile(p, r, title, (r.width() * 0.08).max(2.0));
+    if !up {
+        p.rect_filled(r, CornerRadius::same(2), Color32::from_black_alpha(150));
+    }
+}
+
+/// One row of the server list (and Settings' preview): icon, name, description, tags, players.
+fn paint_row(ui: &egui::Ui, rect: Rect, r: &Row, hovered: bool, streamer: bool, ours: u16) {
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(2), theme::row_fill(hovered));
+    let s = r.shown(streamer);
+    let up = r.up();
+    let cy = rect.center().y;
+    let verdict = r.verdict(ours);
+    let mismatch = matches!(verdict, Verdict::Mismatch { .. });
+    server_icon(p, Rect::from_center_size(pos2(rect.left() + 20.0, cy), Vec2::splat(26.0)), &s.title, up);
+    // Right: players, then a lock.
+    let pr = p.text(pos2(rect.right() - 16.0, cy), Align2::RIGHT_CENTER, players_text(r), font(15.0), if r.full() { AMBER } else { DIM });
+    let mut right = pr.left() - 18.0;
+    if r.password == Some(true) {
+        theme::icon(p, Rect::from_center_size(pos2(right - 7.0, cy), Vec2::splat(14.0)), Icon::Lock, AMBER);
+        right -= 26.0;
+    }
+    // Tags in a column from about two thirds of the row.
+    let mut chips: Vec<(String, Color32)> = Vec::new();
+    if let Verdict::Mismatch { server, .. } = verdict {
+        chips.push((format!("protocol {server}"), RED));
+    }
+    if r.lan {
+        chips.push(("LAN".into(), CYAN));
+    }
+    chips.extend(r.tags.iter().map(|t| (t.clone(), theme::mix(DIM, TEXT, 0.4))));
+    let col_left = rect.left() + rect.width() * 0.64;
+    let mut x = col_left;
+    let mut any = false;
+    for (c, col) in chips.iter().take(4) {
+        let w = theme::chip_width(p, c, 13.0);
+        if x + w > right {
+            break;
+        }
+        x += theme::chip_box(p, pos2(x, cy), c, 13.0, *col) + 6.0;
+        any = true;
+    }
+    let text_right = if any { col_left - 14.0 } else { right - 14.0 };
+    // The name in the accent, then the description in grey on the same line.
+    let left = rect.left() + 45.0;
+    let ng = p.layout_job(name_job(&s.name, 18.0, false, ((text_right - left) * 0.7).max(60.0), !up || mismatch, ACCENT_TEXT));
+    let nw = ng.size().x;
+    p.galley(pos2(left, cy - ng.size().y / 2.0), ng, TEXT);
+    let second = match &r.state {
+        Some(list::State::NoAnswer(w)) => w.clone(),
+        Some(list::State::NotAsked) => "room code: set a rendezvous service to ask it".into(),
+        Some(list::State::Asking) if !up => "asking...".into(),
+        _ => s.description.clone(),
+    };
+    let dx = left + nw + 12.0;
+    if dx < text_right - 30.0 && !second.is_empty() {
+        let g = p.layout_job(single(second, 15.0, DIM, text_right - dx));
+        p.galley(pos2(dx, cy - g.size().y / 2.0), g, DIM);
     }
 }
 
 /// The server list pages.
 impl App {
-    fn list_page(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(14.0);
-        if self.page == Page::Servers {
-            self.source_tabs(ui);
-            ui.add_space(10.0);
-        }
-        self.filter_chips(ui);
-        ui.add_space(10.0);
+    fn list_page(&mut self, ui: &mut egui::Ui, full: Rect) {
+        let (lr, fr) = list_columns(full);
         let rows = self.visible_rows();
         let total = self.page_rows().len();
-        let w = ui.available_width();
-        let (hr, _) = ui.allocate_exact_size(vec2(w, 26.0), Sense::hover());
-        let cols = Cols::of(hr);
-        let p = ui.painter();
-        let hc = FAINT;
-        p.text(pos2(cols.name_left, hr.center().y), Align2::LEFT_CENTER, format!("SERVER  ·  {}{}", rows.len(), if rows.len() == total { String::new() } else { format!(" of {total}") }), bold_font(11.0), hc);
-        p.text(pos2(cols.players.center().x, hr.center().y), Align2::CENTER_CENTER, "PLAYERS", bold_font(11.0), hc);
-        p.text(pos2(cols.ping.center().x, hr.center().y), Align2::CENTER_CENTER, "PING", bold_font(11.0), hc);
-        theme::icon(p, Rect::from_center_size(pos2(cols.lock_x, hr.center().y), Vec2::splat(12.0)), Icon::Lock, hc);
-        theme::icon(p, Rect::from_center_size(pos2(cols.star_x, hr.center().y), Vec2::splat(13.0)), Icon::Star, hc);
-        p.line_segment([pos2(hr.left(), hr.bottom()), pos2(hr.right(), hr.bottom())], Stroke::new(1.0, LINE));
-        if rows.is_empty() {
-            self.empty_state(ui, total);
-            return;
-        }
-        let mut join = None;
-        let mut select = None;
-        let mut fav = None;
+        let streamer = self.settings.streamer;
         let ours = self.ours();
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            for r in &rows {
-                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
-                if !ui.is_rect_visible(rect) {
-                    continue;
+        let mut act = None;
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(lr));
+        if rows.is_empty() {
+            self.empty_state(&mut child, total);
+        } else {
+            egui::ScrollArea::vertical().id_salt("list").auto_shrink([false, false]).max_height(lr.height()).show(&mut child, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for r in &rows {
+                    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_PITCH), Sense::click());
+                    if !ui.is_rect_visible(rect) {
+                        continue;
+                    }
+                    paint_row(ui, rect.shrink2(vec2(0.0, 1.0)), r, resp.hovered(), streamer, ours);
+                    if resp.double_clicked() {
+                        act = Some(Act::Join(r.key.clone()));
+                    } else if resp.clicked() {
+                        act = Some(Act::Open(r.key.clone()));
+                    }
+                    resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                 }
-                let sel = self.selected.as_deref() == Some(r.key.as_str());
-                let star = Rect::from_center_size(pos2(Cols::of(rect).star_x, rect.center().y), Vec2::splat(26.0));
-                let star_resp = ui.interact(star, ui.scope_id().with(("star", &r.key)), Sense::click()).on_hover_text(if r.favourite { "Remove from favourites" } else { "Add to favourites" });
-                paint_row(ui, rect, r, sel, resp.hovered() || star_resp.hovered(), star_resp.hovered(), ours);
-                if star_resp.clicked() {
-                    fav = Some(r.key.clone());
-                } else if resp.double_clicked() {
-                    join = Some(r.key.clone());
-                } else if resp.clicked() {
-                    select = Some(r.key.clone());
-                }
-                resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            });
+        }
+        if let Some(a) = self.featured_column(ui, fr) {
+            act = Some(a);
+        }
+        self.act(act);
+        // The bottom line: how many are shown.
+        let p = ui.painter();
+        let shown = if rows.len() == total { format!("{total} servers") } else { format!("{} of {total} servers", rows.len()) };
+        p.text(pos2(lr.left(), lr.bottom() + 25.0), Align2::LEFT_CENTER, shown, font(13.5), DIM);
+    }
+
+    fn act(&mut self, a: Option<Act>) {
+        match a {
+            Some(Act::Open(k)) => self.open_detail(&k),
+            Some(Act::Join(k)) => {
+                self.selected = Some(k.clone());
+                self.connect_to(&k);
             }
-            ui.add_space(20.0);
-        });
-        if let Some(k) = fav {
-            self.toggle_favourite(&k);
-        }
-        if let Some(k) = select {
-            self.selected = Some(k);
-        }
-        if let Some(k) = join {
-            self.selected = Some(k.clone());
-            self.connect_to(&k);
+            Some(Act::Fav(k)) => self.toggle_favourite(&k),
+            None => {}
         }
     }
 
+    fn open_detail(&mut self, key: &str) {
+        self.selected = Some(key.to_string());
+        if self.page != Page::Detail {
+            self.back_to = if self.page.lists() { self.page } else { Page::Servers };
+            self.prev_home = self.page == Page::Home;
+        }
+        self.page = Page::Detail;
+        self.filter_open = false;
+        self.sort_open = false;
+        if self.demo.is_none() {
+            self.browser.ask(key, resolve(&self.rendezvous()), Instant::now());
+        }
+    }
+
+    /// The servers shown big: those that answer, from the internet list, most players first.
+    fn top_rows(&self) -> Vec<Row> {
+        let mut rows: Vec<Row> = self.all_rows().into_iter().filter(|r| r.up() && !r.lan && !matches!(r.verdict(self.ours()), Verdict::Mismatch { .. })).collect();
+        rows.sort_by(|a, b| b.clients.cmp(&a.clients).then_with(|| a.title().cmp(&b.title())));
+        rows
+    }
+
+    /// The right-hand column of the list: featured servers.
+    fn featured_column(&mut self, ui: &mut egui::Ui, r: Rect) -> Option<Act> {
+        let p = ui.painter().clone();
+        p.rect_filled(r, CornerRadius::same(3), glass(150));
+        theme::star(&p, pos2(r.left() + 22.0, r.top() + 22.0), 8.0, true, ACCENT_TEXT, 1.5);
+        p.text(pos2(r.left() + 42.0, r.top() + 22.0), Align2::LEFT_CENTER, "Featured servers", font(18.0), TEXT);
+        let streamer = self.settings.streamer;
+        let mut act = None;
+        let mut y = r.top() + 46.0;
+        for row in self.top_rows() {
+            let card = Rect::from_min_size(pos2(r.left() + 12.0, y), vec2(r.width() - 24.0, 60.0));
+            if card.bottom() > r.bottom() - 8.0 {
+                break;
+            }
+            let resp = ui.interact(card, ui.scope_id().with(("feat", &row.key)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            p.rect_filled(card, CornerRadius::same(2), theme::row_fill(resp.hovered()));
+            let s = row.shown(streamer);
+            server_icon(&p, Rect::from_min_size(card.min + vec2(4.0, 6.0), Vec2::splat(48.0)), &s.title, true);
+            let pr = p.text(pos2(card.right() - 16.0, card.center().y), Align2::RIGHT_CENTER, players_text(&row), font(15.0), DIM);
+            let tx = card.left() + 64.0;
+            let g = p.layout_job(name_job(&s.name, 18.0, false, pr.left() - tx - 16.0, false, TEXT));
+            p.galley(pos2(tx, card.top() + 7.0), g, TEXT);
+            let g = p.layout_job(single(s.description.clone(), 14.5, DIM, pr.left() - tx - 16.0));
+            p.galley(pos2(tx, card.top() + 33.0), g, DIM);
+            if resp.double_clicked() {
+                act = Some(Act::Join(row.key.clone()));
+            } else if resp.clicked() {
+                act = Some(Act::Open(row.key.clone()));
+            }
+            y += 65.0;
+        }
+        act
+    }
+
     fn empty_state(&mut self, ui: &mut egui::Ui, total: usize) {
-        ui.add_space(60.0);
+        let r = ui.max_rect();
+        ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(r.width(), 220.0)), CornerRadius::same(3), glass(170));
+        ui.add_space(50.0);
         ui.vertical_centered(|ui| {
-            let (r, _) = ui.allocate_exact_size(Vec2::splat(48.0), Sense::hover());
-            theme::icon(ui.painter(), r, if self.page == Page::Favourites { Icon::Star } else { Icon::Servers }, FAINT);
-            ui.add_space(10.0);
             let (head, body) = if total > 0 {
-                ("No server matches", "Clear the search or turn a filter off.".to_string())
+                ("No server matches", "Clear the search or the filters (Filter > the bin icons).".to_string())
             } else {
                 match (self.page, self.source) {
-                    (Page::Favourites, _) => ("No favourites yet", "Press the star on a server to keep it here.".into()),
+                    (Page::Favourites, _) => ("No favourites yet", "Press the heart on a server to keep it here.".into()),
                     (Page::History, _) => ("Nothing played yet", "Servers you join show up here.".into()),
-                    (_, Source::Lan) => ("No servers on your network", "A game that hosts (F7 > Host, or Host on Home) shows up here.".into()),
+                    (_, Source::Lan) => ("No servers on your network", "A game that hosts (F7 > Host, or Host a server on Home) shows up here.".into()),
                     _ if !self.settings.show_public || self.rendezvous().trim().is_empty() => (
                         "Internet servers are off",
                         "The internet list comes from a rendezvous service: set one in Settings and turn on the public list.".into(),
@@ -1255,12 +1603,13 @@ impl App {
                     _ => ("No servers listed right now", "Refresh in a moment, or host your own.".into()),
                 }
             };
-            ui.label(RichText::new(head).font(bold_font(17.0)).color(TEXT));
-            ui.add_space(4.0);
-            ui.label(RichText::new(body).color(DIM));
+            ui.label(RichText::new(head).font(font(22.0)).color(TEXT));
+            ui.add_space(6.0);
+            ui.label(RichText::new(body).color(DIM).size(15.0));
             if total == 0 && self.page == Page::Servers && self.source != Source::Lan && !self.settings.show_public {
-                ui.add_space(12.0);
-                if theme::ghost_button(ui, Some((Icon::Globe, CYAN)), "Show internet servers", vec2(220.0, 36.0), true).clicked() {
+                ui.add_space(14.0);
+                let (b, _) = ui.allocate_exact_size(vec2(240.0, 40.0), Sense::hover());
+                if theme::flat_button(ui, b, "show-internet", Some(Icon::Globe), "Show internet servers", Some(ACCENT), 15.0, true).clicked() {
                     self.settings.show_public = true;
                     self.changed();
                     if self.rendezvous().trim().is_empty() {
@@ -1273,504 +1622,701 @@ impl App {
         });
     }
 
-    fn source_tabs(&mut self, ui: &mut egui::Ui) {
-        let all = self.all_rows();
-        let n = |f: &dyn Fn(&Row) -> bool| all.iter().filter(|r| f(r)).count();
-        let tabs = [(Source::All, Icon::Servers, "All", all.len()), (Source::Internet, Icon::Globe, "Internet", n(&|r| r.public)), (Source::Lan, Icon::Lan, "LAN", n(&|r| r.lan))];
-        let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
-        let p = ui.painter().clone();
-        p.line_segment([bar.left_bottom(), bar.right_bottom()], Stroke::new(1.0, LINE));
-        let mut x = bar.left();
-        for (src, ic, label, count) in tabs {
-            let text = format!("{label}  {count}");
-            let tw = p.layout_no_wrap(text.clone(), bold_font(14.0), TEXT).size().x;
-            let r = Rect::from_min_size(pos2(x, bar.top()), vec2(tw + 46.0, bar.height()));
-            let resp = ui.interact(r, ui.scope_id().with(("src", label)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-            let on = self.source == src;
-            let col = if on { TEXT } else if resp.hovered() { theme::mix(DIM, TEXT, 0.5) } else { DIM };
-            theme::icon(&p, Rect::from_center_size(pos2(r.left() + 16.0, r.center().y - 2.0), Vec2::splat(16.0)), ic, if on { PINK } else { col });
-            p.text(pos2(r.left() + 32.0, r.center().y - 2.0), Align2::LEFT_CENTER, &text, bold_font(14.0), col);
-            if on {
-                p.rect_filled(Rect::from_min_max(pos2(r.left() + 6.0, bar.bottom() - 3.0), pos2(r.right() - 6.0, bar.bottom())), CornerRadius::same(2), PINK);
-            }
-            if resp.clicked() && !on {
-                self.source = src;
-                self.remember_tab();
-                if src != Source::Lan && self.demo.is_none() {
-                    self.refresh();
-                }
-            }
-            x = r.right() + 8.0;
+    /// The Filter menu under the Filter button: hide empty / full, which list, tags with counts.
+    fn filter_menu(&mut self, ctx: &egui::Context, full: Rect) {
+        if !self.filter_open || !self.page.lists() {
+            return;
         }
-    }
-
-    fn filter_chips(&mut self, ui: &mut egui::Ui) {
+        let (lr, _) = list_columns(full);
+        let w = 318.0;
+        let top = full.top() + BAR_Y + 20.0 + 8.0;
+        let rect = Rect::from_min_max(pos2(lr.right() - 42.0 - w, top), pos2(lr.right() - 42.0, full.bottom() - 60.0));
+        let all = self.all_rows();
+        let page_rows = self.page_rows();
+        let counts = list::tag_counts(&page_rows);
         let mut changed = false;
-        // One row when there is room, else the sort goes under the filters.
-        let narrow = ui.available_width() < 780.0;
-        let f = &mut self.settings.filters;
-        let mut filters = |ui: &mut egui::Ui| {
-            for (on, label) in [(&mut f.hide_full, "Hide full"), (&mut f.hide_empty, "Hide empty"), (&mut f.hide_password, "Hide locked"), (&mut f.same_protocol, "Same protocol")] {
-                if theme::chip(ui, label, *on).clicked() {
+        let mut clicked_inside = false;
+        egui::Area::new(egui::Id::unique("filter-menu")).order(egui::Order::Foreground).fixed_pos(rect.min).show(ctx, |ui| {
+            let (r, resp) = ui.allocate_exact_size(rect.size(), Sense::click());
+            clicked_inside = resp.clicked();
+            let p = ui.painter().clone();
+            p.rect_filled(r, CornerRadius::same(3), Color32::from_rgba_unmultiplied(38, 38, 48, 248));
+            p.text(pos2(r.center().x, r.top() + 30.0), Align2::CENTER_CENTER, "FILTER", font(18.0), DIM);
+            let f = &mut self.settings.filters;
+            let boxes = [(&mut f.hide_empty, "Hide Empty"), (&mut f.hide_full, "Hide Full"), (&mut f.hide_password, "Hide Locked"), (&mut f.same_protocol, "Same Protocol")];
+            let bw = (r.width() - 12.0 * 3.0) / 2.0;
+            for (i, (on, label)) in boxes.into_iter().enumerate() {
+                let b = Rect::from_min_size(pos2(r.left() + 12.0 + (i % 2) as f32 * (bw + 12.0), r.top() + 64.0 + (i / 2) as f32 * 48.0), vec2(bw, 40.0));
+                let br = ui.interact(b, ui.scope_id().with(("fbox", label)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                p.rect(b, CornerRadius::same(3), if br.hovered() { glass_hi(255) } else { Color32::from_rgba_unmultiplied(30, 30, 40, 255) }, Stroke::new(1.0, Color32::from_white_alpha(60)), StrokeKind::Inside);
+                let cb = Rect::from_center_size(pos2(b.left() + 20.0, b.center().y), Vec2::splat(14.0));
+                p.rect_stroke(cb, CornerRadius::same(2), Stroke::new(1.5, TEXT), StrokeKind::Inside);
+                if *on {
+                    p.rect_filled(cb, CornerRadius::same(2), ACCENT);
+                    theme::icon(&p, cb.shrink(1.0), Icon::Check, Color32::WHITE);
+                }
+                p.text(pos2(cb.right() + 10.0, b.center().y), Align2::LEFT_CENTER, label, font(15.0), TEXT);
+                if br.clicked() {
                     *on = !*on;
                     changed = true;
                 }
             }
-        };
-        let row = ui
-            .horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                filters(ui);
-            })
-            .response
-            .rect;
-        let sorts = |ui: &mut egui::Ui, sort: &mut SortBy, changed: &mut bool, order: &[SortBy]| {
-            for &s in order {
-                let label = match s {
-                    SortBy::Players => "Players",
-                    SortBy::Ping => "Ping",
-                    SortBy::Name => "Name",
-                };
-                if theme::chip(ui, label, *sort == s).clicked() && *sort != s {
-                    *sort = s;
-                    *changed = true;
-                }
+            // Which list (as the menu's first section).
+            let mut y = r.top() + 64.0 + 2.0 * 48.0 + 12.0;
+            p.line_segment([pos2(r.left(), y), pos2(r.right(), y)], Stroke::new(1.0, Color32::from_white_alpha(25)));
+            y += 22.0;
+            p.text(pos2(r.left() + 12.0, y), Align2::LEFT_CENTER, "Servers", font(15.0), DIM);
+            let reset = Rect::from_center_size(pos2(r.right() - 22.0, y), Vec2::splat(22.0));
+            let rr = ui.interact(reset, ui.scope_id().with("src-reset"), Sense::click()).on_hover_text("All servers");
+            theme::icon(&p, reset.shrink(3.0), Icon::Trash, if rr.hovered() { TEXT } else { DIM });
+            if rr.clicked() && self.source != Source::All {
+                self.source = Source::All;
+                changed = true;
             }
-        };
-        let sort = &mut self.settings.filters.sort;
-        if narrow {
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                ui.label(RichText::new("Sort").color(FAINT).size(12.5));
-                sorts(ui, sort, &mut changed, &[SortBy::Players, SortBy::Ping, SortBy::Name]);
+            y += 20.0;
+            let n = |f: &dyn Fn(&Row) -> bool| all.iter().filter(|r| f(r)).count();
+            for (src, label, count) in [(Source::All, "All servers", all.len()), (Source::Internet, "Internet", n(&|r| r.public)), (Source::Lan, "LAN", n(&|r| r.lan))] {
+                let row = Rect::from_min_size(pos2(r.left(), y), vec2(r.width(), 30.0));
+                let resp = ui.interact(row, ui.scope_id().with(("src", label)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                let on = self.source == src;
+                if on {
+                    p.rect_filled(row, CornerRadius::ZERO, PICKED);
+                } else if resp.hovered() {
+                    p.rect_filled(row, CornerRadius::ZERO, Color32::from_white_alpha(12));
+                }
+                let ic = match src {
+                    Source::All => Icon::Servers,
+                    Source::Internet => Icon::Globe,
+                    Source::Lan => Icon::Lan,
+                };
+                theme::icon(&p, Rect::from_center_size(pos2(r.left() + 22.0, row.center().y), Vec2::splat(15.0)), ic, TEXT);
+                p.text(pos2(r.left() + 42.0, row.center().y), Align2::LEFT_CENTER, label, font(15.0), TEXT);
+                p.text(pos2(r.right() - 12.0, row.center().y), Align2::RIGHT_CENTER, count.to_string(), font(14.5), if on { TEXT } else { DIM });
+                if resp.clicked() && !on {
+                    self.source = src;
+                    changed = true;
+                }
+                y += 30.0;
+            }
+            y += 10.0;
+            p.line_segment([pos2(r.left(), y), pos2(r.right(), y)], Stroke::new(1.0, Color32::from_white_alpha(25)));
+            y += 22.0;
+            p.text(pos2(r.left() + 12.0, y), Align2::LEFT_CENTER, "Tags", font(15.0), DIM);
+            let clear = Rect::from_center_size(pos2(r.right() - 22.0, y), Vec2::splat(22.0));
+            let cr = ui.interact(clear, ui.scope_id().with("tags-clear"), Sense::click()).on_hover_text("No tag filter");
+            theme::icon(&p, clear.shrink(3.0), Icon::Trash, if cr.hovered() { TEXT } else { DIM });
+            if cr.clicked() && !self.settings.filters.tags.is_empty() {
+                self.settings.filters.tags.clear();
+                changed = true;
+            }
+            y += 20.0;
+            let tags_rect = Rect::from_min_max(pos2(r.left(), y), pos2(r.right(), r.bottom() - 6.0));
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(tags_rect));
+            egui::ScrollArea::vertical().id_salt("tags").auto_shrink([false, false]).max_height(tags_rect.height()).show(&mut child, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                if counts.is_empty() {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("   No server here has tags.").color(DIM));
+                }
+                for (tag, count) in &counts {
+                    let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
+                    let on = self.settings.filters.has_tag(tag);
+                    let p = ui.painter();
+                    if on {
+                        p.rect_filled(row, CornerRadius::ZERO, PICKED);
+                    } else if resp.hovered() {
+                        p.rect_filled(row, CornerRadius::ZERO, Color32::from_white_alpha(12));
+                    }
+                    p.text(pos2(row.left() + 12.0, row.center().y), Align2::LEFT_CENTER, tag, font(15.0), TEXT);
+                    p.text(pos2(row.right() - 12.0, row.center().y), Align2::RIGHT_CENTER, count.to_string(), font(14.5), if on { TEXT } else { DIM });
+                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        self.settings.filters.toggle_tag(tag);
+                        changed = true;
+                    }
+                }
             });
-        } else {
-            // On the right of the filters' row.
-            let right = ui.max_rect().right();
-            let r = Rect::from_min_max(pos2(right - 320.0, row.top()), pos2(right, row.bottom()));
-            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::right_to_left(egui::Align::Center)));
-            child.spacing_mut().item_spacing.x = 8.0;
-            sorts(&mut child, sort, &mut changed, &[SortBy::Name, SortBy::Ping, SortBy::Players]);
-            child.label(RichText::new("Sort").color(FAINT).size(12.5));
+        });
+        // A click outside (but not on the Filter button, which toggles it) closes it.
+        let outside = ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !rect.contains(p) && !Rect::from_min_max(pos2(lr.right() - 160.0, full.top()), pos2(lr.right(), full.top() + TOP_H)).contains(p)));
+        let _ = clicked_inside;
+        if outside {
+            self.filter_open = false;
         }
         if changed {
+            self.remember_tab();
             self.changed();
+            if self.demo.is_none() && self.source != Source::Lan {
+                self.refresh();
+            }
+        }
+    }
+
+    /// The sort menu under the sort button.
+    fn sort_menu(&mut self, ctx: &egui::Context, full: Rect) {
+        if !self.sort_open || !self.page.lists() {
+            return;
+        }
+        let (lr, _) = list_columns(full);
+        let rect = Rect::from_min_size(pos2(lr.right() - 200.0, full.top() + BAR_Y + 28.0), vec2(200.0, 3.0 * 36.0 + 16.0));
+        let mut pick = None;
+        egui::Area::new(egui::Id::unique("sort-menu")).order(egui::Order::Foreground).fixed_pos(rect.min).show(ctx, |ui| {
+            let (r, _) = ui.allocate_exact_size(rect.size(), Sense::click());
+            let p = ui.painter().clone();
+            p.rect_filled(r, CornerRadius::same(3), Color32::from_rgba_unmultiplied(38, 38, 48, 248));
+            for (i, (s, label)) in [(SortBy::Players, "Most players"), (SortBy::Ping, "Lowest ping"), (SortBy::Name, "Name")].into_iter().enumerate() {
+                let row = Rect::from_min_size(pos2(r.left(), r.top() + 8.0 + i as f32 * 36.0), vec2(r.width(), 36.0));
+                let resp = ui.interact(row, ui.scope_id().with(("sort", label)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                let on = self.settings.filters.sort == s;
+                if resp.hovered() {
+                    p.rect_filled(row, CornerRadius::ZERO, Color32::from_white_alpha(12));
+                }
+                if on {
+                    theme::icon(&p, Rect::from_center_size(pos2(row.left() + 20.0, row.center().y), Vec2::splat(14.0)), Icon::Check, ACCENT_TEXT);
+                }
+                p.text(pos2(row.left() + 38.0, row.center().y), Align2::LEFT_CENTER, label, font(15.0), TEXT);
+                if resp.clicked() {
+                    pick = Some(s);
+                }
+            }
+        });
+        let outside = ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !rect.contains(p) && !Rect::from_min_max(pos2(lr.right() - 44.0, full.top()), pos2(lr.right(), full.top() + TOP_H)).contains(p)));
+        if let Some(s) = pick {
+            self.settings.filters.sort = s;
+            self.sort_open = false;
+            self.changed();
+        } else if outside {
+            self.sort_open = false;
         }
     }
 }
 
-/// Where the list's columns are in a row of `r`.
-struct Cols {
-    tile: Rect,
-    name_left: f32,
-    name_right: f32,
-    players: Rect,
-    ping: Rect,
-    lock_x: f32,
-    star_x: f32,
-}
-
-impl Cols {
-    fn of(r: Rect) -> Self {
-        let right = r.right() - 14.0;
-        let star_x = right - 14.0;
-        let lock_x = star_x - 38.0;
-        let ping = Rect::from_min_max(pos2(lock_x - 26.0 - 96.0, r.top()), pos2(lock_x - 26.0, r.bottom()));
-        let players = Rect::from_min_max(pos2(ping.left() - 110.0, r.top()), pos2(ping.left() - 10.0, r.bottom()));
-        let tile = Rect::from_center_size(pos2(r.left() + 34.0, r.center().y), Vec2::splat(38.0));
-        Cols { tile, name_left: tile.right() + 14.0, name_right: players.left() - 16.0, players, ping, lock_x, star_x }
+/// A server's page.
+impl App {
+    fn detail_page(&mut self, ui: &mut egui::Ui, full: Rect) {
+        let Some(key) = self.selected.clone() else {
+            self.page = self.back_to;
+            return;
+        };
+        let Some(r) = self.row(&key) else {
+            self.page = self.back_to;
+            return;
+        };
+        let streamer = self.settings.streamer;
+        let s = r.shown(streamer);
+        let p = ui.painter().clone();
+        let margin = (full.width() * 0.09).clamp(48.0, 220.0);
+        let col = Rect::from_min_max(pos2(full.left() + margin, full.top() + TOP_H + 4.0), pos2(full.right() - margin, full.bottom() - 40.0));
+        // Back, favourite, refresh.
+        let mut x = col.left();
+        let fav_fill = if r.favourite { Some(ACCENT) } else { None };
+        for (id, ic, tip) in [("back", Icon::Back, "Back"), ("fav", if r.favourite { Icon::HeartFilled } else { Icon::Heart }, "Favourite"), ("refresh", Icon::Refresh, "Refresh")] {
+            let b = Rect::from_min_size(pos2(x, col.top()), vec2(44.0, 36.0));
+            let fill = if id == "fav" { fav_fill.or(Some(glass_hi(215))) } else { Some(glass_hi(215)) };
+            if theme::flat_button(ui, b, ("detail", id), Some(ic), "", fill, 16.0, true).on_hover_text(tip).clicked() {
+                match id {
+                    "back" => {
+                        self.page = if self.prev_home { Page::Home } else { self.back_to };
+                    }
+                    "fav" => self.toggle_favourite(&key),
+                    _ => {
+                        if self.demo.is_none() {
+                            self.browser.ask(&key, resolve(&self.rendezvous()), Instant::now());
+                        }
+                    }
+                }
+            }
+            x = b.right() + 8.0;
+        }
+        // A banner: the server's colour, faded (an image when servers send one).
+        let banner = Rect::from_min_size(pos2(col.left(), col.top() + 50.0), vec2(col.width(), 96.0));
+        p.rect_filled(banner, CornerRadius::same(3), glass(200));
+        let hue = theme::hue_of(&s.title);
+        theme::gradient(&p, banner.shrink(1.0), [hue.gamma_multiply(0.16), hue.gamma_multiply(0.04), Color32::TRANSPARENT, hue.gamma_multiply(0.06)]);
+        // Header: icon, name, description, Connect, the join code, players.
+        let head = Rect::from_min_max(pos2(col.left(), banner.bottom()), pos2(col.right(), banner.bottom() + 150.0));
+        p.rect_filled(head, CornerRadius::same(3), glass(200));
+        let icon = Rect::from_min_size(pos2(head.left() + 20.0, head.top() + 20.0), Vec2::splat(110.0));
+        server_icon(&p, icon, &s.title, r.up());
+        let tx = icon.right() + 22.0;
+        let up = r.up();
+        let players = p.text(pos2(head.right() - 22.0, head.top() + 36.0), Align2::RIGHT_CENTER, players_text(&r), font(16.0), DIM);
+        theme::icon(&p, Rect::from_center_size(pos2(players.left() - 14.0, players.center().y), Vec2::splat(16.0)), Icon::Users, DIM);
+        let ng = p.layout_job(name_job(&s.name, 32.0, false, players.left() - 40.0 - tx, !up, TEXT));
+        p.galley(pos2(tx, head.top() + 18.0), ng, TEXT);
+        if !s.description.is_empty() {
+            let g = p.layout_job(single(s.description.clone(), 15.5, DIM, head.right() - 22.0 - tx));
+            p.galley(pos2(tx, head.top() + 64.0), g, DIM);
+        }
+        let v = r.verdict(self.ours());
+        let blocked = self.blocked();
+        let can = blocked.is_none() && !matches!(v, Verdict::Mismatch { .. });
+        let cy = head.top() + 112.0;
+        let cb = Rect::from_min_size(pos2(tx, cy - 18.0), vec2(130.0, 36.0));
+        let resp = ui.interact(cb, ui.scope_id().with("detail-connect"), if can { Sense::click() } else { Sense::hover() });
+        p.rect(cb, CornerRadius::same(3), if resp.hovered() && can { ACCENT } else { Color32::TRANSPARENT }, Stroke::new(1.5, if can { ACCENT_TEXT } else { FAINT }), StrokeKind::Inside);
+        p.text(cb.center(), Align2::CENTER_CENTER, "CONNECT", bold_font(14.5), if !can { FAINT } else if resp.hovered() { Color32::WHITE } else { ACCENT_TEXT });
+        let resp = match (&blocked, v) {
+            (Some(b), _) => resp.on_hover_text(b.clone()),
+            (None, Verdict::Mismatch { .. }) => resp.on_hover_text("protocol mismatch"),
+            _ => resp.on_hover_cursor(egui::CursorIcon::PointingHand),
+        };
+        let mut x = cb.right() + 18.0;
+        if r.password == Some(true) {
+            let pw = Rect::from_min_size(pos2(x, cy - 18.0), vec2(220.0, 36.0));
+            input_box(ui, pw, &mut self.password, "Server password", true, 15.0);
+            x = pw.right() + 18.0;
+        }
+        if resp.clicked() && can {
+            self.connect_to(&key);
+        }
+        // The join code (an address or a room code), with Copy.
+        theme::icon(&p, Rect::from_center_size(pos2(x + 8.0, cy), Vec2::splat(16.0)), Icon::Link, DIM);
+        let code = streamer::target(&key, streamer);
+        let t = p.text(pos2(x + 24.0, cy), Align2::LEFT_CENTER, &code, font(15.5), if streamer { DIM } else { TEXT });
+        let copy = Rect::from_min_size(pos2(t.right() + 12.0, cy - 14.0), vec2(64.0, 28.0));
+        let tip = if streamer { "Copy the address or room code (it is not shown: streamer mode)" } else { "Copy the address or room code" };
+        if theme::flat_button(ui, copy, "copy", None, "Copy", None, 13.5, true).on_hover_text(tip).clicked() {
+            ui.ctx().copy_text(key.clone());
+            self.message = Some((if streamer { "copied (not shown: streamer mode)".into() } else { format!("copied {key}") }, GREEN));
+        }
+        let mut y = head.bottom() + 12.0;
+        if let Verdict::Mismatch { server, ours } = v {
+            let g = p.layout_job(single(update::mismatch_advice(server, ours, self.latest_protocol()), 14.0, RED, col.width()));
+            p.galley(pos2(col.left(), y), g, RED);
+            y += 26.0;
+        }
+        // Details as chips: label, value.
+        let found = [r.public.then_some("internet list"), r.lan.then_some("LAN"), r.favourite.then_some("favourite")].into_iter().flatten().collect::<Vec<_>>().join(", ");
+        let ping = match (up, r.ping_ms) {
+            (true, Some(ms)) => format!("{ms} ms"),
+            _ => "-".into(),
+        };
+        let chips = [
+            ("Game type", if r.gametype.is_empty() { "-".to_string() } else { r.gametype.clone() }),
+            ("Ping", ping),
+            ("Protocol", r.protocol.map_or("unknown".into(), |p| if p == self.ours() { format!("{p} (yours)") } else { format!("{p} (yours {})", self.ours()) })),
+            ("Build", if r.version.is_empty() { "unknown".into() } else { format!("vimp {}", r.version) }),
+            ("Password", match r.password {
+                Some(true) => "yes".into(),
+                Some(false) => "no".into(),
+                None => "unknown".into(),
+            }),
+            ("Found", found),
+            ("Tags", r.tags.join(", ")),
+        ];
+        let mut x = col.left();
+        let ch = 28.0;
+        for (k, val) in chips.iter().filter(|(_, v)| !v.is_empty()) {
+            let kg = p.layout_no_wrap(k.to_string(), font(13.5), DIM);
+            let vg = p.layout_no_wrap(val.clone(), font(13.5), TEXT);
+            let w = kg.size().x + vg.size().x + 30.0;
+            if x + w > col.right() {
+                x = col.left();
+                y += ch + 6.0;
+            }
+            let cr = Rect::from_min_size(pos2(x, y), vec2(w, ch));
+            p.rect_filled(cr, CornerRadius::same(2), glass(215));
+            p.galley(pos2(cr.left() + 10.0, cr.center().y - kg.size().y / 2.0), kg.clone(), DIM);
+            p.galley(pos2(cr.left() + 20.0 + kg.size().x, cr.center().y - vg.size().y / 2.0), vg, TEXT);
+            x = cr.right() + 6.0;
+        }
+        y += ch + 16.0;
+        // Resources and players.
+        let bw = (col.width() - 12.0) / 2.0;
+        let h = chip_flow_height(&p, bw, &r.mods).max(chip_flow_height(&p, bw, &r.players) + 30.0).clamp(140.0, (col.bottom() - y).max(140.0));
+        let left = Rect::from_min_size(pos2(col.left(), y), vec2(bw, h));
+        let right = Rect::from_min_size(pos2(left.right() + 12.0, y), vec2(bw, h));
+        let more = usize::from(r.clients).saturating_sub(r.players.len());
+        let players_empty = if !up {
+            "Not answering."
+        } else if r.clients == 0 {
+            "Nobody is playing right now."
+        } else {
+            "This server does not list its players."
+        };
+        chip_box_panel(ui, left, &format!("RESOURCES ({})", r.mods.len()), &r.mods, "This server lists no resources.", None);
+        let count = if up { r.clients.to_string() } else { "-".into() };
+        chip_box_panel(ui, right, &format!("PLAYERS ({count})"), &r.players, players_empty, (more > 0).then(|| format!("and {more} more")));
     }
 }
 
-fn paint_row(ui: &egui::Ui, rect: Rect, r: &Row, selected: bool, hovered: bool, star_hover: bool, ours: u16) {
-    let p = ui.painter();
-    let c = Cols::of(rect);
-    let inner = rect.shrink2(vec2(2.0, 3.0));
-    if selected {
-        p.rect_filled(inner, CornerRadius::same(10), theme::ROW_SEL);
-        p.rect_filled(Rect::from_min_size(pos2(inner.left(), inner.top() + 10.0), vec2(3.0, inner.height() - 20.0)), CornerRadius::same(2), PINK);
-    } else if hovered {
-        p.rect_filled(inner, CornerRadius::same(10), theme::ROW_HOVER);
+/// How tall [`chip_box_panel`] is for `items` in a box `w` wide.
+fn chip_flow_height(p: &egui::Painter, w: f32, items: &[String]) -> f32 {
+    let mut x = 16.0;
+    let mut y = 56.0;
+    for it in items {
+        let cw = theme::chip_width(p, it, 14.0);
+        if x + cw > w - 16.0 {
+            x = 16.0;
+            y += 32.0;
+        }
+        x += cw + 6.0;
     }
-    let up = r.up();
-    let mismatch = matches!(r.verdict(ours), Verdict::Mismatch { .. });
-    theme::initial_tile(p, c.tile, &r.title(), 9.0);
-    if !up {
-        p.rect_filled(c.tile, CornerRadius::same(9), Color32::from_black_alpha(150));
+    y + 30.0
+}
+
+/// A box with a heading and chips (a server's resources, its players).
+fn chip_box_panel(ui: &mut egui::Ui, r: Rect, title: &str, items: &[String], empty: &str, more: Option<String>) {
+    let p = ui.painter().clone();
+    p.rect_filled(r, CornerRadius::same(3), glass(200));
+    p.text(pos2(r.left() + 16.0, r.top() + 22.0), Align2::LEFT_CENTER, title, bold_font(15.0), DIM);
+    let mut x = r.left() + 16.0;
+    let mut y = r.top() + 56.0;
+    if items.is_empty() {
+        p.text(pos2(x, y), Align2::LEFT_CENTER, empty, font(14.5), FAINT);
+        return;
     }
-    // Name and, under it, tags and the description (or why it does not answer).
-    let width = c.name_right - c.name_left;
-    let shown_name = if list::plain(&r.name).trim().is_empty() { r.key.clone() } else { r.name.clone() };
-    let g = p.layout_job(name_job(&shown_name, 15.0, true, width, !up || mismatch));
-    let top = rect.center().y - 18.0;
-    p.galley(pos2(c.name_left, top), g, TEXT);
-    let y2 = rect.center().y + 10.0;
-    let mut x = c.name_left;
-    if mismatch
-        && let Verdict::Mismatch { server, .. } = r.verdict(ours)
-    {
-        x += theme::tag_pill(p, pos2(x, y2), &format!("protocol {server}"), 11.0).max(0.0) + 6.0;
-        let _ = server;
-    }
-    if r.lan {
-        x += theme::tag_pill(p, pos2(x, y2), "LAN", 11.0) + 6.0;
-    }
-    for t in r.tags.iter().take(3) {
-        if x > c.name_right - 60.0 {
+    for it in items {
+        let w = theme::chip_width(&p, it, 14.0);
+        if x + w > r.right() - 16.0 {
+            x = r.left() + 16.0;
+            y += 32.0;
+        }
+        if y > r.bottom() - 16.0 {
             break;
         }
-        x += theme::tag_pill(p, pos2(x, y2), t, 11.0) + 6.0;
+        x += theme::chip_box(&p, pos2(x, y), it, 14.0, TEXT) + 6.0;
     }
-    let second = match &r.state {
-        Some(list::State::NoAnswer(w)) => w.clone(),
-        Some(list::State::NotAsked) => "room code: set a rendezvous service to ask it".into(),
-        Some(list::State::Asking) if !up => "asking...".into(),
-        _ if !r.description.is_empty() => r.description.clone(),
-        _ => r.address.clone(),
-    };
-    if x < c.name_right - 30.0 {
-        let g = p.layout_job(single(second, 12.5, DIM, c.name_right - x - 4.0));
-        p.galley(pos2(x + 2.0, y2 - g.size().y / 2.0), g, DIM);
-    }
-    // Players.
-    if up {
-        let txt = format!("{} / {}", r.clients, r.max_clients);
-        let col = if r.full() { AMBER } else if r.clients == 0 { DIM } else { TEXT };
-        p.text(pos2(c.players.center().x, rect.center().y - 6.0), Align2::CENTER_CENTER, txt, bold_font(14.0), col);
-        let bar = Rect::from_center_size(pos2(c.players.center().x, rect.center().y + 12.0), vec2(64.0, 4.0));
-        p.rect_filled(bar, CornerRadius::same(2), LINE);
-        let f = if r.max_clients > 0 { f32::from(r.clients) / f32::from(r.max_clients) } else { 0.0 };
-        if f > 0.0 {
-            p.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * f.min(1.0), bar.height())), CornerRadius::same(2), if r.full() { AMBER } else { CYAN });
-        }
-    } else {
-        p.text(c.players.center(), Align2::CENTER_CENTER, "-", font(14.0), FAINT);
-    }
-    // Ping.
-    let bars = list::ping_bars(if up { r.ping_ms } else { None });
-    let br = Rect::from_min_size(pos2(c.ping.left() + 14.0, rect.center().y - 7.0), vec2(20.0, 14.0));
-    theme::ping_bars(p, br, bars);
-    let ping_txt = match (up, r.ping_ms) {
-        (true, Some(ms)) => format!("{ms} ms"),
-        _ => "-".into(),
-    };
-    p.text(pos2(br.right() + 10.0, rect.center().y), Align2::LEFT_CENTER, ping_txt, font(13.0), if up { TEXT } else { FAINT });
-    // Lock and star.
-    if r.password == Some(true) {
-        theme::icon(p, Rect::from_center_size(pos2(c.lock_x, rect.center().y), Vec2::splat(15.0)), Icon::Lock, AMBER);
-    }
-    let sc = pos2(c.star_x, rect.center().y);
-    if r.favourite {
-        theme::star(p, sc, 8.5, true, theme::AMBER, 1.5);
-    } else if hovered {
-        theme::star(p, sc, 8.5, false, if star_hover { TEXT } else { FAINT }, 1.5);
+    if let Some(m) = more {
+        p.text(pos2(r.left() + 16.0, y + 32.0), Align2::LEFT_CENTER, m, font(13.5), DIM);
     }
 }
 
-/// The detail panel.
+/// Home.
 impl App {
-    fn detail(&mut self, ui: &mut egui::Ui) {
-        let row = self.selected.clone().and_then(|k| self.row(&k));
-        match row {
-            Some(r) => self.server_detail(ui, &r),
+    fn home(&mut self, ui: &mut egui::Ui, full: Rect) {
+        let p = ui.painter().clone();
+        let streamer = self.settings.streamer;
+        let feed_w = (full.width() * 0.235).clamp(340.0, 470.0);
+        let feed = Rect::from_min_max(pos2(full.right() - 45.0 - feed_w, full.top() + 108.0), pos2(full.right() - 45.0, full.bottom() - 46.0));
+        let lb = Rect::from_min_max(pos2(full.left() + 18.0, full.top() + 108.0), pos2(feed.left() - 36.0, full.bottom() - 46.0));
+        let mut act = None;
+        // Row 1: Play, the last server, three buttons.
+        let row_h = 158.0;
+        let play = Rect::from_min_size(lb.min, vec2(lb.width() * 0.417, row_h));
+        let last = Rect::from_min_size(pos2(play.right() + 15.0, lb.top()), vec2(lb.width() * 0.3125, row_h));
+        let btns = Rect::from_min_max(pos2(last.right() + 18.0, lb.top()), pos2(lb.right(), lb.top() + row_h));
+        let rows = self.all_rows();
+        let up = rows.iter().filter(|r| r.up()).count();
+        let pr = ui.interact(play, ui.scope_id().with("play"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        p.rect_filled(play, CornerRadius::same(3), glass(if pr.hovered() { 235 } else { 210 }));
+        theme::gradient(&p, play, [ACCENT.gamma_multiply(0.10), Color32::TRANSPARENT, Color32::TRANSPARENT, ACCENT.gamma_multiply(0.05)]);
+        if pr.hovered() {
+            p.rect_stroke(play, CornerRadius::same(3), Stroke::new(2.0, ACCENT), StrokeKind::Inside);
+        }
+        theme::icon(&p, Rect::from_center_size(play.min + vec2(39.0, 39.0), Vec2::splat(20.0)), Icon::Play, TEXT);
+        p.text(play.min + vec2(78.0, 39.0), Align2::LEFT_CENTER, "Play", bold_font(30.0), ACCENT_TEXT);
+        p.text(play.min + vec2(78.0, 73.0), Align2::LEFT_CENTER, format!("Browse {} servers", fmt_count(up)), font(15.0), DIM);
+        if pr.clicked() {
+            self.set_page(Page::Servers);
+        }
+        // The last server joined.
+        p.rect_filled(last, CornerRadius::same(3), glass(210));
+        p.text(last.min + vec2(17.0, 20.0), Align2::LEFT_CENTER, "Last connected server", font(14.0), DIM);
+        let recent = self.settings.recent.iter().find_map(|s| self.row(&s.target));
+        match &recent {
+            Some(r) => {
+                let s = r.shown(streamer);
+                let ic = Rect::from_min_size(last.min + vec2(17.0, 39.0), Vec2::splat(58.0));
+                server_icon(&p, ic, &s.title, r.up());
+                let g = p.layout_job(name_job(&s.name, 22.0, false, last.right() - ic.right() - 30.0, !r.up(), TEXT));
+                p.galley(pos2(ic.right() + 13.0, ic.top() + 4.0), g, TEXT);
+                let d = if r.up() { s.description.clone() } else { "not answering".into() };
+                let g = p.layout_job(single(d, 15.0, DIM, last.right() - ic.right() - 30.0));
+                p.galley(pos2(ic.right() + 13.0, ic.top() + 36.0), g, DIM);
+                let by = last.top() + 128.0;
+                theme::icon(&p, Rect::from_center_size(pos2(last.left() + 25.0, by), Vec2::splat(15.0)), Icon::Users, DIM);
+                p.text(pos2(last.left() + 40.0, by), Align2::LEFT_CENTER, players_text(r), font(15.0), DIM);
+                let cn = Rect::from_min_size(pos2(last.right() - 96.0, by - 16.0), vec2(82.0, 32.0));
+                let cr = ui.interact(cn, ui.scope_id().with("last-connect"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                p.text(cn.center(), Align2::CENTER_CENTER, "Connect", font(15.5), if cr.hovered() { ACCENT_TEXT } else { TEXT });
+                let hr = Rect::from_center_size(pos2(cn.left() - 26.0, by), Vec2::splat(26.0));
+                let hresp = ui.interact(hr, ui.scope_id().with("last-fav"), Sense::click()).on_hover_text(if r.favourite { "Remove from favourites" } else { "Favourite" });
+                theme::heart(&p, hr.center(), 8.5, r.favourite, if r.favourite { ACCENT_TEXT } else if hresp.hovered() { TEXT } else { DIM }, 1.5);
+                let body = ui.interact(Rect::from_min_max(last.min + vec2(0.0, 30.0), pos2(last.right(), by - 18.0)), ui.scope_id().with("last-open"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                if cr.clicked() {
+                    act = Some(Act::Join(r.key.clone()));
+                } else if hresp.clicked() {
+                    act = Some(Act::Fav(r.key.clone()));
+                } else if body.clicked() {
+                    act = Some(Act::Open(r.key.clone()));
+                }
+            }
             None => {
-                ui.add_space(18.0);
-                egui::Frame::new().inner_margin(egui::Margin::symmetric(18, 0)).show(ui, |ui| {
-                    theme::section(ui, "Direct connect");
-                    ui.add_space(6.0);
-                    self.direct_connect(ui);
-                    ui.add_space(18.0);
-                    theme::section(ui, "Host");
-                    ui.add_space(6.0);
-                    self.host_card(ui);
-                    ui.add_space(18.0);
-                    ui.label(RichText::new("Select a server to see who is playing, its mods and more.").color(DIM));
-                });
+                p.text(last.min + vec2(17.0, 70.0), Align2::LEFT_CENTER, "None yet", font(22.0), TEXT);
+                p.text(last.min + vec2(17.0, 102.0), Align2::LEFT_CENTER, "Servers you join show up here.", font(15.0), DIM);
             }
         }
-    }
-
-    fn server_detail(&mut self, ui: &mut egui::Ui, r: &Row) {
-        let w = ui.available_width();
-        let (banner, _) = ui.allocate_exact_size(vec2(w, 150.0), Sense::hover());
-        let p = ui.painter().clone();
-        theme::drawn_banner(&p.with_clip_rect(banner), banner, &r.title(), 0.0);
-        let tile = Rect::from_min_size(pos2(banner.left() + 18.0, banner.bottom() - 44.0), Vec2::splat(72.0));
-        p.rect_filled(tile.expand(3.0), CornerRadius::same(17), PANEL);
-        theme::initial_tile(&p, tile, &r.title(), 14.0);
-        if r.public {
-            let txt = "INTERNET";
-            let g = p.layout_no_wrap(txt.into(), bold_font(10.5), Color32::WHITE);
-            let pr = Rect::from_min_size(pos2(banner.right() - 16.0 - g.size().x - 14.0, banner.top() + 14.0), g.size() + vec2(14.0, 6.0));
-            p.rect_filled(pr, CornerRadius::same(4), Color32::from_black_alpha(120));
-            p.galley(pr.min + vec2(7.0, 3.0), g, Color32::WHITE);
+        // Favourites, History, Direct connect.
+        let bh = (row_h - 2.0 * 8.0) / 3.0;
+        for (i, (ic, label)) in [(Icon::Heart, "Favourites"), (Icon::History, "History"), (Icon::Link, "Direct connect")].into_iter().enumerate() {
+            let b = Rect::from_min_size(pos2(btns.left(), btns.top() + i as f32 * (bh + 8.0)), vec2(btns.width(), bh));
+            let resp = ui.interact(b, ui.scope_id().with(("hbtn", label)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            p.rect_filled(b, CornerRadius::same(3), if resp.hovered() { glass_hi(235) } else { glass_hi(185) });
+            theme::icon(&p, Rect::from_center_size(pos2(b.left() + 26.0, b.center().y), Vec2::splat(15.0)), ic, DIM);
+            p.text(pos2(b.left() + 44.0, b.center().y), Align2::LEFT_CENTER, label, font(15.5), TEXT);
+            if resp.clicked() {
+                match i {
+                    0 => self.set_page(Page::Favourites),
+                    1 => self.set_page(Page::History),
+                    _ => self.direct_open = true,
+                }
+            }
         }
-        ui.add_space(36.0);
-        egui::ScrollArea::vertical().id_salt("detail").auto_shrink([false, false]).show(ui, |ui| {
-            egui::Frame::new().inner_margin(egui::Margin { left: 18, right: 18, top: 0, bottom: 18 }).show(ui, |ui| {
-                let w = ui.available_width();
-                let mut job = name_job(if list::plain(&r.name).trim().is_empty() { &r.key } else { &r.name }, 19.0, true, w, false);
-                job.wrap = TextWrapping::wrap_at_width(w);
-                ui.label(job);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(&r.address).monospace().color(DIM).size(12.0));
-                    if ui.small_button("Copy").on_hover_text("Copy the address or room code").clicked() {
-                        ui.ctx().copy_text(r.key.clone());
-                    }
-                });
-                ui.add_space(10.0);
-                // Stats.
-                let up = r.up();
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    let bw = (ui.available_width() - 16.0) / 3.0;
-                    stat(ui, bw, "PLAYERS", &if up { format!("{} / {}", r.clients, r.max_clients) } else { "-".into() }, if r.full() { AMBER } else { TEXT });
-                    stat(ui, bw, "PING", &match (up, r.ping_ms) {
-                        (true, Some(ms)) => format!("{ms} ms"),
-                        _ => "-".into(),
-                    }, TEXT);
-                    stat(ui, bw, "MODE", if r.gametype.is_empty() { "-" } else { &r.gametype }, TEXT);
-                });
-                ui.add_space(12.0);
-                let v = r.verdict(self.ours());
-                let blocked = self.blocked();
-                let can = blocked.is_none() && !matches!(v, Verdict::Mismatch { .. });
-                if r.password == Some(true) {
-                    ui.add(egui::TextEdit::singleline(&mut self.password).password(true).hint_text("Server password").desired_width(f32::INFINITY).margin(vec2(10.0, 8.0)));
-                    ui.add_space(8.0);
+        // Top servers: the big card, and the strip that picks it.
+        let tops: Vec<Row> = self.top_rows().into_iter().take(10).collect();
+        let label_y = lb.top() + row_h + 45.0;
+        p.text(pos2(lb.left(), label_y), Align2::LEFT_CENTER, "Top servers", font(18.0), DIM);
+        let bottom_btn_h = 41.0;
+        let feat_h = 110.0;
+        let feat_top = lb.bottom() - bottom_btn_h - 25.0 - feat_h;
+        let hero_top = label_y + 21.0;
+        let strip_h = 48.0;
+        let hero_h = (feat_top - 40.0 - strip_h - 13.0 - hero_top).clamp(220.0, 341.0);
+        let hero = Rect::from_min_size(pos2(lb.left(), hero_top), vec2(lb.width(), hero_h));
+        if !tops.is_empty() {
+            if self.hero_at.elapsed() > Duration::from_secs(12) && self.shot.is_none() {
+                self.hero = (self.hero + 1) % tops.len();
+                self.hero_at = Instant::now();
+            }
+            let i = self.hero.min(tops.len() - 1);
+            if let Some(a) = self.hero_card(ui, hero, &tops[i]) {
+                act = Some(a);
+            }
+            // The strip: the shown server's name, then one tile per top server.
+            let strip = Rect::from_min_size(pos2(lb.left(), hero.bottom() + 13.0), vec2(lb.width(), strip_h));
+            let wide = Rect::from_min_size(strip.min, vec2(lb.width() * 0.443, strip_h));
+            p.rect_stroke(wide, CornerRadius::same(3), Stroke::new(1.0, Color32::from_white_alpha(70)), StrokeKind::Inside);
+            p.rect_filled(wide, CornerRadius::same(3), glass_hi(150));
+            let s = tops[i].shown(streamer);
+            server_icon(&p, Rect::from_center_size(pos2(wide.left() + 23.0, wide.center().y), Vec2::splat(24.0)), &s.title, true);
+            let g = p.layout_job(name_job(&s.name, 18.0, false, wide.width() - 60.0, false, TEXT));
+            p.galley(pos2(wide.left() + 47.0, wide.center().y - g.size().y / 2.0), g, TEXT);
+            let tile_w = 70.0;
+            let pitch = 83.0;
+            let mut x = wide.right() + 14.0;
+            for (k, t) in tops.iter().enumerate() {
+                if x + tile_w > strip.right() + 1.0 {
+                    break;
                 }
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    let resp = theme::accent_button(ui, "Connect", vec2(ui.available_width() - 56.0, 46.0), can);
-                    let resp = match (&blocked, v) {
-                        (Some(b), _) => resp.on_hover_text(b.clone()),
-                        (None, Verdict::Mismatch { .. }) => resp.on_hover_text("protocol mismatch"),
-                        _ => resp,
-                    };
-                    if resp.clicked() && can {
-                        self.connect_to(&r.key);
-                    }
-                    let (fr, fresp) = ui.allocate_exact_size(vec2(48.0, 46.0), Sense::click());
-                    let hov = fresp.hovered();
-                    ui.painter().rect(fr, CornerRadius::same(8), if hov { theme::CARD_HI } else { CARD }, Stroke::new(1.0, if r.favourite { AMBER } else { LINE }), StrokeKind::Inside);
-                    theme::star(ui.painter(), fr.center(), 10.0, r.favourite, if r.favourite { AMBER } else if hov { TEXT } else { DIM }, 1.8);
-                    if fresp.on_hover_text(if r.favourite { "Remove from favourites" } else { "Favourite" }).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                        self.toggle_favourite(&r.key);
-                    }
-                });
-                if let Verdict::Mismatch { server, ours } = v {
-                    ui.add_space(6.0);
-                    ui.label(RichText::new(update::mismatch_advice(server, ours, self.latest_protocol())).color(RED).size(12.5));
+                let tr = Rect::from_min_size(pos2(x, strip.top()), vec2(tile_w, strip_h));
+                let resp = ui.interact(tr, ui.scope_id().with(("tile", k)), Sense::click()).on_hover_text(t.shown(streamer).title).on_hover_cursor(egui::CursorIcon::PointingHand);
+                p.rect_filled(tr, CornerRadius::same(3), if k == i { glass_hi(235) } else if resp.hovered() { glass_hi(200) } else { glass(170) });
+                server_icon(&p, Rect::from_center_size(tr.center(), Vec2::splat(28.0)), &t.shown(streamer).title, true);
+                if resp.hovered() || resp.clicked() {
+                    self.hero = k;
+                    self.hero_at = Instant::now();
                 }
-                if !r.description.is_empty() {
-                    ui.add_space(14.0);
-                    theme::section(ui, "About");
-                    ui.label(RichText::new(&r.description).color(theme::mix(DIM, TEXT, 0.5)));
-                }
-                if !r.tags.is_empty() {
-                    ui.add_space(12.0);
-                    theme::section(ui, "Tags");
-                    pills(ui, &r.tags, 12.0);
-                }
-                ui.add_space(14.0);
-                let more = usize::from(r.clients).saturating_sub(r.players.len());
-                theme::section(ui, &format!("Players  {}", if up { r.clients.to_string() } else { "-".into() }));
-                if r.players.is_empty() {
-                    ui.label(RichText::new(if !up { "Not answering." } else if r.clients == 0 { "Nobody is playing right now." } else { "This server does not list its players." }).color(FAINT));
-                } else {
-                    ui.add_space(4.0);
-                    egui::Grid::new("players").num_columns(2).spacing([10.0, 4.0]).min_col_width((ui.available_width() - 10.0) / 2.0).show(ui, |ui| {
-                        for (i, n) in r.players.iter().enumerate() {
-                            ui.horizontal(|ui| {
-                                let (d, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                                ui.painter().circle_filled(d.center(), 3.5, theme::hue_of(n));
-                                ui.label(RichText::new(n).color(TEXT));
-                            });
-                            if i % 2 == 1 {
-                                ui.end_row();
-                            }
-                        }
-                    });
-                    if more > 0 {
-                        ui.label(RichText::new(format!("and {more} more")).color(FAINT).size(12.0));
-                    }
-                }
-                if !r.mods.is_empty() {
-                    ui.add_space(14.0);
-                    theme::section(ui, &format!("Mods  {}", r.mods.len()));
-                    pills(ui, &r.mods, 11.5);
-                }
-                ui.add_space(14.0);
-                theme::section(ui, "Server");
-                let info = [
-                    ("Protocol", r.protocol.map_or("unknown".into(), |p| if p == self.ours() { format!("{p} (yours)") } else { format!("{p} (yours {})", self.ours()) })),
-                    ("Build", if r.version.is_empty() { "unknown".into() } else { format!("vimp {}", r.version) }),
-                    ("Password", match r.password {
-                        Some(true) => "yes".into(),
-                        Some(false) => "no".into(),
-                        None => "unknown".into(),
-                    }),
-                    ("Found", [r.public.then_some("internet list"), r.lan.then_some("LAN"), r.favourite.then_some("favourite")].into_iter().flatten().collect::<Vec<_>>().join(", ")),
-                ];
-                egui::Grid::new("srvinfo").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
-                    for (k, v) in info {
-                        if v.is_empty() {
-                            continue;
-                        }
-                        ui.label(RichText::new(k).color(FAINT));
-                        ui.label(RichText::new(v).color(TEXT));
-                        ui.end_row();
-                    }
-                });
-            });
-        });
-    }
-
-    fn direct_connect(&mut self, ui: &mut egui::Ui) {
-        let w = ui.available_width();
-        let r = ui.add(egui::TextEdit::singleline(&mut self.direct).hint_text("ip:port, address code or room code").desired_width(w).margin(vec2(10.0, 8.0)));
-        ui.add(egui::TextEdit::singleline(&mut self.password).password(true).hint_text("Password (if it has one)").desired_width(w).margin(vec2(10.0, 8.0)));
-        let typed = self.direct.trim().to_string();
-        let valid = !typed.is_empty() && (self.demo.is_some() || key_of(&typed, self.settings.port).is_some());
-        if !typed.is_empty() && !valid {
-            ui.label(RichText::new("not an address or code").color(AMBER).size(12.0));
+                x += pitch;
+            }
         }
-        if r.changed()
-            && self.demo.is_none()
-            && let Some(k) = key_of(&typed, self.settings.port)
-        {
-            self.browser.ensure(&k);
-            self.browser.ask(&k, resolve(&self.rendezvous()), Instant::now());
+        // Featured server and Host a server.
+        let fr = Rect::from_min_size(pos2(lb.left(), feat_top), vec2(lb.width() * 0.42, feat_h));
+        if let Some(f) = tops.get(tops.len().saturating_sub(1).min(9)).filter(|_| tops.len() > 1).or(tops.first()) {
+            let f = f.clone();
+            let resp = ui.interact(fr, ui.scope_id().with("featured"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            p.rect_filled(fr, CornerRadius::same(3), glass(if resp.hovered() { 225 } else { 190 }));
+            p.text(fr.min + vec2(12.0, 18.0), Align2::LEFT_CENTER, "Featured server", font(14.0), DIM);
+            let s = f.shown(streamer);
+            let ic = Rect::from_min_size(fr.min + vec2(12.0, 38.0), Vec2::splat(58.0));
+            server_icon(&p, ic, &s.title, true);
+            let right = players_at(&p, fr.right() - 12.0, ic.top() + 46.0, &players_text(&f), 15.0, DIM);
+            let g = p.layout_job(name_job(&s.name, 22.0, false, fr.right() - ic.right() - 30.0, false, TEXT));
+            p.galley(pos2(ic.right() + 14.0, ic.top() + 2.0), g, TEXT);
+            let tags = if f.tags.is_empty() { s.description.clone() } else { f.tags.join(" \u{2022} ") };
+            let g = p.layout_job(single(tags, 15.0, DIM, right - ic.right() - 24.0));
+            p.galley(pos2(ic.right() + 14.0, ic.top() + 36.0), g, DIM);
+            if resp.double_clicked() {
+                act = Some(Act::Join(f.key.clone()));
+            } else if resp.clicked() {
+                act = Some(Act::Open(f.key.clone()));
+            }
         }
-        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let hr = Rect::from_min_max(pos2(lb.right() - lb.width() * 0.33, feat_top), pos2(lb.right(), feat_top + feat_h));
         let blocked = self.blocked();
-        let go = theme::accent_button(ui, "Connect", vec2(w, 40.0), blocked.is_none() && valid);
-        let go = match &blocked {
-            Some(b) => go.on_hover_text(b.clone()),
-            None => go,
+        let resp = ui.interact(hr, ui.scope_id().with("host"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let resp = match &blocked {
+            Some(b) => resp.on_hover_text(b.clone()),
+            None => resp.on_hover_text(format!("Others need UDP {} open, or a room code through the rendezvous service.", self.settings.port)),
         };
-        if (go.clicked() || (enter && blocked.is_none())) && valid {
-            self.connect_to(&typed);
-        }
-    }
-
-    fn host_card(&mut self, ui: &mut egui::Ui) {
-        let w = ui.available_width();
-        let blocked = self.blocked();
-        ui.label(RichText::new(format!("Start the game hosting on UDP {}. Friends join with your code (F7 in game).", self.settings.port)).color(DIM).size(12.5));
-        ui.add_space(4.0);
-        let r = theme::ghost_button(ui, Some((Icon::Host, PINK)), "Host a server", vec2(w, 38.0), blocked.is_none());
-        let r = match &blocked {
-            Some(b) => r.on_hover_text(b.clone()),
-            None => r.on_hover_text(format!("Others need UDP {} open, or a room code through the rendezvous service.", self.settings.port)),
-        };
-        if r.clicked() {
+        p.rect_filled(hr, CornerRadius::same(3), glass(if resp.hovered() { 200 } else { 120 }));
+        let ib = Rect::from_center_size(pos2(hr.left() + 58.0, hr.center().y), Vec2::splat(46.0));
+        p.rect_filled(ib, CornerRadius::same(3), glass_hi(150));
+        theme::icon(&p, ib.shrink(12.0), Icon::Host, TEXT);
+        p.text(pos2(hr.left() + 105.0, hr.center().y - 12.0), Align2::LEFT_CENTER, "Host a server", font(22.0), TEXT);
+        let g = p.layout_job(single(format!("Start the game hosting on UDP {}; friends join with your code.", self.settings.port), 14.5, DIM, hr.right() - hr.left() - 120.0));
+        p.galley(pos2(hr.left() + 105.0, hr.center().y + 8.0), g, DIM);
+        if resp.clicked() && blocked.is_none() {
             self.host();
         }
-    }
-}
-
-fn stat(ui: &mut egui::Ui, w: f32, label: &str, value: &str, col: Color32) {
-    let (r, _) = ui.allocate_exact_size(vec2(w, 54.0), Sense::hover());
-    let p = ui.painter();
-    p.rect_filled(r, CornerRadius::same(8), CARD);
-    p.text(pos2(r.left() + 12.0, r.top() + 15.0), Align2::LEFT_CENTER, label, bold_font(10.5), FAINT);
-    let g = p.layout_job(single(value.to_string(), 15.0, col, r.width() - 20.0));
-    p.galley(pos2(r.left() + 12.0, r.bottom() - 12.0 - g.size().y), g, col);
-}
-
-fn pills(ui: &mut egui::Ui, items: &[String], size: f32) {
-    ui.add_space(4.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-        for t in items {
-            let g = ui.painter().layout_no_wrap(t.clone(), font(size), TEXT);
-            let (r, _) = ui.allocate_exact_size(g.size() + vec2(14.0, 6.0), Sense::hover());
-            theme::tag_pill(ui.painter(), pos2(r.left(), r.center().y), t, size);
-        }
-    });
-}
-
-/// Home, Saves and Settings.
-impl App {
-    fn home(&mut self, ui: &mut egui::Ui) {
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            ui.add_space(18.0);
-            let w = ui.available_width();
-            let (hero, _) = ui.allocate_exact_size(vec2(w, 210.0), Sense::hover());
-            let p = ui.painter().clone();
-            let clip = p.with_clip_rect(hero);
-            theme::rounded_gradient(&clip, hero, 16.0, theme::mix(PINK, theme::BG, 0.25), theme::mix(theme::VIOLET, theme::BG, 0.55));
-            theme::sun(&clip, pos2(hero.right() - 190.0, hero.bottom() + 40.0), 150.0, theme::mix(theme::VIOLET, theme::BG, 0.5));
-            theme::logo(&p, Rect::from_min_size(hero.min + vec2(32.0, 36.0), Vec2::splat(64.0)));
-            theme::wordmark(&p, hero.min + vec2(112.0, 68.0), 44.0);
-            p.text(hero.min + vec2(34.0, 124.0), Align2::LEFT_CENTER, "Play together. Find a server, or host your own.", font(17.0), Color32::WHITE);
-            let rows = self.all_rows();
-            let up = rows.iter().filter(|r| r.up()).count();
-            let players: u32 = rows.iter().filter(|r| r.up()).map(|r| u32::from(r.clients)).sum();
-            p.text(hero.min + vec2(34.0, 152.0), Align2::LEFT_CENTER, format!("{up} servers online  ·  {players} players"), font(13.5), Color32::from_white_alpha(200));
-            let br = Rect::from_min_size(pos2(hero.right() - 210.0, hero.top() + 32.0), vec2(180.0, 44.0));
-            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(br));
-            if theme::accent_button(&mut child, "Browse servers", br.size(), true).clicked() {
-                self.set_page(Page::Servers);
+        // The small buttons at the bottom.
+        let by = lb.bottom() - bottom_btn_h;
+        let mut x = lb.left();
+        for (ic, label, w) in [(Icon::Story, "Story mode", 140.0), (Icon::Saves, "Saves", 112.0)] {
+            let b = Rect::from_min_size(pos2(x, by), vec2(w, bottom_btn_h));
+            let r = theme::flat_button(ui, b, ("bottom", label), Some(ic), label, None, 15.0, true);
+            let r = if label == "Story mode" { r.on_hover_text("Start the game without joining or hosting (F7 can still do both)") } else { r };
+            if r.clicked() {
+                if label == "Saves" {
+                    self.set_page(Page::Saves);
+                } else {
+                    self.story();
+                }
             }
-            ui.add_space(18.0);
-            let col_w = (w - 2.0 * 14.0) / 3.0;
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = 14.0;
-                ui.allocate_ui_with_layout(vec2(col_w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-                    theme::card(ui, |ui| {
-                        ui.set_width(col_w - 32.0);
-                        theme::section(ui, "Direct connect");
-                        ui.add_space(6.0);
-                        self.direct_connect(ui);
-                        ui.add_space(14.0);
-                        theme::section(ui, "Host");
-                        ui.add_space(4.0);
-                        self.host_card(ui);
-                    });
-                });
-                ui.allocate_ui_with_layout(vec2(col_w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-                    theme::card(ui, |ui| {
-                        ui.set_width(col_w - 32.0);
-                        self.pack_card(ui);
-                    });
-                });
-                ui.allocate_ui_with_layout(vec2(col_w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-                    theme::card(ui, |ui| {
-                        ui.set_width(col_w - 32.0);
-                        self.game_card(ui);
-                    });
-                });
-            });
-            ui.add_space(18.0);
-            let recent: Vec<Row> = self.settings.recent.iter().filter_map(|s| self.row(if self.demo.is_some() { &s.target } else { &s.target })).take(4).collect();
-            if !recent.is_empty() {
-                theme::section(ui, "Jump back in");
-                ui.add_space(6.0);
-                let cw = (w - 3.0 * 12.0) / 4.0;
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 12.0;
-                    for r in recent {
-                        let (cr, resp) = ui.allocate_exact_size(vec2(cw, 76.0), Sense::click());
-                        let p = ui.painter();
-                        p.rect(cr, CornerRadius::same(10), if resp.hovered() { theme::CARD_HI } else { CARD }, Stroke::new(1.0, LINE), StrokeKind::Inside);
-                        let t = Rect::from_min_size(cr.min + vec2(14.0, 16.0), Vec2::splat(44.0));
-                        theme::initial_tile(p, t, &r.title(), 10.0);
-                        let g = p.layout_job(name_job(&r.name, 14.0, true, cr.right() - t.right() - 26.0, !r.up()));
-                        p.galley(pos2(t.right() + 12.0, cr.top() + 18.0), g, TEXT);
-                        let sub = if r.up() { format!("{} / {} players", r.clients, r.max_clients) } else { "not answering".into() };
-                        p.text(pos2(t.right() + 12.0, cr.top() + 50.0), Align2::LEFT_CENTER, sub, font(12.5), DIM);
-                        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                            self.selected = Some(r.key.clone());
-                            self.set_page(Page::History);
-                        }
-                    }
-                });
+            x = b.right() + 12.0;
+        }
+        let mut x = lb.right();
+        for (ic, label, w) in [(Icon::Settings, "Settings", 130.0), (Icon::Refresh, "Check for updates", 196.0)] {
+            let b = Rect::from_min_size(pos2(x - w, by), vec2(w, bottom_btn_h));
+            let can = label == "Settings" || (!self.upd.busy() && self.game.is_none() && self.demo.is_none());
+            let r = theme::flat_button(ui, b, ("bottom", label), Some(ic), label, None, 15.0, can || self.demo.is_some());
+            if r.clicked() {
+                if label == "Settings" {
+                    self.set_page(Page::Settings);
+                } else if self.demo.is_some() {
+                    self.message = Some(("Demo mode: no update check.".into(), CYAN));
+                } else {
+                    self.check_updates(false);
+                }
+            }
+            x = b.left() - 12.0;
+        }
+        self.news_feed(ui, feed);
+        self.act(act);
+    }
+
+    /// The big card of a top server.
+    fn hero_card(&mut self, ui: &mut egui::Ui, hero: Rect, r: &Row) -> Option<Act> {
+        let p = ui.painter().clone();
+        let s = r.shown(self.settings.streamer);
+        let resp = ui.interact(hero, ui.scope_id().with("hero"), Sense::click());
+        p.rect_filled(hero, CornerRadius::same(3), glass(215));
+        // The server's colour on the right, as its banner would be.
+        let hue = theme::hue_of(&s.title);
+        theme::gradient(&p, Rect::from_min_max(pos2(hero.center().x - hero.width() * 0.1, hero.top()), hero.max), [Color32::TRANSPARENT, hue.gamma_multiply(0.10), hue.gamma_multiply(0.04), Color32::TRANSPARENT]);
+        let ic = Rect::from_min_size(hero.min + vec2(48.0, 36.0), Vec2::splat(125.0));
+        server_icon(&p, ic, &s.title, true);
+        let tx = ic.right() + 35.0;
+        let g = p.layout_job(name_job(&s.name, 30.0, false, hero.right() - tx - 40.0, false, TEXT));
+        p.galley(pos2(tx, ic.top() + 2.0), g, TEXT);
+        let g = p.layout_job(wrapped(s.description.clone(), 15.5, theme::mix(DIM, TEXT, 0.6), (hero.width() * 0.32).max(300.0), 3));
+        p.galley(pos2(tx, ic.top() + 50.0), g, TEXT);
+        let py = ic.bottom() + 28.0;
+        theme::icon(&p, Rect::from_center_size(pos2(ic.left() + 30.0, py), Vec2::splat(15.0)), Icon::Users, DIM);
+        p.text(pos2(ic.left() + 46.0, py), Align2::LEFT_CENTER, players_text(r), font(15.5), TEXT);
+        if r.password == Some(true) {
+            theme::icon(&p, Rect::from_center_size(pos2(ic.left() + 8.0, py), Vec2::splat(13.0)), Icon::Lock, AMBER);
+        }
+        let cb = Rect::from_min_size(pos2(ic.left(), (hero.bottom() - 36.0 - 41.0).max(py + 22.0)), vec2(115.0, 41.0));
+        let blocked = self.blocked();
+        let c = theme::flat_button(ui, cb, "hero-connect", None, "Connect", Some(ACCENT), 15.5, blocked.is_none());
+        let c = match &blocked {
+            Some(b) => c.on_hover_text(b.clone()),
+            None => c,
+        };
+        let hr = Rect::from_center_size(pos2(cb.right() + 34.0, cb.center().y), Vec2::splat(28.0));
+        let h = ui.interact(hr, ui.scope_id().with("hero-fav"), Sense::click()).on_hover_text(if r.favourite { "Remove from favourites" } else { "Favourite" });
+        theme::heart(&p, hr.center(), 9.0, r.favourite, if r.favourite { ACCENT_TEXT } else if h.hovered() { TEXT } else { DIM }, 1.6);
+        // Tags at the bottom right: the game type first.
+        let mut chips: Vec<String> = Vec::new();
+        if !r.gametype.is_empty() {
+            chips.push(r.gametype.clone());
+        }
+        for t in &r.tags {
+            if !chips.iter().any(|c| c.eq_ignore_ascii_case(t)) {
+                chips.push(t.clone());
+            }
+        }
+        let mut x = hero.right() - 44.0;
+        let cy = cb.center().y + 8.0;
+        for c in chips.iter().take(5) {
+            let w = theme::chip_width(&p, c, 13.5);
+            if x - w < tx {
+                break;
+            }
+            x -= w;
+            theme::chip_box(&p, pos2(x, cy), c, 13.5, TEXT);
+            x -= 8.0;
+        }
+        if c.clicked() {
+            Some(Act::Join(r.key.clone()))
+        } else if h.clicked() {
+            Some(Act::Fav(r.key.clone()))
+        } else if resp.clicked() {
+            Some(Act::Open(r.key.clone()))
+        } else {
+            None
+        }
+    }
+
+    /// The news column: the newest release's notes when the update check read them, else ours.
+    fn news_feed(&mut self, ui: &mut egui::Ui, r: Rect) {
+        let p = ui.painter().clone();
+        p.rect_filled(r, CornerRadius::same(3), glass(200));
+        theme::icon(&p, Rect::from_center_size(pos2(r.left() + 22.0, r.top() + 22.0), Vec2::splat(17.0)), Icon::News, DIM);
+        p.text(pos2(r.left() + 42.0, r.top() + 22.0), Align2::LEFT_CENTER, "vimp news", font(18.0), TEXT);
+        let mut items: Vec<(String, String, String)> = Vec::new();
+        if let Some(n) = &self.news {
+            let notes: String = n.notes.lines().map(|l| l.trim_start_matches(['#', '*', '-', ' '])).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n");
+            items.push((n.title.clone(), n.date.clone(), notes));
+        }
+        let ver = format!("vimp {}", env!("CARGO_PKG_VERSION"));
+        items.push((
+            "Server browser".into(),
+            ver.clone(),
+            "Find servers, see who is playing and what they run, and join in one click. Type > and an address in the search box to connect straight away.".into(),
+        ));
+        items.push(("Host your own".into(), ver.clone(), "Name, description, tags and icon for your server: Settings > Your server, or server.cfg (sv_projectDesc, sets tags).".into()));
+        items.push(("Streamer mode".into(), ver.clone(), "Settings > Streamer mode hides every address and room code, here and in the F7 menu.".into()));
+        let inner = Rect::from_min_max(pos2(r.left() + 12.0, r.top() + 46.0), pos2(r.right() - 12.0, r.bottom() - 10.0));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
+        let img = self.news_img.clone();
+        egui::ScrollArea::vertical().id_salt("news").auto_shrink([false, false]).max_height(inner.height()).show(&mut child, |ui| {
+            for (k, (title, date, body)) in items.iter().enumerate() {
+                let w = ui.available_width();
+                let g_body = ui.painter().layout(body.clone(), font(15.0), TEXT, w - 30.0);
+                let img_h = if k == 0 && img.is_some() { (w - 30.0) / 2.0 + 14.0 } else { 0.0 };
+                let h = 44.0 + g_body.size().y + img_h + 22.0;
+                let (b, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+                let p = ui.painter();
+                theme::logo(p, Rect::from_min_size(b.min + vec2(0.0, 2.0), Vec2::splat(22.0)));
+                p.text(b.min + vec2(30.0, 0.0), Align2::LEFT_TOP, title, font(15.0), ACCENT_TEXT);
+                p.text(b.min + vec2(30.0, 20.0), Align2::LEFT_TOP, date, font(14.0), DIM);
+                p.galley(b.min + vec2(30.0, 44.0), g_body, TEXT);
+                if let (0, Some(t)) = (k, &img) {
+                    let ir = Rect::from_min_size(pos2(b.left() + 30.0, b.top() + h - 22.0 - img_h + 10.0), vec2(w - 30.0, img_h - 14.0));
+                    theme::cover(p, ir, t, Color32::WHITE);
+                }
             }
         });
     }
+
+    fn story(&mut self) {
+        if self.demo.is_some() {
+            self.message = Some(("Demo mode: story mode is not started.".into(), CYAN));
+            return;
+        }
+        if self.start(Mode::Story) {
+            self.message = Some(("starting the game in story mode (F7 joins or hosts)".into(), GREEN));
+        }
+    }
+}
+
+/// 14000 as "14,000".
+fn fmt_count(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Saves and Settings: the pack, updates and the game.
+impl App {
 
     fn pack_card(&mut self, ui: &mut egui::Ui) {
         theme::section(ui, "Your pack");
@@ -1809,7 +2355,7 @@ impl App {
                 ui.label(RichText::new("Running").color(GREEN).font(bold_font(15.0)));
             });
             if let Some(l) = g.output.last() {
-                ui.label(RichText::new(l.clone()).color(DIM).size(12.0));
+                ui.label(RichText::new(self.scrub(l)).color(DIM).size(12.0));
             }
         } else if let Some(o) = &self.outcome {
             ui.label(RichText::new(o.summary()).color(if o.ok() { GREEN } else { RED }));
@@ -1835,7 +2381,7 @@ impl App {
             };
             egui::ScrollArea::vertical().id_salt("output").max_height(220.0).stick_to_bottom(true).show(ui, |ui| {
                 for l in lines {
-                    ui.small(RichText::new(l).monospace());
+                    ui.small(RichText::new(self.scrub(&l)).monospace());
                 }
             });
         }
@@ -1897,30 +2443,68 @@ impl App {
         }
     }
 
-    fn saves_page(&mut self, ui: &mut egui::Ui) {
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            ui.add_space(18.0);
-            ui.set_max_width(760.0);
+    /// A page of cards (Saves, Settings) in a column under the top bar.
+    fn column_page(&mut self, ui: &mut egui::Ui, full: Rect, title: &str, add: impl FnOnce(&mut Self, &mut egui::Ui)) {
+        let w = full.width().min(980.0);
+        let col = Rect::from_min_max(pos2(full.center().x - w / 2.0, full.top() + TOP_H + 4.0), pos2(full.center().x + w / 2.0, full.bottom() - 30.0));
+        ui.painter().text(col.min, Align2::LEFT_TOP, title, font(28.0), TEXT);
+        let body = Rect::from_min_max(col.min + vec2(0.0, 52.0), col.max);
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body));
+        egui::ScrollArea::vertical().id_salt(title).auto_shrink([false, false]).max_height(body.height()).show(&mut child, |ui| {
+            ui.set_width(body.width() - 14.0);
+            add(self, ui);
+            ui.add_space(20.0);
+        });
+    }
+
+    fn saves_page(&mut self, ui: &mut egui::Ui, full: Rect) {
+        self.column_page(ui, full, "Saves", |app, ui| {
             theme::card(ui, |ui| {
                 ui.set_width(ui.available_width());
-                self.saves_ui(ui);
+                app.saves_ui(ui);
             });
         });
     }
 
-    fn settings_page(&mut self, ui: &mut egui::Ui) {
+    fn settings_page(&mut self, ui: &mut egui::Ui, full: Rect) {
         let mut changed = false;
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            ui.add_space(18.0);
-            ui.set_max_width(820.0);
+        self.column_page(ui, full, "Settings", |app, ui| {
             let field_w = 420.0;
+            theme::card(ui, |ui| {
+                ui.set_width(ui.available_width());
+                theme::section(ui, "Streamer mode");
+                ui.add_space(6.0);
+                changed |= ui.checkbox(&mut app.settings.streamer, RichText::new("Streamer mode: hide every IP address, address code and room code").size(15.0)).changed();
+                ui.label(
+                    RichText::new("Server pages, history, Direct connect and the search box show \"hidden\" instead, and what you type there is masked. The game's F7 menu has its own switch (streamer_mode in vimp.ini).")
+                        .color(DIM)
+                        .size(12.5),
+                );
+            });
+            ui.add_space(12.0);
+            ui.horizontal_top(|ui| {
+                let w = (ui.available_width() - 12.0) / 2.0;
+                ui.allocate_ui_with_layout(vec2(w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    theme::card(ui, |ui| {
+                        ui.set_width(w - 32.0);
+                        app.pack_card(ui);
+                    });
+                });
+                ui.allocate_ui_with_layout(vec2(w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    theme::card(ui, |ui| {
+                        ui.set_width(w - 32.0);
+                        app.game_card(ui);
+                    });
+                });
+            });
+            ui.add_space(12.0);
             theme::card(ui, |ui| {
                 ui.set_width(ui.available_width());
                 theme::section(ui, "Player");
                 ui.add_space(6.0);
                 egui::Grid::new("s-player").num_columns(2).spacing([24.0, 10.0]).min_col_width(150.0).show(ui, |ui| {
                     ui.label("Your name");
-                    changed |= ui.add(egui::TextEdit::singleline(&mut self.settings.name).desired_width(240.0)).changed();
+                    changed |= ui.add(egui::TextEdit::singleline(&mut app.settings.name).desired_width(240.0)).changed();
                     ui.end_row();
                 });
             });
@@ -1932,30 +2516,30 @@ impl App {
                 egui::Grid::new("s-game").num_columns(2).spacing([24.0, 10.0]).min_col_width(150.0).show(ui, |ui| {
                     ui.label("Pack folder");
                     ui.vertical(|ui| {
-                        changed |= ui.add(egui::TextEdit::singleline(&mut self.settings.pack_dir).hint_text(self.exe_dir.display().to_string()).desired_width(field_w)).changed();
+                        changed |= ui.add(egui::TextEdit::singleline(&mut app.settings.pack_dir).hint_text(app.exe_dir.display().to_string()).desired_width(field_w)).changed();
                         ui.label(RichText::new("The folder with play.bat and play.ps1. Empty: the launcher's own folder.").color(FAINT).size(12.0));
                     });
                     ui.end_row();
                     ui.label("Game folder");
                     ui.vertical(|ui| {
-                        let hint = if self.pack.game_dir.as_os_str().is_empty() { "the folder with game_scarlett_master.exe".to_string() } else { self.pack.game_dir.display().to_string() };
-                        changed |= ui.add(egui::TextEdit::singleline(&mut self.settings.game_dir).hint_text(hint).desired_width(field_w)).changed();
+                        let hint = if app.pack.game_dir.as_os_str().is_empty() { "the folder with game_scarlett_master.exe".to_string() } else { app.pack.game_dir.display().to_string() };
+                        changed |= ui.add(egui::TextEdit::singleline(&mut app.settings.game_dir).hint_text(hint).desired_width(field_w)).changed();
                         ui.label(RichText::new("Empty: the folder play.bat remembered (game-dir.txt).").color(FAINT).size(12.0));
                     });
                     ui.end_row();
                     ui.label("Console profile");
-                    let before = self.settings.console;
-                    egui::ComboBox::from_id_salt("console").selected_text(self.settings.console.arg()).show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.settings.console, Console::SeriesX, "series-x (default)");
-                        ui.selectable_value(&mut self.settings.console, Console::SeriesS, "series-s (1080p, lighter)");
+                    let before = app.settings.console;
+                    egui::ComboBox::from_id_salt("console").selected_text(app.settings.console.arg()).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut app.settings.console, Console::SeriesX, "series-x (default)");
+                        ui.selectable_value(&mut app.settings.console, Console::SeriesS, "series-s (1080p, lighter)");
                     });
-                    changed |= before != self.settings.console;
+                    changed |= before != app.settings.console;
                     ui.end_row();
                     ui.label("Keep RAM (GB)");
-                    changed |= ui.add(egui::DragValue::new(&mut self.settings.keep_ram_gb).range(0..=KEEP_RAM_MAX)).on_hover_text("0: no RAM floor (PCs with 16 GB)").changed();
+                    changed |= ui.add(egui::DragValue::new(&mut app.settings.keep_ram_gb).range(0..=KEEP_RAM_MAX)).on_hover_text("0: no RAM floor (PCs with 16 GB)").changed();
                     ui.end_row();
                     ui.label("Shared world");
-                    changed |= ui.checkbox(&mut self.settings.run_world, "this PC runs the shared peds and traffic (-RunWorld)").changed();
+                    changed |= ui.checkbox(&mut app.settings.run_world, "this PC runs the shared peds and traffic (-RunWorld)").changed();
                     ui.end_row();
                 });
             });
@@ -1964,29 +2548,36 @@ impl App {
                 ui.set_width(ui.available_width());
                 theme::section(ui, "Network");
                 ui.add_space(6.0);
+                let streamer = app.settings.streamer;
                 egui::Grid::new("s-net").num_columns(2).spacing([24.0, 10.0]).min_col_width(150.0).show(ui, |ui| {
                     ui.label("Host port (UDP)");
-                    changed |= ui.add(egui::DragValue::new(&mut self.settings.port).range(1024..=65535)).changed();
+                    changed |= ui.add(egui::DragValue::new(&mut app.settings.port).range(1024..=65535)).changed();
                     ui.end_row();
                     ui.label("Rendezvous service");
                     ui.vertical(|ui| {
-                        let hint = if self.pack.ini_rendezvous.is_empty() { "host:port, for room codes and the internet list".to_string() } else { self.pack.ini_rendezvous.clone() };
-                        changed |= ui.add(egui::TextEdit::singleline(&mut self.settings.rendezvous).hint_text(hint).desired_width(300.0)).changed();
+                        let hint = if streamer && !app.pack.ini_rendezvous.is_empty() {
+                            "hidden (streamer mode)".to_string()
+                        } else if app.pack.ini_rendezvous.is_empty() {
+                            "host:port, for room codes and the internet list".to_string()
+                        } else {
+                            app.pack.ini_rendezvous.clone()
+                        };
+                        changed |= ui.add(egui::TextEdit::singleline(&mut app.settings.rendezvous).hint_text(hint).password(streamer).desired_width(300.0)).changed();
                         ui.label(RichText::new("Empty: the pack's vimp.ini's. Room codes, hole punching and the internet list come from it.").color(FAINT).size(12.0));
                     });
                     ui.end_row();
                     ui.label("Internet list");
-                    changed |= ui.checkbox(&mut self.settings.show_public, "show the rendezvous service's public server list").changed();
+                    changed |= ui.checkbox(&mut app.settings.show_public, "show the rendezvous service's public server list").changed();
                     ui.end_row();
                     ui.label("");
-                    changed |= ui.checkbox(&mut self.settings.list_my_server, "when I host, put my server on that list (anyone can see its name and address)").changed();
+                    changed |= ui.checkbox(&mut app.settings.list_my_server, "when I host, put my server on that list (anyone can see its name and address)").changed();
                     ui.end_row();
                 });
             });
             ui.add_space(12.0);
-            changed |= self.host_settings(ui);
+            changed |= app.host_settings(ui);
             ui.add_space(10.0);
-            ui.label(RichText::new(if self.demo.is_some() { "Demo mode: settings are not saved.".to_string() } else { format!("Saved in {}", self.ini_path.display()) }).color(FAINT).size(12.0));
+            ui.label(RichText::new(if app.demo.is_some() { "Demo mode: settings are not saved.".to_string() } else { format!("Saved in {}", app.ini_path.display()) }).color(FAINT).size(12.0));
         });
         if changed {
             self.changed();
@@ -2054,8 +2645,8 @@ impl App {
                 public: self.settings.list_my_server,
                 ..Default::default()
             };
-            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
-            paint_row(ui, r, &preview, false, false, false, self.ours());
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_PITCH), Sense::hover());
+            paint_row(ui, r.shrink2(vec2(0.0, 1.0)), &preview, false, self.settings.streamer, self.ours());
             if !self.settings.list_my_server {
                 ui.label(RichText::new("Not on the internet list: turn on \"when I host, put my server on that list\" above. LAN players see it anyway.").color(FAINT).size(12.0));
             }
@@ -2325,16 +2916,17 @@ fn same_place(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// `--shot`: once the window has settled, save a frame as PNG and close.
+/// `--shot`: once the window has settled (the background is in), save a frame as PNG and close.
 impl App {
     fn take_shot(&mut self, ctx: &egui::Context) {
         let Some(s) = &mut self.shot else { return };
-        if s.done.load(std::sync::atomic::Ordering::Acquire) {
+        if s.done.load(std::sync::atomic::Ordering::Acquire) || self.started.elapsed() > Duration::from_secs(20) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
         ctx.request_repaint_after(Duration::from_millis(50));
-        if s.asked || self.started.elapsed() < Duration::from_millis(1500) {
+        s.frames += 1;
+        if s.asked || self.bg.is_none() || s.frames < 6 || self.started.elapsed() < Duration::from_millis(900) {
             return;
         }
         s.asked = true;
@@ -2355,28 +2947,34 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         if !self.styled {
             theme::apply(&ctx);
+            self.bg = theme::texture(&ctx, "vi-bg", BG_PNG);
+            self.news_img = theme::texture(&ctx, "vi-news", NEWS_PNG);
             self.styled = true;
         }
+        self.fit_zoom(&ctx);
         self.tick();
         self.track_connect();
-        egui::Panel::left("rail").exact_size(RAIL_W).resizable(false).show_separator_line(false).frame(egui::Frame::new().fill(theme::RAIL)).show(ui, |ui| self.rail(ui));
-        egui::Panel::top("top").exact_size(68.0).resizable(false).show_separator_line(false).frame(egui::Frame::new().fill(theme::BG)).show(ui, |ui| self.top_bar(ui));
-        egui::Panel::bottom("status").exact_size(30.0).resizable(false).show_separator_line(false).frame(egui::Frame::new().fill(theme::RAIL)).show(ui, |ui| self.status_bar(ui));
-        if self.page.lists() {
-            let w = (ui.available_width() * 0.3).clamp(320.0, DETAIL_W);
-            egui::Panel::right("detail")
-                .exact_size(w)
-                .resizable(false)
-                .show_separator_line(false)
-                .frame(egui::Frame::new().fill(PANEL))
-                .show(ui, |ui| self.detail(ui));
-        }
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::symmetric(24, 0))).show(ui, |ui| match self.page {
-            Page::Home => self.home(ui),
-            Page::Saves => self.saves_page(ui),
-            Page::Settings => self.settings_page(ui),
-            _ => self.list_page(ui),
+        let full = ctx.content_rect();
+        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+            self.paint_background(ui.painter(), full);
+            self.top_bar(ui, full);
+            match self.page {
+                Page::Home => self.home(ui, full),
+                Page::Saves => self.saves_page(ui, full),
+                Page::Settings => self.settings_page(ui, full),
+                Page::Detail => self.detail_page(ui, full),
+                _ => self.list_page(ui, full),
+            }
+            let ver = format!("vimp {}{}", env!("CARGO_PKG_VERSION"), self.installed.as_ref().map(|v| format!(" \u{00b7} pack {v}")).unwrap_or_default());
+            ui.painter().text(full.right_bottom() - vec2(10.0, 8.0), Align2::RIGHT_BOTTOM, ver, font(14.0), ACCENT_TEXT.gamma_multiply(0.85));
+            if self.game.is_some() {
+                ui.painter().text(full.left_bottom() + vec2(18.0, -8.0), Align2::LEFT_BOTTOM, "\u{25cf} Game running", font(14.0), GREEN);
+            }
+            self.toast(ui, full);
         });
+        self.filter_menu(&ctx, full);
+        self.sort_menu(&ctx, full);
+        self.direct_modal(&ctx);
         self.connect_overlay(&ctx);
         if let Some(from) = self.restart_from.take() {
             // The launcher was replaced: start the new one (same path) and close this one.
@@ -2391,7 +2989,7 @@ impl eframe::App for App {
         }
         self.import_window(&ctx);
         self.take_shot(&ctx);
-        let busy = self.game.is_some() || self.browser.waiting() || self.pending.is_some() || self.upd.busy() || self.saves.rx.is_some() || self.connect.is_some();
+        let busy = self.game.is_some() || self.browser.waiting() || self.pending.is_some() || self.upd.busy() || self.saves.rx.is_some() || self.connect.is_some() || self.toast.as_ref().is_some_and(|(_, t)| t.elapsed() < Duration::from_secs(10));
         ctx.request_repaint_after(if busy { Duration::from_millis(50) } else { Duration::from_millis(500) });
         if ui.input(|i| i.viewport().close_requested()) && self.dirty.is_some() {
             self.save_now();
@@ -2401,13 +2999,13 @@ impl eframe::App for App {
 
 fn main() -> eframe::Result {
     let a = args();
-    let size = a.size.unwrap_or([1320.0, 820.0]);
-    let mut viewport = egui::ViewportBuilder::default().with_title("vimp").with_inner_size(size).with_min_inner_size([1040.0, 600.0]);
-    if a.shot.is_some() {
-        // A screenshot run does not take the focus from whatever has it.
-        viewport = viewport.with_active(false);
-    }
-    if let Some(p) = a.pos {
+    let shot = a.shot.is_some();
+    let size = a.size.unwrap_or(if shot { [1920.0, 1080.0] } else { [1600.0, 900.0] });
+    let mut viewport = egui::ViewportBuilder::default().with_title("vimp").with_inner_size(size).with_min_inner_size([1100.0, 660.0]);
+    if shot {
+        // A screenshot run is drawn off every screen, takes no focus and has no taskbar button.
+        viewport = viewport.with_active(false).with_taskbar(false).with_position(a.pos.unwrap_or([-5000.0, -5000.0]));
+    } else if let Some(p) = a.pos {
         viewport = viewport.with_position(p);
     }
     let options = eframe::NativeOptions { viewport, ..Default::default() };

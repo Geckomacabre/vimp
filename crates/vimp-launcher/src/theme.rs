@@ -1,6 +1,7 @@
-//! The launcher's look: a dark charcoal theme with Vice pink and cyan, the drawn logo and icons,
-//! and the small widgets the window is built from (chips, buttons, cards, ping bars, tiles).
-//! Everything is drawn here: no image or font files are shipped.
+//! The launcher's look: translucent dark panels over a darkened GTA VI scene, Vice pink as the
+//! accent, the drawn logo and icons, and the small widgets the window is built from (chips,
+//! buttons, cards, ping bars, tiles). The only images are the background scene and the news
+//! picture (assets/, from the game's loading screens); no font files are shipped.
 
 use std::sync::Arc;
 
@@ -31,6 +32,28 @@ pub const VIOLET: Color32 = rgb(0x8b, 0x4d, 0xff);
 pub const GREEN: Color32 = rgb(0x4c, 0xd9, 0x7b);
 pub const AMBER: Color32 = rgb(0xf5, 0xb8, 0x3d);
 pub const RED: Color32 = rgb(0xff, 0x5a, 0x5f);
+
+/// A flat dark panel over the background photo, `a` its opacity.
+pub fn glass(a: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(20, 19, 29, a)
+}
+
+/// A lighter panel (buttons, rows under the pointer).
+pub fn glass_hi(a: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(52, 50, 66, a)
+}
+
+/// A list row over the photo (a touch of the accent in it), and under the pointer.
+pub fn row_fill(hover: bool) -> Color32 {
+    if hover { Color32::from_rgba_unmultiplied(66, 44, 72, 225) } else { Color32::from_rgba_unmultiplied(40, 26, 46, 200) }
+}
+
+/// The accent buttons' fill (Connect, Filter).
+pub const ACCENT: Color32 = rgb(0xd4, 0x17, 0x68);
+/// Text in the accent (server names, Play).
+pub const ACCENT_TEXT: Color32 = rgb(0xf2, 0x4e, 0x96);
+/// A selected row in a menu (the Filter menu's tags).
+pub const PICKED: Color32 = rgb(0x1f, 0x7a, 0x5a);
 
 /// The semibold family (Segoe UI Semibold when Windows has it).
 pub fn bold() -> FontFamily {
@@ -207,6 +230,15 @@ pub enum Icon {
     Play,
     Host,
     Link,
+    List,
+    Heart,
+    HeartFilled,
+    Back,
+    Filter,
+    Sort,
+    Trash,
+    News,
+    Story,
 }
 
 /// Draws `icon` in `r` (square) with strokes of `c`.
@@ -322,6 +354,71 @@ pub fn icon(p: &egui::Painter, r: Rect, icon: Icon, c: Color32) {
             p.line_segment([at(0.18, 0.5), at(0.78, 0.5)], st);
             p.add(Shape::line(vec![at(0.56, 0.28), at(0.8, 0.5), at(0.56, 0.72)], st));
         }
+        Icon::List => {
+            for y in [0.24, 0.5, 0.76] {
+                p.line_segment([at(0.14, y), at(0.86, y)], st);
+            }
+        }
+        Icon::Heart | Icon::HeartFilled => heart(p, r.center(), s * 0.42, icon == Icon::HeartFilled, c, w),
+        Icon::Back => {
+            p.line_segment([at(0.16, 0.5), at(0.84, 0.5)], st);
+            p.add(Shape::line(vec![at(0.42, 0.22), at(0.16, 0.5), at(0.42, 0.78)], st));
+        }
+        Icon::Filter => {
+            p.add(Shape::closed_line(vec![at(0.14, 0.18), at(0.86, 0.18), at(0.58, 0.52), at(0.58, 0.84), at(0.42, 0.74), at(0.42, 0.52)], st));
+        }
+        Icon::Sort => {
+            for (i, x) in [0.3f32, 0.5, 0.7].into_iter().enumerate() {
+                let len = 0.3 + 0.2 * i as f32;
+                p.line_segment([at(0.16, x), at(0.16 + len, x)], st);
+            }
+            p.line_segment([at(0.8, 0.16), at(0.8, 0.84)], st);
+            p.add(Shape::line(vec![at(0.68, 0.7), at(0.8, 0.84), at(0.92, 0.7)], st));
+        }
+        Icon::Trash => {
+            p.line_segment([at(0.16, 0.24), at(0.84, 0.24)], st);
+            p.add(Shape::line(vec![at(0.38, 0.24), at(0.4, 0.12), at(0.6, 0.12), at(0.62, 0.24)], st));
+            p.add(Shape::line(vec![at(0.24, 0.3), at(0.3, 0.88), at(0.7, 0.88), at(0.76, 0.3)], st));
+        }
+        Icon::News => {
+            p.add(Shape::closed_line(vec![at(0.14, 0.4), at(0.4, 0.4), at(0.8, 0.16), at(0.8, 0.84), at(0.4, 0.6), at(0.14, 0.6)], st));
+            p.line_segment([at(0.3, 0.6), at(0.36, 0.86)], st);
+        }
+        Icon::Story => {
+            p.circle_stroke(at(0.5, 0.5), s * 0.38, st);
+            p.add(Shape::convex_polygon(vec![at(0.42, 0.32), at(0.7, 0.5), at(0.42, 0.68)], c, Stroke::NONE));
+        }
+    }
+}
+
+/// A heart, outlined or filled.
+pub fn heart(p: &egui::Painter, c: Pos2, r: f32, filled: bool, col: Color32, w: f32) {
+    let pts: Vec<Pos2> = (0..48)
+        .map(|i| {
+            let t = i as f32 / 48.0 * std::f32::consts::TAU;
+            let x = 16.0 * t.sin().powi(3);
+            let y = 13.0 * t.cos() - 5.0 * (2.0 * t).cos() - 2.0 * (3.0 * t).cos() - (4.0 * t).cos();
+            c + vec2(x, -y - 2.0) * (r / 17.0)
+        })
+        .collect();
+    if filled {
+        let mut m = Mesh::default();
+        m.colored_vertex(c + vec2(0.0, r * 0.1), col);
+        for q in &pts {
+            m.colored_vertex(*q, col);
+        }
+        let n = pts.len() as u32;
+        for i in 0..n {
+            m.add_triangle(0, 1 + i, 1 + (i + 1) % n);
+        }
+        p.add(Shape::mesh(m));
+    } else {
+        // Two open halves: a closed line would put miter spikes at the two sharp points.
+        let st = Stroke::new(w, col);
+        p.add(Shape::line(pts[..=24].to_vec(), st));
+        let mut right: Vec<Pos2> = pts[24..].to_vec();
+        right.push(pts[0]);
+        p.add(Shape::line(right, st));
     }
 }
 
@@ -458,7 +555,7 @@ pub fn tag_pill(p: &egui::Painter, left_center: Pos2, text: &str, size: f32) -> 
 
 /// A rounded card.
 pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
-    egui::Frame::new().fill(CARD).corner_radius(CornerRadius::same(10)).inner_margin(egui::Margin::same(16)).show(ui, add).inner
+    egui::Frame::new().fill(glass(215)).corner_radius(CornerRadius::same(3)).inner_margin(egui::Margin::same(16)).show(ui, add).inner
 }
 
 /// A small dim heading in capitals.
@@ -552,4 +649,55 @@ pub fn progress(p: &egui::Painter, r: Rect, f: f32) {
         let fill = Rect::from_min_size(r.min, vec2(w, r.height()));
         rounded_gradient(p, fill, r.height() / 2.0, PINK, CYAN);
     }
+}
+
+/// A flat button over the photo: `fill` (else the light glass), an optional icon and a label.
+pub fn flat_button(ui: &mut Ui, r: Rect, id: impl std::hash::Hash + std::fmt::Debug, ic: Option<Icon>, text: &str, fill: Option<Color32>, size: f32, enabled: bool) -> Response {
+    let resp = ui.interact(r, ui.scope_id().with(id), if enabled { Sense::click() } else { Sense::hover() });
+    let p = ui.painter();
+    let hover = enabled && resp.hovered();
+    let base = fill.unwrap_or_else(|| glass_hi(205));
+    let col = if !enabled { glass_hi(120) } else if hover { mix(base, Color32::WHITE, 0.1) } else { base };
+    p.rect_filled(r, CornerRadius::same(3), col);
+    let fg = if enabled { TEXT } else { FAINT };
+    let g = p.layout_no_wrap(text.to_string(), font(size), fg);
+    let iw = if ic.is_some() { size + 10.0 } else { 0.0 };
+    let x0 = r.center().x - (g.size().x + iw) / 2.0;
+    if let Some(i) = ic {
+        icon(p, Rect::from_center_size(pos2(x0 + size / 2.0, r.center().y), Vec2::splat(size)), i, fg);
+    }
+    p.galley(pos2(x0 + iw, r.center().y - g.size().y / 2.0), g, fg);
+    if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp }
+}
+
+/// A small dark chip (a tag, a resource, a player); returns its width.
+pub fn chip_box(p: &egui::Painter, left_center: Pos2, text: &str, size: f32, col: Color32) -> f32 {
+    let g = p.layout_no_wrap(text.to_string(), font(size), col);
+    let pad = vec2(8.0, 3.0);
+    let r = Rect::from_min_size(left_center - vec2(0.0, g.size().y / 2.0 + pad.y), g.size() + pad * 2.0);
+    p.rect_filled(r, CornerRadius::same(2), Color32::from_white_alpha(16));
+    p.galley(r.min + pad, g, col);
+    r.width()
+}
+
+/// How wide [`chip_box`] draws `text`.
+pub fn chip_width(p: &egui::Painter, text: &str, size: f32) -> f32 {
+    p.layout_no_wrap(text.to_string(), font(size), TEXT).size().x + 16.0
+}
+
+/// A PNG embedded in the launcher, as a texture.
+pub fn texture(ctx: &egui::Context, name: &str, png: &[u8]) -> Option<egui::TextureHandle> {
+    let img = image::load_from_memory_with_format(png, image::ImageFormat::Png).ok()?.to_rgba8();
+    let size = [img.width() as usize, img.height() as usize];
+    Some(ctx.load_texture(name, egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()), egui::TextureOptions::LINEAR))
+}
+
+/// `tex` drawn to cover `r` (cropped, not stretched), tinted.
+pub fn cover(p: &egui::Painter, r: Rect, tex: &egui::TextureHandle, tint: Color32) {
+    let [w, h] = tex.resolution();
+    let (iw, ih) = (w as f32, h as f32);
+    let scale = (r.width() / iw).max(r.height() / ih);
+    let (sw, sh) = (r.width() / (iw * scale), r.height() / (ih * scale));
+    let uv = Rect::from_min_max(pos2((1.0 - sw) / 2.0, (1.0 - sh) / 2.0), pos2((1.0 + sw) / 2.0, (1.0 + sh) / 2.0));
+    p.image(tex.id(), r, uv, tint);
 }

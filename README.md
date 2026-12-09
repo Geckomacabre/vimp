@@ -196,13 +196,21 @@ Two larp instances on one PC also work: start one with `VIMP_HOST=1`, the other 
 `vimp-launcher.exe` sits in the pack folder beside `play.bat`. It keeps its settings,
 favourites and recent servers in `vimp-launcher.ini`; passwords are not saved.
 
-- **Servers:** a server browser with a left rail (Home, Servers, Favourites, History, Saves,
-  Settings), search, and filters (hide full, hide empty, hide locked, same protocol only) with a
-  sort by players, ping or name. Servers come from the internet list (a rendezvous service's
-  public list), the LAN (a status broadcast on UDP 30120-30123), favourites, history and direct
-  connect (`ip:port`, an address code or a room code). Each row shows the name (with `^0`-`^9`
-  colours), tags, players, ping, lock and favourite star; the panel beside it the description,
-  players, mods and build. Another protocol can't be joined.
+- **Home:** over a darkened GTA VI scene: Play (the server list), the last server joined, Favourites,
+  History and Direct connect, the top servers (a big card and a strip to pick one), a featured
+  server, Host a server, Story mode (the game without joining or hosting), Saves, Settings and a
+  news column (the newest release's notes).
+- **Servers:** a dense list (name, description, tags, players) with Favourites and History tabs,
+  featured servers beside it, a search box (type `>` and an address or code, then Enter, to
+  connect) and a Filter menu: hide empty, full or locked servers, same protocol only, all /
+  internet / LAN, and the tags with how many servers have each (click to filter); a sort by
+  players, ping or name. Servers come from the internet list (a rendezvous service's public list),
+  the LAN (a status broadcast on UDP 30120-30123), favourites, history and direct connect
+  (`ip:port`, an address code or a room code). Names keep their `^0`-`^9` colours. A server's page
+  has Connect, its join code, its details, resources and players. Another protocol can't be
+  joined.
+- **Streamer mode** (Settings): no IP address, address code or room code is shown anywhere in the
+  launcher ("hidden" instead, typed addresses masked).
 - **Connect / Host** checks the pack, then starts `play.ps1` with the launcher's settings; a
   connecting screen follows the steps (server, pack, game start, join) and can be cancelled while
   the server is asked.
@@ -218,7 +226,8 @@ favourites and recent servers in `vimp-launcher.ini`; passwords are not saved.
   `banner`, `players`, `mods`) as far as they fit. An answer is never larger than its question,
   so older launchers (240 bytes) get the short answer and older servers still answer.
 - `vimp-launcher.exe --demo` shows invented servers (no pack needed; nothing is started, asked
-  or saved).
+  or saved); `--shot <file.png>` draws the demo off-screen, saves it and closes (`--page`,
+  `--select`, `--filter`, `--streamer`, `--connect <step>` pick what is shown).
 
 #### Pack updates
 
