@@ -1132,7 +1132,7 @@ fn vehicle_details_reach_replicas_and_late_joiners() {
 fn old_protocol_is_refused_clearly() {
     use vimp_net::{Channel, Event};
     use vimp_proto::{ClientMsg, PROTOCOL_VERSION, ServerMsg};
-    assert_eq!(PROTOCOL_VERSION, 11);
+    assert_eq!(PROTOCOL_VERSION, 12);
     let mut rig = Rig::new(Box::new(OneResource { data: Vec::new(), lie: false }), ServerConfig::default());
     let mut old = vimp_net::Host::client("127.0.0.1:0".parse().unwrap()).unwrap();
     let conn = old.connect(rig.server.local_addr(), Instant::now());
@@ -1158,7 +1158,7 @@ fn old_protocol_is_refused_clearly() {
     }
     assert!(said, "connected");
     match answers.first() {
-        Some(Ok(ServerMsg::Reject { reason })) => assert!(reason.contains("protocol 8") && reason.contains("(11)"), "{reason}"),
+        Some(Ok(ServerMsg::Reject { reason })) => assert!(reason.contains("protocol 8") && reason.contains("(12)"), "{reason}"),
         other => panic!("expected a Reject, got {other:?}"),
     }
     assert!(rig.server.take_log().iter().all(|l| !l.contains("joined: Old")));

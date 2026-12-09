@@ -55,6 +55,8 @@ pub enum VehicleOp {
     PetrolHealth(f32),
     /// GTA VI: wear `recipe` in look `category` (0: nothing there).
     Look { category: u32, recipe: u32 },
+    /// GTA VI: exactly these items fitted (sorted): the missing ones added, the others taken off.
+    Fitted(Vec<u32>),
 }
 
 /// A health counts as changed past 1% of its size (at least 0.01): the owner's car losing a
@@ -102,6 +104,9 @@ fn full_ops(d: &VehicleDetail) -> Vec<VehicleOp> {
     }
     if d.carries(detail::LOOKS) {
         ops.extend(d.looks.iter().map(|&(category, recipe)| VehicleOp::Look { category, recipe }));
+    }
+    if d.carries(detail::FITTED) {
+        ops.push(VehicleOp::Fitted(d.fitted.clone()));
     }
     ops
 }
@@ -175,6 +180,9 @@ pub fn detail_ops(last: Option<&VehicleDetail>, new: &VehicleDetail) -> (Vec<Veh
             }
             merged.looks.sort_by_key(|l| l.0);
         }
+    }
+    if new.carries(detail::FITTED) && (!had(detail::FITTED) || last.fitted != new.fitted) {
+        ops.push(VehicleOp::Fitted(new.fitted.clone()));
     }
     // Healths: applied (and remembered) only when they moved enough.
     for (bit, before, now, op, slot) in [
@@ -473,6 +481,23 @@ mod tests {
         v.set_detail(looks(&[(2, 0)]));
         assert_eq!(v.take_ops(0, 0), vec![]);
         v.set_detail(looks(&[(1, 11), (2, 0)]));
+        assert_eq!(v.take_ops(0, 0), vec![]);
+    }
+
+    #[test]
+    fn fitted_items_go_as_one_list_when_they_change() {
+        let mut v = RemoteVehicle::default();
+        let fitted = |l: &[u32]| VehicleDetail { has: detail::FITTED, fitted: l.to_vec(), ..Default::default() };
+        v.set_detail(fitted(&[1, 2, 3]));
+        assert_eq!(v.take_ops(0, 0), vec![Fitted(vec![1, 2, 3])], "all, on a new replica");
+        v.set_detail(fitted(&[1, 2, 3]));
+        assert_eq!(v.take_ops(0, 0), vec![]);
+        v.set_detail(fitted(&[1, 4]));
+        assert_eq!(v.take_ops(0, 0), vec![Fitted(vec![1, 4])]);
+        // A sample without the list (unreadable this time) leaves the car as it is.
+        v.set_detail(VehicleDetail { has: detail::LOCK, lock: 1, ..Default::default() });
+        assert_eq!(v.take_ops(0, 0), vec![Lock(1)]);
+        v.set_detail(fitted(&[1, 4]));
         assert_eq!(v.take_ops(0, 0), vec![]);
     }
 }

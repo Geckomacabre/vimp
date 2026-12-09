@@ -70,3 +70,31 @@ references parsed and capped; a bag waits while the copy is being dressed and go
 "bags: a player's bag put on their copy (ok, …)", and on their screen the bag on your back with the
 clothes still on. Drop it: the copy loses it with the next look. If a copy shows bare with only the
 bag, set `bag_sync = 0` and report it (the keep-clothes flag did not hold).
+
+## 3. Car looks as fitted items (their A114, 0.0.63)
+
+**Their finding** (README "Achievements log" and "Grey areas", "Car looks" row; code in
+[dedicated.rs](https://github.com/DerpyLeader/ReVIved-MP/blob/main/client/src/game/dedicated.rs),
+the vehicle look reader and applier; background in
+[a86-vehicle-paint.md](https://github.com/DerpyLeader/ReVIved-MP/blob/main/docs/findings/a86-vehicle-paint.md)):
+GTA VI has no paint value. A car's look is its list of fitted items, 130-160 per car, paint among
+them, kept on the car's appearance component (the title's lookup by object id at 0x4E68150; count
+at +0x304, item pointers at +0x308, each item's hash at +0x20). Copying the whole list with the
+add (0xF8D9720AB9633C40) and remove (0xBAF45734DD937C4E) natives made 52 of 52 copies identical.
+The natives only queue the change; the car's component applies it a moment later.
+
+**vimp** (`crates/vimp-asi/src/carlook.rs`):
+- owners read their car's whole list (every 3 s per car) and send it as a new `VehicleDetail`
+  field (`fitted`, up to 256 hashes; protocol 11 -> **12**); when the list cannot be read, the old
+  per-category recipes go instead;
+- a replica gets the difference: what it lacks added, what the owner's car lacks taken off, at
+  most 40 calls a tick; read back 2 s later and worked on again while a pass helps (4 passes at
+  most); one log line per car says how it ended.
+
+**Tests:** `carlook::tests` (the list read from memory and its diff; a replica fitted in passes; a
+list that never takes stops after one pass), `vehicle::tests::fitted_items_go_as_one_list_when_they_change`,
+the proto round trip, caps and refusals, and the fuzz generator.
+
+**In game:** both players on protocol 12. Get in a car with an unusual paint: the other player's
+`vimp.log` has "car look: a replica has its owner's N fitted items" and the colour matches on their
+screen. "items off after N passes" means some items did not take on that copy.

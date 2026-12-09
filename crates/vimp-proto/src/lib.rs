@@ -23,7 +23,7 @@ pub use msg::{
     WorldState, entity_flags, file_hash, flags, manifest_hash,
 };
 pub use value::Value;
-pub use vehicle::{MAX_LOOKS, MAX_MODS, MAX_PLATE, VehicleDetail, detail, vehicle_flags};
+pub use vehicle::{MAX_FITTED, MAX_LOOKS, MAX_MODS, MAX_PLATE, VehicleDetail, detail, vehicle_flags};
 
 #[cfg(test)]
 mod fuzz {
@@ -114,6 +114,7 @@ mod fuzz {
                 engine_health: self.f(),
                 petrol_health: self.f(),
                 looks: (0..self.below(MAX_LOOKS as u64 + 1)).map(|_| (self.next() as u32, self.next() as u32)).collect(),
+                fitted: (0..self.below(MAX_FITTED as u64 + 1)).map(|_| self.next() as u32).collect(),
             }
             .normalized()
         }

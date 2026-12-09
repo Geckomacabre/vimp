@@ -18,7 +18,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::CString;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use vimp_client::{Game, GameRef, LocalPlayer, LocalVehicle, SpawnStatus, Ticket, VehicleOp};
 use vimp_client::combat;
@@ -285,6 +285,10 @@ pub struct LarpGame {
     pub look_marker: Option<std::path::PathBuf>,
     /// GTA VI car looks (paint, neon, tint, styling) read from owned cars and put on replicas.
     car_looks: CarLooks,
+    /// Fitted item lists: owned cars' as last read (read again after a few seconds), and replicas
+    /// being fitted with their owner's.
+    fitted_read: HashMap<GameRef, (Instant, Option<Vec<u32>>)>,
+    fits: carlook::Fits,
     /// Replicas whose owner holds the horn: when it was last sounded.
     horns: HashMap<GameRef, Instant>,
     /// Weapons given to replica peds (a ped must own a weapon before it can hold it), and the
@@ -408,6 +412,8 @@ impl LarpGame {
             worn_tried: false,
             look_marker: None,
             car_looks: CarLooks::default(),
+            fitted_read: HashMap::new(),
+            fits: carlook::Fits::default(),
             horns: HashMap::new(),
             given: std::collections::HashSet::new(),
             giving: Vec::new(),
@@ -1255,6 +1261,7 @@ impl Game for LarpGame {
     fn local_player(&mut self) -> Option<LocalPlayer> {
         // Once a frame: car look changes made two seconds ago are read back (logged).
         self.car_looks.tick(&mut self.n, Instant::now());
+        self.fits.tick(&mut self.n, &mut carlook::fitted, Instant::now());
         self.sound_horns();
         let ped = self.ped()?;
         let pos = self.coords(ped)?;
@@ -2066,7 +2073,16 @@ impl Game for LarpGame {
                 _ => d.petrol_health = h,
             }
         }
-        if let Some(looks) = self.car_looks.read(&mut self.n, v, Instant::now()) {
+        // The whole fitted list when it can be read (it holds the recipes too), else the recipes.
+        let now = Instant::now();
+        if self.fitted_read.get(&v).is_none_or(|(at, _)| now.duration_since(*at) >= Duration::from_secs(3)) {
+            self.fitted_read.retain(|_, (at, _)| now.duration_since(*at) < Duration::from_secs(30));
+            self.fitted_read.insert(v, (now, carlook::fitted(v)));
+        }
+        if let Some(items) = self.fitted_read.get(&v).and_then(|(_, f)| f.clone()) {
+            d.has |= detail::FITTED;
+            d.fitted = items;
+        } else if let Some(looks) = self.car_looks.read(&mut self.n, v, now) {
             d.has |= detail::LOOKS;
             d.looks = looks;
         }
@@ -2108,6 +2124,9 @@ impl Game for LarpGame {
             }
             VehicleOp::PetrolHealth(h) => {
                 self.n.call("SET_VEHICLE_PETROL_TANK_HEALTH", &[a, b, f2c(h)]);
+            }
+            VehicleOp::Fitted(ref items) => {
+                self.fits.set(v, items.clone(), Instant::now());
             }
             VehicleOp::Look { category, recipe } => {
                 self.car_looks.apply(&mut self.n, v, category, recipe, Instant::now());

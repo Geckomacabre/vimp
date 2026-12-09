@@ -535,6 +535,10 @@ impl Game for StubGame {
                 d.has |= detail::LIVERY;
                 d.livery = *l;
             }
+            VehicleOp::Fitted(items) => {
+                d.has |= detail::FITTED;
+                d.fitted = items.clone();
+            }
             VehicleOp::Look { category, recipe } => {
                 d.has |= detail::LOOKS;
                 d.looks.retain(|l| l.0 != *category);

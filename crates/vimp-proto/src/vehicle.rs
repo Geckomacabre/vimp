@@ -17,6 +17,8 @@ pub const MAX_MODS: usize = 64;
 pub const MAX_PLATE: usize = 16;
 /// Most look categories in one detail.
 pub const MAX_LOOKS: usize = 32;
+/// Most fitted items in one detail (GTA VI cars have 130-160).
+pub const MAX_FITTED: usize = 256;
 
 /// [`crate::EntityState::vehicle_flags`] bits: a vehicle's switches, sent with every update.
 /// [`crate::EntityState::vehicle_known`] has the same bits for those its owner's game could read.
@@ -51,6 +53,8 @@ pub mod detail {
     pub const PETROL_HEALTH: u16 = 256;
     /// GTA VI looks: [`super::VehicleDetail::looks`].
     pub const LOOKS: u16 = 512;
+    /// GTA VI: every item fitted, [`super::VehicleDetail::fitted`].
+    pub const FITTED: u16 = 1024;
 }
 
 /// A vehicle's full state beyond its transform. Fields outside `has` are left at their default.
@@ -83,6 +87,9 @@ pub struct VehicleDetail {
     /// wears in each look category its owner's game could read, 0 for none. A category left out
     /// is not known and is left as it is.
     pub looks: Vec<(u32, u32)>,
+    /// GTA VI: the hashes of every item fitted to the vehicle (paint, parts, styling: its whole
+    /// look), sorted. A receiver fits these and takes off the rest.
+    pub fitted: Vec<u32>,
 }
 
 fn finite(v: f32) -> f32 {
@@ -141,6 +148,13 @@ impl VehicleDetail {
         } else {
             self.looks.clear();
         }
+        if self.carries(detail::FITTED) {
+            self.fitted.sort_unstable();
+            self.fitted.dedup();
+            self.fitted.truncate(MAX_FITTED);
+        } else {
+            self.fitted.clear();
+        }
         self
     }
 
@@ -177,6 +191,9 @@ impl VehicleDetail {
         }
         if newer.carries(detail::LOOKS) {
             m.looks = newer.looks.clone();
+        }
+        if newer.carries(detail::FITTED) {
+            m.fitted = newer.fitted.clone();
         }
         m
     }
@@ -221,6 +238,13 @@ impl VehicleDetail {
             w.var(n as u64);
             for (category, recipe) in self.looks.iter().take(n) {
                 w.var(u64::from(*category)).var(u64::from(*recipe));
+            }
+        }
+        if self.carries(detail::FITTED) {
+            let n = self.fitted.len().min(MAX_FITTED);
+            w.var(n as u64);
+            for item in self.fitted.iter().take(n) {
+                w.var(u64::from(*item));
             }
         }
     }
@@ -281,6 +305,18 @@ impl VehicleDetail {
             }
             d.looks = looks;
         }
+        if d.carries(detail::FITTED) {
+            let n = r.list_len()?;
+            if n > MAX_FITTED {
+                return Err(DecodeError::TooLong(n));
+            }
+            let mut fitted = Vec::with_capacity(n);
+            for _ in 0..n {
+                let v = r.var()?;
+                fitted.push(u32::try_from(v).map_err(|_| DecodeError::BadTag("fitted item", v))?);
+            }
+            d.fitted = fitted;
+        }
         Ok(d.normalized())
     }
 }
@@ -309,7 +345,7 @@ mod tests {
 
     fn full() -> VehicleDetail {
         VehicleDetail {
-            has: 0x3FF,
+            has: 0x7FF,
             colours: [12, 0, 111, 156],
             mods: vec![(0, 2), (11, 3), (48, -1)],
             plate: "VICE 42".into(),
@@ -323,6 +359,7 @@ mod tests {
             engine_health: 0.5,
             petrol_health: 1000.0,
             looks: vec![(0x1234_5678, 0x9ABC_DEF0), (0xFFFF_FFFF, 0)],
+            fitted: vec![3, 0x8599_923F, 0xFFFF_FFFF],
         }
     }
 
@@ -399,5 +436,25 @@ mod tests {
         let mut w = Writer::new();
         w.u8(17).var(1).var(1).var(u64::from(detail::LOOKS)).var(1).var(1 << 40).var(0);
         assert!(ClientMsg::decode(&w.buf).is_err());
+    }
+
+    #[test]
+    fn fitted_items_are_sorted_bounded_and_fit_a_car() {
+        let d = VehicleDetail { has: detail::FITTED, fitted: vec![9, 3, 9, 1], ..Default::default() };
+        let ClientMsg::VehicleDetails(back) = ClientMsg::decode(&ClientMsg::VehicleDetails(vec![(1, d)]).encode()).unwrap() else { panic!() };
+        assert_eq!(back[0].1.fitted, vec![1, 3, 9]);
+        // A car's 160 items go in one detail.
+        let car = VehicleDetail { has: detail::FITTED, fitted: (0..160u32).map(|i| i.wrapping_mul(0x9E37_79B9)).collect(), ..Default::default() };
+        let ClientMsg::VehicleDetails(back) = ClientMsg::decode(&ClientMsg::VehicleDetails(vec![(1, car)]).encode()).unwrap() else { panic!() };
+        assert_eq!(back[0].1.fitted.len(), 160);
+        let mut w = Writer::new();
+        w.u8(17).var(1).var(1).var(u64::from(detail::FITTED)).var(MAX_FITTED as u64 + 1);
+        for i in 0..=MAX_FITTED {
+            w.var(i as u64);
+        }
+        assert!(matches!(ClientMsg::decode(&w.buf), Err(DecodeError::TooLong(_))));
+        let mut w = Writer::new();
+        w.u8(17).var(1).var(1).var(u64::from(detail::FITTED)).var(1).var(1 << 40);
+        assert!(ClientMsg::decode(&w.buf).is_err(), "past 32 bits");
     }
 }

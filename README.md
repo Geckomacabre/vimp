@@ -49,7 +49,8 @@ What was **seen in a real two-player game** is kept apart from what is only writ
 | 📝 | Car damage, lock, doors, windows, tyres, health, looks and switches | In the code, not yet confirmed |
 | 📝 | Entering and leaving cars with the game's animations | In the code, not yet confirmed |
 | 📝 | Riding as a passenger: others' copies sit in the seat they sit in; F7 > Co-op > "Get in a friend's car" (`/board`) puts you in a free seat of the nearest friend's car | In the code, not yet confirmed |
-| ❌ | Car colour indices, mods, plate text, livery, indicators | No way found yet on this build |
+| 📝 | Car paint, parts and styling: a GTA VI car's look is its list of fitted items (130-160), copied whole | New (protocol 12), not yet seen; found by [ReVIved-MP](https://github.com/DerpyLeader/ReVIved-MP) |
+| ❌ | Plate text, indicators | No way found yet on this build |
 | ❌ | Custom streamed assets; HTML NUI | Not possible yet (see NUI-lite) |
 
 <sub>✅ seen working · 🔧 fixed, waiting for a test · 🧪 testing, off by default · 📝 in the code, unconfirmed · ❌ not possible yet</sub>
