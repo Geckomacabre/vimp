@@ -309,6 +309,8 @@ pub struct LarpGame {
     pub aim_pose: bool,
     /// `jack_guard` (on unless 0): [`Game::entering`] answers; off, it never does.
     pub jack_guard: bool,
+    /// Health changes left out on peds without a health part (logged at 1, 2, 4, ...).
+    no_health_part: u64,
     /// Copies holding the aiming task: where they aim and when it was given.
     aims: HashMap<GameRef, ([f32; 3], Instant)>,
     npc_outfit_off: bool,
@@ -447,6 +449,7 @@ impl LarpGame {
             npc_outfits: false,
             aim_pose: false,
             jack_guard: true,
+            no_health_part: 0,
             aims: HashMap::new(),
             npc_outfit_off: false,
             npc_outfit_reads: 0,
@@ -1523,6 +1526,10 @@ impl Game for LarpGame {
     /// as the title's scripts pass it). Up: _TASK_KNOCKED_OUT_SET_DURATION(ped, 0), then
     /// CLEAR_PED_TASKS(ped, 1, 0) and ragdoll off again.
     fn ped_down(&mut self, ped: GameRef, down: bool) {
+        // A far (simplified) ped has no task part, which TASK_KNOCKED_OUT reads unchecked.
+        if pedguard::has(ped, &pedguard::TASKS) == Some(false) {
+            return;
+        }
         if down {
             self.n.call("SET_PED_CAN_RAGDOLL", &[ped[0], ped[1], 1]);
             self.n.call("TASK_KNOCKED_OUT", &[ped[0], ped[1], (-1i64) as u64, 1]);
@@ -1676,6 +1683,15 @@ impl Game for LarpGame {
             self.n.call("EXPLODE_VEHICLE", &[entity[0], entity[1], 1, 0, killer[0], killer[1]]);
             return;
         }
+        // A far (simplified) ped without a health part takes the game down here (see `pedguard`):
+        // left as it is (a player's copy is put right on a later pass; a hit on such an NPC is lost).
+        if pedguard::has(entity, &pedguard::HEALTH) == Some(false) {
+            self.no_health_part += 1;
+            if self.no_health_part.is_power_of_two() {
+                ffi::log(&format!("vimp: a far ped has no health part: not set ({} so far)", self.no_health_part));
+            }
+            return;
+        }
         self.n.call("SET_ENTITY_HEALTH", &[entity[0], entity[1], health.max(0) as u32 as u64, killer[0], killer[1], 1, 1]);
     }
 
@@ -1709,6 +1725,10 @@ impl Game for LarpGame {
     /// [`hitcheck::CHECK_AFTER`] later and set by hand if the damage did not take.
     fn apply_damage(&mut self, entity: GameRef, kind: EntityKind, amount: i32, attacker: GameRef, weapon: u32) {
         let amount = amount.max(0);
+        if kind == EntityKind::Ped && pedguard::has(entity, &pedguard::HEALTH) == Some(false) {
+            // As in `set_health`: nothing to take the damage yet.
+            return;
+        }
         if kind == EntityKind::Ped {
             let before = self.health(entity).filter(|h| *h > 0);
             let mine = self.ped() == Some(entity);

@@ -456,9 +456,9 @@ things a few times (A2, A106, A107, A119, A123, B102, B117); both are listed.
 | A108 | Bodies don't play the firing animation | to check |
 | A108, B111 | Ambient ped outfits | taken (R3) |
 | A109, A119, A127, A128 | README, public copy, branding | n/a |
-| A110, B120 | An NPC's death on every screen | to check |
+| A110, B120 | An NPC's death on every screen | kills equal: a follower's hit on an NPC copy reaches the host as damage (R1) and the death comes back to everyone in the NPC's state (DEAD); knock-downs open (T13) |
 | A111 | Players thrown about near others' cars | jack guard taken (T12, unconfirmed); the rest equal: cars vimp makes get the title's post-create (round one, 1), a car at rest where its owner's stands is left alone (no forced velocity), and traffic copies are the host's own cars |
-| A112 | NPC reader (tasks, scenario, item, pace, group, downed); activity on the wire | to check |
+| A112 | NPC reader (tasks, scenario, item, pace, group, downed); activity on the wire | the crash guards taken (T13: all three); pace equal (an NPC copy is placed at its original's position and velocity every frame, not walked by a task at a set speed); scenario, item in hand, talking and down state open (T13: why) |
 | A113 | Weather sync | to check |
 | A114 | Vehicle condition | to check |
 | A115 | NPC outfit as one asset | taken (R3) |
@@ -817,3 +817,38 @@ of his copy of Ann's car is stopped and sent to seat 0; going for a free seat is
 **In game.** Ann drives; Bob walks to her car and presses enter at the driver's door: he should go
 round to a passenger seat, Ann's copy staying at the wheel. The log says "the seat you went for has
 another player in it".
+
+## T13. Ped commands that crash on far pedestrians: all three guarded (their A112)
+
+**What they found.** [ReVIved-MP](https://github.com/DerpyLeader/ReVIved-MP), A112 (their NPC
+reader, `docs/findings/a112-npc-reader.md`): the game keeps far pedestrians in a simplified form
+without some of their parts, and three of its commands use a part without checking it is there:
+GET_ITEM_INTERACTION_STATE (the task part), TASK_KNOCKED_OUT (the task part) and setting a ped's
+health (CPed::SetHealth asks for a health part when there is none and uses the answer unchecked: a
+kill applied to a ped 54 m away took their host down). They check the part before each.
+
+**What vimp had.** The part checks of rounds one and two (`pedguard`: damage record, clearing
+tasks, the task part, task giving, clothing), but none before setting health or knocking out.
+vimp never calls GET_ITEM_INTERACTION_STATE.
+
+**What we did** (`vimp-asi/src/pedguard.rs`, `game.rs`): a `HEALTH` part, the title's own lookup at
+RVA 0x5049640 (read in the exe: it takes the type from the id's bits 17-21, as the others test them;
+CPed::SetHealth at 0x191D9B0 and its fallback at 0x1A61C00 both call it, and the fallback uses a
+null answer). `set_health` and `apply_damage` leave a ped without it alone (logged at the 1st, 2nd,
+4th ... time), and `ped_down` (TASK_KNOCKED_OUT) needs the task part. The lookup's first 16 bytes
+are checked first, as for the others, so another build falls back to calling as before.
+
+**Not done (open).** Their reader goes further: the ped's task list read from memory (the summary at
++0x350 of the task part), its scenario type, pace, the item in its hand, talking, being down, all
+sent in spare fields and mimicked on copies (walk at the original's pace, the scenario taken in
+place, down when it is down). In vimp an NPC copy is placed where its original is every frame, so
+the pace already matches; the rest is open: the task-list offsets are not checked for vimp here,
+their scenario mimic started 3 scenarios in 110 s, and a knock-down made on a follower's screen
+needs a message of its own (theirs is `AmbientKill` with a "how"). Reading "down" on far peds
+needs the same kind of part check first.
+
+**Tests.** None offline (a game memory call); the workspace tests pass with it in.
+
+**In game.** Shared population on, two players far apart on a busy road: shoot NPCs near the edge
+of the shared area from the follower's game. No crash; the log may say "a far ped has no health
+part" a few times.
