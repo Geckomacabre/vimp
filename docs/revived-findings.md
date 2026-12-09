@@ -416,69 +416,69 @@ things a few times (A2, A106, A107, A119, A123, B102, B117); both are listed.
 | A2 | Respawn position continuity; runner vehicle evidence checks | respawn taken (T10); the evidence checks are their runner's, n/a |
 | A46, A64 | Runner version tag; the first plan | n/a |
 | A65 | Larp on the tester's PC, a probe DLL | n/a (their setup) |
-| A66 | Local player state and camera | to check |
-| A67 | Overlay: name tags, blips, player list, chat | to check |
-| A68 | Bodies on foot; the ped pool | to check |
+| A66 | Local player state and camera | equal: vimp reads the local player (position, heading, velocity, seat, model, weapon, aim) and the gameplay camera through named natives every frame; their memory offsets are not needed |
+| A67 | Overlay: name tags, blips, player list, chat | name tags not possible yet (R5); blips equal (`friend_blips`); the player list equal (the co-op compass and the menu); chat equal (vimp's chat with join, leave and death lines, T3) |
+| A68 | Bodies on foot; the ped pool | equal: vimp makes a real ped for each player through the game's own commands (Larp's script calls), so no borrowed pool ped and no position put back every frame |
 | A69, A71, A73, A75, A82, A83, A90 | Runner jobs, overflow lists, test plans, perf and hit runs | n/a (their process) |
-| A70 | Vehicles: spawn or borrow, seat the body | to check |
-| A72 | A PS5 mod menu cross-reference (natives, clone ped, places) | to check |
-| A74 | Dedicated remote player bodies | to check |
-| A76 | Script Hook VI SDK: named natives, ABI | to check |
-| A77 | Player model sync | to check |
-| A78 | Held weapon, shots seen and heard | to check |
+| A70 | Vehicles: spawn or borrow, seat the body | equal: vimp makes, or takes the same-model car on the spot (twins, T2), and seats the copy; seats and boarding are synced (round one, A125 test) |
+| A72 | A PS5 mod menu cross-reference (natives, clone ped, places) | equal: vimp names natives from Script Hook VI's list (`native-names.txt`); their PS5 menu table confirms the hashes are shared across platforms, which vimp already relies on |
+| A74 | Dedicated remote player bodies | equal: a dedicated ped per remote player, dressed as theirs (Look), removed when they leave, is vimp's design from the start |
+| A76 | Script Hook VI SDK: named natives, ABI | equal: vimp is a Script Hook VI plugin and calls natives by their SDK names |
+| A77 | Player model sync | equal: model and outfit are synced (Look on change, relayed at most every 250 ms, kept by the server for joiners) |
+| A78 | Held weapon, shots seen and heard | equal: the held weapon is given and drawn on the copy (the real item, A97), and shots are replayed from the copy's muzzle with sound and tracer |
 | A79 | Shooter-decides damage | taken (R1) |
-| A80 | Ambient world sync (traffic, NPCs) | to check |
-| A81 | A car's velocity from the real client | to check |
+| A80 | Ambient world sync (traffic, NPCs) | equal: vimp's shared population (`shared_population = 1`): the host's peds and traffic near players, the followers' own cleared, area hosts (T9) |
+| A81 | A car's velocity from the real client | equal: vimp sends a car's physics velocity (and spin, steering and pedals) from the real client |
 | A84 | Clean leave when the game closes | taken (T11) |
-| A85 | UI pass: tags, session bar, map blips | to check |
+| A85 | UI pass: tags, session bar, map blips | blips and the player list equal (`friend_blips`, the compass); a session bar equal (the compass and the menu's player count); tags not possible yet (R5); their icon pack is theirs, n/a |
 | A86, B102 | Car colours; car paint is fitted items | taken (round one, 3) |
-| A87 | World tick on every frame | to check |
+| A87 | World tick on every frame | equal: vimp's script runs once every game frame on Script Hook VI's script fiber (`wait(0)`), never on a worker thread |
 | A89 | Death announcer (kill feed) | taken (T3) |
 | A91 | Find an aim task for bodies | taken with A105 (T8): no aim-at-coord task in this build; the go-to-while-aiming task stands in |
-| A92 | Grey areas: native handlers read in the exe | to check |
+| A92 | Grey areas: native handlers read in the exe | equal: the native handlers that matter to vimp are noted at each call (argument layouts from the title's own call sites); their density finding agrees with vimp's per-frame density calls plus cleanup |
 | A93 | Two games on one PC; viewer tests | two games taken (T6); their scripted viewer jobs (a runner moving the camera and taking screenshots) are their test rig, n/a |
 | A94, A95 | A world car the other game lacks (a car made inside another) | taken (T2); vimp already used a same-model car on the spot (twins, 5 m) |
 | A96 | A standing player's changes reach the others late | equal: vimp reads the local player every frame whatever the camera does and sends its state on a fixed schedule (20 a second), standing or not; their cause (no state while the idle camera runs) is not in vimp |
 | A97 | Two-game list of small faults | equal: a copy whose player got out is taken out and stays out (seated only while the state says a car); off while aiming standing is T1; held items are given as the real item, never a stand-in pistol (binoculars stay binoculars); a car copy on the local player is A94/A95 (T2) |
 | A98 | Gun type (two hashes per held item) | equal (round one, 5b) |
 | A99 | On-foot desync: wandering bodies | taken, the two rules vimp lacked (T1); the rest equal: vimp already places a copy more than `ped_snap` (3 m) off, or stuck for 2 s, or at another height |
-| A100 | Time of day from the server's clock | to check |
+| A100 | Time of day from the server's clock | equal: the clock and weather come from one authority (`sv_worldSync host|server|off`), and each game is set to it |
 | A101 | Parked cars the same for everyone | equal, one rule taken (T2): the host's nearest cars, parked or not, are shared, a follower uses its own same-model car on the spot and clears its own others in the area; now never a car the local player used. vimp's default is 12 cars against their 42 (`max_vehicles`) |
 | A102 | Jump, climb, crouch, standing on things | taken (round one, 4) |
-| A103 | Velocity-driven following of walking bodies | to check |
-| A104 | The engine's own network layer is stubbed in this build | to check |
+| A103 | Velocity-driven following of walking bodies | n/a: their own measurement found no gain (0.51 m off without it, 1.07 m with it) and left it opt-in; vimp walks copies by tasks with the T1 rules |
+| A104 | The engine's own network layer is stubbed in this build | equal: vimp never used the engine's network layer; the finding (its natives are stubs in this build) confirms the choice |
 | A105 | Aim and shots from the camera; an aim pose | camera aim and shots equal (vimp sends the point 60 m along the gameplay camera and fires from the body to it); the aim pose taken behind a switch (T8) |
 | A106 | Pending-set overflow (busy-road freeze) | taken (round one, 1) |
-| A106 | A traffic copy keeps its old model when a key is reused | to check |
-| A106 | A stalled-thread sampler | to check |
+| A106 | A traffic copy keeps its old model when a key is reused | equal: vimp's server gives every entity its own net id, and a game reference names one entity for its life, so a new car never takes an old copy's key (B121) |
+| A106 | A stalled-thread sampler | not taken: a debugging tool for the busy-road freeze, which is fixed (round one, 1); it reads return addresses on other threads' stacks, a tool of its own; the capture key and Send-Logs cover players' reports |
 | A107 | Crash at 0x50B42E7 while bodies are rebuilt | equal (round one, 5b) |
 | A107, B112 | A bot that aims and shoots | taken (T5, `vimp-ghost --shoot`) |
-| A108 | Bodies don't play the firing animation | to check |
+| A108 | Bodies don't play the firing animation | open on both: shots are bullets between two points (sound, tracer, impact) and the copy shows no muzzle flash; their force-fire task and shoot-at-coordinate command did not fire either |
 | A108, B111 | Ambient ped outfits | taken (R3) |
 | A109, A119, A127, A128 | README, public copy, branding | n/a |
 | A110, B120 | An NPC's death on every screen | kills equal: a follower's hit on an NPC copy reaches the host as damage (R1) and the death comes back to everyone in the NPC's state (DEAD); knock-downs open (T13) |
 | A111 | Players thrown about near others' cars | jack guard taken (T12, unconfirmed); the rest equal: cars vimp makes get the title's post-create (round one, 1), a car at rest where its owner's stands is left alone (no forced velocity), and traffic copies are the host's own cars |
 | A112 | NPC reader (tasks, scenario, item, pace, group, downed); activity on the wire | the crash guards taken (T13: all three); pace equal (an NPC copy is placed at its original's position and velocity every frame, not walked by a task at a set speed); scenario, item in hand, talking and down state open (T13: why) |
-| A113 | Weather sync | to check |
-| A114 | Vehicle condition | to check |
+| A113 | Weather sync | equal: weather comes with the clock from the world-sync authority, with its transition |
+| A114 | Vehicle condition | equal: a car's details carry doors open and broken, windows, burst tyres, body, engine and petrol health, lock, siren, lights, colours, mods, plate, livery, looks and fitted items; health is copied as the game gives it (their 0-1 scale bug cannot happen) |
 | A115 | NPC outfit as one asset | taken (R3) |
 | A116, B122 | Police across players, wanted host | taken (R2) |
-| A117 | The same NPCs on every screen | to check |
+| A117 | The same NPCs on every screen | equal: the host's nearest peds and cars are shared and the followers' own cleared in the area; vimp's caps are 12 and 12 by default (up to 32 each in vimp.ini) against their 40 walkers |
 | A118 | Area hosting, seamless hand-over, "whose area" | area hosting equal; "whose area" taken (T9); the seamless hand-over open (T9: why, and the way to it) |
 | A119, B123 | A joiner's hits reach the host; rate budgets | taken (R1) |
 | A120 | Launcher | equal or better: vimp's launcher has a server browser (LAN, internet list, favourites, history), direct connect, hosting with a listing, saves, updates and streamer mode; their Larp page (find and check larp) is vimp's pack check |
 | A121 | Split screen, no-mods launch, previous sessions | split screen taken (T6); no-mods launch n/a (a pack without vimp is plain larp); previous sessions: see the launcher row below |
-| A122 | Stash bags dropped and picked up | to check |
+| A122 | Stash bags dropped and picked up | open on both: they found nothing to sync yet; vimp's carried bags (round one, 2) cover the bag on a player |
 | A123 | Hand-played recorder with an F4 marker | taken (R4) |
-| A123, B124 | Smash-and-grab object state | to check |
+| A123, B124 | Smash-and-grab object state | not built (R5): it needs an object pool walker that makes no script handles |
 | A125 | A car per player when several ride one car | equal, tested: a passenger never networks the car it sits in (only a driver does), and a third game shows one car with both riders, also after driving (loopback `two_riders_in_one_car_are_one_car_for_a_third`). Theirs is open and unreproduced; in game, check with three players |
 | A126 | Two crashes after an area hand-over | taken (R3) |
 | B90-B96, B100, B104, B110, B115, B119 | Their crates, builds, CI, reviews, releases | n/a |
-| B97 | Snapshot batches dropped when reordered | to check |
-| B98 | Server relays weapons, shots, hits | to check |
-| B99, B117 | Ambient sync on the server; parked cars' own cap and TTL | to check |
-| B101 | Driving: the real client's car velocity | to check |
-| B102 | Server remembers outfits for late joiners | to check |
+| B97 | Snapshot batches dropped when reordered | equal: vimp keeps the newest sample per player and per entity (a late older one is dropped for that one only, `interp::Buffer`), not per packet |
+| B98 | Server relays weapons, shots, hits | equal: shots are capped by the sender (`max_shots_per_s`) and relayed to the others; the server sends a hit to the victim's owner only, with a budget (R1) |
+| B99, B117 | Ambient sync on the server; parked cars' own cap and TTL | equal: population is shared through the server with area hosts (A80, T9); parked cars are among the host's nearest cars, under one cap (12 by default), sent while near |
+| B101 | Driving: the real client's car velocity | equal: see A81 |
+| B102 | Server remembers outfits for late joiners | equal: the server keeps each player's look and loadout and sends them to a joiner right after it is ready |
 | B103, B105, B108 | Shots and hits end to end; no stale burst on join | equal: vimp sends a shot a frame while SHOOTING is up (capped), hits as Damage reports; nothing is queued before joining. A bot drives both now (T5, `--shoot --hit`) |
 | B106 | Bot soak test | taken (T5, the ignored loopback soak) |
 | B107 | Session recording and bot replay | taken (T5, `sv_record`, `vimp-ghost --replay`) |
@@ -486,12 +486,12 @@ things a few times (A2, A106, A107, A119, A123, B102, B117); both are listed.
 | B113 | Fake traffic along roads | taken (T5, `--traffic`, along recorded driving) |
 | B114 | Bot logs peers' weapon and flags | equal: the capture key (R4) writes every player's weapon and flags by name, in a game or (through the same client code) a bot |
 | B116, B117 | Climbing/crouching flag bits; an aim direction (yaw, pitch) | equal: vimp's state has CLIMBING, CROUCHING and an aim point (a world position, so yaw and pitch both) |
-| B118 | Reordered host reports, a model change on a key | to check |
-| B121 | Server keyed by (kind, key) | to check |
-| A-2 | Ambient road toggle; compact chat; wanted-level natives | to check |
-| (none) | People held at gunpoint | to check |
-| (none) | Shot down stays down, killed stays dead | to check |
-| (none) | Clothing changes on players; a gun put away | to check |
+| B118 | Reordered host reports, a model change on a key | equal: an older entity update is dropped per entity (B97); a model change is a new entity with a new id (A106) |
+| B121 | Server keyed by (kind, key) | equal: the server allocates net ids itself; a game's reference is 16 bytes and names one entity for its life, so (kind, key) collisions cannot happen |
+| A-2 | Ambient road toggle; compact chat; wanted-level natives | compact chat equal (vimp's chat, with joins, leaves and deaths, T3); wanted-level natives equal (R2: read, raised and cleared, the maximum given back on leaving); the road population toggle (DISABLE_AMBIENT_ROAD_POPULATION) not taken: their measurement was inconclusive (moving traffic 0-7 while off), and vimp's per-frame density calls plus cleanup do the job; it is the next thing to try if a follower still sees its own traffic |
+| (none) | People held at gunpoint | open: they read the intimidated (366) and cower (130) tasks from the ped's task list in memory, which vimp does not read (T13); copies would then get the intimidated task towards the nearest player |
+| (none) | Shot down stays down, killed stays dead | killed stays dead equal (a copy dies when its original does and is left where it fell); a wounded ped staying down open (the down state is not on the wire, T13) |
+| (none) | Clothing changes on players; a gun put away | equal: a look change is sent on change (relayed at most every 250 ms) and put on the copy; a gun put away is put away (SET_CURRENT_PED_WEAPON to unarmed) |
 | (none) | Pedestrians flee a joiner's gunshots | taken (T15, unconfirmed); their second rule (people in front of a gun pointed their way) not taken |
 | (none) | Teleport menu with named places | waiting for the ground taken (T16); teleport to a player equal (`/tp`, `/summon` with consent, the menu's "Teleport to the nearest friend"); named places not taken (their list is a file each tester supplies, none ships) |
 | (none) | Crash or rejoin under the same name; bad connections | rejoin taken (T4); bad connections equal (vimp-net: heartbeats, a 10 s timeout, interpolation that holds a frozen player still) |
@@ -499,7 +499,7 @@ things a few times (A2, A106, A107, A119, A123, B102, B117); both are listed.
 | (none) | Server pacing: join backlog, NPC combat and wanted limits | wanted (with all co-op messages) taken (T14); NPC combat equal (40 a second a player, owner only); join backlog equal by design (T14: why) |
 | (none) | Tester kit; Send-Logs; Join-Larp remembers answers; ten sessions of logs | Send-Logs taken (R4); ten sessions of logs taken (T7); remembering answers equal (vimp-launcher.ini keeps the name, folders, port, host settings, favourite and 12 recent servers, the last list); the tester kit equal (vimp's packs: launcher, play.bat, README, the updater) |
 | (none) | Launcher Legal, Saves and Sessions pages | Legal taken (T7); Saves equal (vimp's launcher has a Saves page); Sessions page open: the client logs it would read are larp's play logs, and a page of per-session stats is a feature of its own |
-| (none) | Motorbikes, boats, planes; passengers | to check |
+| (none) | Motorbikes, boats, planes; passengers | equal, untested in game on both sides: vimp's car sync is the same for every vehicle (position, rotation, velocity, spin, pedals and steering), and passengers are seated (A125 test) |
 
 ## T1. A standing copy that can't get back is placed; aim turns it only near its spot (their A99)
 
@@ -870,8 +870,7 @@ game reads its wanted level and mission every 500 ms and sends only changes, so 
 state bags, entities with their details and outfits, time and weather) in one go on the reliable
 channel, ahead of anything that happens after. Paced, a live change could overtake an older backlog
 entry for the same thing (an entity deleted before its creation arrives, a newer car look replaced
-by the older one), which their pacing has to guard against; vimp-net's window takes the backlog of
-a full server in a few hundred milliseconds.
+by the older one), which their pacing has to guard against; vimp-net sends it as fast as its window allows.
 
 **Tests.** `coop_messages_have_a_budget_of_their_own` (vimp-server).
 
