@@ -1,7 +1,7 @@
 # races (vimp)
 
 Make races, save them on the server, and race them against the game's own AI racers and other vimp players. Solo:
-host vimp alone (F7 > Host) and race the AI. Everything is typed in chat (T).
+host a server alone from the vimp launcher (Host a server) and race the AI. Everything is typed in chat (T).
 
 ## Make a race
 

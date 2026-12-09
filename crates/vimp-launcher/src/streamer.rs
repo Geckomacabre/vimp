@@ -1,6 +1,6 @@
 //! Streamer mode (Settings > Streamer mode): no IP address, address code or room code is drawn.
 //! Where one would be, the window shows "hidden"; what is typed into an address field is masked.
-//! The same rule as vimp.asi's in-game menu (`streamer_mode` in vimp.ini).
+//! The game's online menu shows no address or code at all.
 
 /// What is shown in place of an address or a code.
 pub const HIDDEN: &str = "hidden";

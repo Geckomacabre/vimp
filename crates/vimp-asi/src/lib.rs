@@ -338,6 +338,9 @@ fn run() {
             ffi::log(&format!("vimp: {k}= in vimp.ini (or VIMP_{}) is no longer used: start online play from the vimp launcher", k.to_ascii_uppercase()));
         }
     }
+    if !ini.get("public").is_empty() && ini.get("public") != "0" {
+        ffi::log("vimp: public= in vimp.ini is no longer used: the launcher's Settings > Your server > Internet list decides");
+    }
     ffi::log(&format!("vimp {} (protocol {}): settings {}", env!("CARGO_PKG_VERSION"), vimp_proto::status::protocol_in(&PROTOCOL_TAG).unwrap_or(0), ini_path.display()));
     let natives = load_natives(&ini, &dir);
     let rendezvous = Some(ini.get("rendezvous")).filter(|s| !s.is_empty()).and_then(|s| s.to_socket_addrs().ok()).and_then(|mut a| a.find(SocketAddr::is_ipv4));

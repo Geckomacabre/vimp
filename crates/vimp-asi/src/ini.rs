@@ -1,5 +1,5 @@
 //! `vimp.ini` (next to vimp.asi, or `VIMP_INI`), every key overridable by an environment
-//! variable `VIMP_<KEY>` (`VIMP_NAME=Bob`, `VIMP_JOIN=127.0.0.1:30121`): two Larp instances on
+//! variable `VIMP_<KEY>` (`VIMP_NAME=Bob`, `VIMP_PORT=30121`): two Larp instances on
 //! one PC can then differ without two ini files.
 
 use std::collections::BTreeMap;

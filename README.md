@@ -75,7 +75,7 @@ or with **Story mode**, the game stays offline.
 | `/q 1`..`/q 8` | Quick chat: Follow me, Wait here, Get in, Need help!, On my way, Go go go, Nice!, Thanks |
 | **F5** | VI Menu |
 
-> 🌍 **Over the internet:** forward the host's UDP port **30120**, or have both sides use a rendezvous service, which punches through most home routers. Others connect to your public `ip:port` (or its address code, e.g. `7ZQ3M-0FV8K`). Nothing in the game shows an address; while you host, the online menu shows your join link (`vimp://join/<id>`, once on the master list) or room code (with a rendezvous service).
+> 🌍 **Over the internet:** forward the host's UDP port **30120**, or have both sides use a rendezvous service, which punches through most home routers. Others connect to your public `ip:port` (or its address code, e.g. `7ZQ3M-0FV8K`). Nothing in the game shows an address or code; a listed server's join link is on its page in the launcher (**Copy link**) and in the log.
 
 Both players need the same protocol. The launcher shows it and updates everything by itself.
 
@@ -89,8 +89,8 @@ Public servers are on the launcher's **Internet** tab, as on FiveM:
    **Settings > Your server > Listing key** with **Internet list** on).
 3. Open **UDP 30120** on your router (port forwarding) to the PC that hosts.
 
-The server logs its join link (`https://<master>/join/<id>` and `vimp://join/<id>`; a game that
-hosts also shows it in the online menu); anyone can open it to join. `sv_listed 0` keeps a keyed server off the list. Listing makes the server's IP
+The server logs its join link (`https://<master>/join/<id>` and `vimp://join/<id>`; the
+launcher's page of a listed server has **Copy link**); anyone can open it to join. `sv_listed 0` keeps a keyed server off the list. Listing makes the server's IP
 public, as on FiveM; the launcher's streamer mode still hides it on screen.
 
 ## 🛠️ Building

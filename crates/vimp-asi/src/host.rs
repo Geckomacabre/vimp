@@ -17,7 +17,8 @@ pub struct MasterIni {
 }
 
 impl MasterIni {
-    /// A key from vimp.ini lists the server only with `public = 1`; without one, server.cfg's
+    /// A key (the launcher's, else vimp.ini's) lists the server only when the session says so
+    /// (the launcher's Internet list); without one, server.cfg's
     /// sv_licenseKey / sv_listed stay as they are.
     pub fn apply(&self, b: &mut vimp_server::Boot, public: bool) {
         if !self.master.trim().is_empty() {

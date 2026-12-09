@@ -2426,7 +2426,7 @@ impl App {
             "Find servers, see who is playing and what they run, and join in one click. Type > and an address in the search box to connect straight away.".into(),
         ));
         items.push(("Host your own".into(), ver.clone(), "Name, description, tags and icon for your server: Settings > Your server, or server.cfg (sv_projectDesc, sets tags).".into()));
-        items.push(("Streamer mode".into(), ver.clone(), "Settings > Streamer mode hides every address and room code, here and in the F7 menu.".into()));
+        items.push(("Streamer mode".into(), ver.clone(), "Settings > Streamer mode hides every address and room code here; the game's online menu shows none.".into()));
         let inner = Rect::from_min_max(pos2(r.left() + 12.0, r.top() + 46.0), pos2(r.right() - 12.0, r.bottom() - 10.0));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
         let img = self.news_img.clone();
@@ -2635,7 +2635,7 @@ impl App {
                 ui.add_space(6.0);
                 changed |= ui.checkbox(&mut app.settings.streamer, RichText::new("Streamer mode: hide every IP address, address code and room code").size(15.0)).changed();
                 ui.label(
-                    RichText::new("Server pages, history, Direct connect and the search box show \"hidden\" instead, and what you type there is masked. The game's F7 menu has its own switch (streamer_mode in vimp.ini).")
+                    RichText::new("Server pages, history, Direct connect and the search box show \"hidden\" instead, and what you type there is masked. The game's online menu shows no address or code.")
                         .color(DIM)
                         .size(12.5),
                 );
