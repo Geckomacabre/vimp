@@ -1,4 +1,4 @@
-﻿//! Gadgets on other players' copies: the fishing rod, binoculars and flashlight.
+//! Gadgets on other players' copies: the fishing rod, binoculars and flashlight.
 //!
 //! The game will not give these to a copy through the give wrapper (the give ends and the copy
 //! does not have them), so a copy whose player holds one has its guns put away and the gadget's
