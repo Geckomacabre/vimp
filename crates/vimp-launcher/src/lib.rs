@@ -1,4 +1,4 @@
-//! vimp's launcher, FiveM style: find servers (LAN broadcast, favourites, recent, direct
+//! vimp's launcher: find servers (LAN broadcast, favourites, recent, direct
 //! connect, address and room codes), see their name, players, ping, password lock and protocol,
 //! and start the game joined or hosting through the pack's own `play.ps1`; keep the pack up to
 //! date from the project's GitHub Releases (`update`, `manifest`); import and back up the player's
@@ -16,5 +16,6 @@ pub mod pack;
 pub mod query;
 pub mod saves;
 pub mod settings;
+pub mod streamer;
 pub mod theme;
 pub mod update;

@@ -43,6 +43,8 @@ pub struct Settings {
     pub filters: Filters,
     pub favourites: Vec<Saved>,
     pub recent: Vec<Saved>,
+    /// Streamer mode: no IP address, address code or room code on screen (off by default).
+    pub streamer: bool,
     /// `update_token`: overrides the update token built into the launcher. Kept as it is,
     /// never shown.
     pub update_token: Token,
@@ -66,6 +68,7 @@ impl Default for Settings {
             filters: Filters::default(),
             favourites: Vec::new(),
             recent: Vec::new(),
+            streamer: false,
             update_token: Token::default(),
         }
     }
@@ -117,6 +120,8 @@ impl Settings {
                 "tab" => s.tab = v.to_ascii_lowercase(),
                 "filters" => s.filters.set_flags(v),
                 "sort" => s.filters.sort = SortBy::parse(v),
+                "filter_tags" => s.filters.set_tags(v),
+                "streamer_mode" => s.streamer = v == "1",
                 "favourite" => s.favourites.extend(parse_saved(v)),
                 "recent" => s.recent.extend(parse_saved(v)),
                 "update_token" => s.update_token = Token::new(v),
@@ -150,6 +155,8 @@ impl Settings {
         t += &one("tab", &self.tab);
         t += &one("filters", &self.filters.flags());
         t += &one("sort", self.filters.sort.key());
+        t += &one("filter_tags", &self.filters.tags_text());
+        t += &one("streamer_mode", if self.streamer { "1" } else { "0" });
         if !self.update_token.is_empty() {
             t += &one("update_token", self.update_token.expose());
         }
@@ -218,6 +225,8 @@ mod tests {
     fn round_trip() {
         let mut s = Settings { name: "Ann".into(), console: Console::SeriesS, keep_ram_gb: 0, run_world: true, port: 30121, rendezvous: "rv.example.net:30199".into(), ..Default::default() };
         s.filters = Filters { hide_empty: true, same_protocol: true, sort: SortBy::Ping, ..Default::default() };
+        s.filters.set_tags("drift, eu");
+        s.streamer = true;
         s.host = HostListing { name: "^5Ann's ^7server".into(), description: "Drift and chill".into(), tags: "drift, eu".into(), icon: "https://example.com/i.png".into(), max_players: 12, ..Default::default() };
         s.toggle_favourite("10.0.0.2:30120", "Bob's | box\n");
         s.add_recent("ABC123", "");
@@ -230,6 +239,8 @@ mod tests {
         let mut searched = s.clone();
         searched.filters.search = "drift".into();
         assert_eq!(Settings::parse(&searched.to_text()), s);
+        assert!(!Settings::default().streamer, "streamer mode is off by default");
+        assert!(!Settings::parse(&Settings::default().to_text()).streamer);
     }
 
     #[test]

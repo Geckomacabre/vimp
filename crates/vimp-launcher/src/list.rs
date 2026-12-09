@@ -110,6 +110,28 @@ impl Row {
         let p = plain(&self.name);
         if p.trim().is_empty() { self.key.clone() } else { p }
     }
+
+    /// The row's text as the window draws it; in streamer mode with no address or code in it.
+    pub fn shown(&self, streamer: bool) -> Shown {
+        let name = if plain(&self.name).trim().is_empty() { self.key.clone() } else { self.name.clone() };
+        if !streamer {
+            return Shown { title: self.title(), name, address: self.address.clone(), description: self.description.clone() };
+        }
+        let secrets: Vec<&str> = std::iter::once(self.key.as_str()).chain(self.address.split_whitespace()).collect();
+        let hide = |t: &str| crate::streamer::scrub(t, &secrets);
+        Shown { title: hide(&self.title()), name: hide(&name), address: crate::streamer::HIDDEN.into(), description: hide(&self.description) }
+    }
+}
+
+/// What a row shows (see [`Row::shown`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shown {
+    /// The name without colour codes (or the address).
+    pub title: String,
+    /// The name with its colour codes (or the address).
+    pub name: String,
+    pub address: String,
+    pub description: String,
 }
 
 /// What a row's verdict is, from its entry (same rule as [`verdict`]).
@@ -150,6 +172,8 @@ pub struct Filters {
     pub hide_empty: bool,
     pub hide_password: bool,
     pub same_protocol: bool,
+    /// Only servers with every one of these tags (lower case; the Filter menu's Tags).
+    pub tags: Vec<String>,
     pub sort: SortBy,
 }
 
@@ -177,6 +201,38 @@ impl Filters {
         }
     }
 
+    /// Is `tag` one of the tags filtered on?
+    pub fn has_tag(&self, tag: &str) -> bool {
+        self.tags.iter().any(|t| t.eq_ignore_ascii_case(tag.trim()))
+    }
+
+    /// Filters on `tag`, or stops filtering on it.
+    pub fn toggle_tag(&mut self, tag: &str) {
+        let t = tag.trim().to_lowercase();
+        if t.is_empty() {
+            return;
+        }
+        if self.has_tag(&t) {
+            self.tags.retain(|x| !x.eq_ignore_ascii_case(&t));
+        } else {
+            self.tags.push(t);
+        }
+    }
+
+    /// The tags filtered on, comma separated (for the settings file).
+    pub fn tags_text(&self) -> String {
+        self.tags.join(",")
+    }
+
+    pub fn set_tags(&mut self, s: &str) {
+        self.tags.clear();
+        for t in s.split(',') {
+            if !self.has_tag(t) {
+                self.toggle_tag(t);
+            }
+        }
+    }
+
     /// Does `r` pass the filters (not the sort)?
     pub fn passes(&self, r: &Row, ours: u16) -> bool {
         if self.hide_full && r.full() {
@@ -192,7 +248,11 @@ impl Filters {
         if self.same_protocol && matches!(r.verdict(ours), Verdict::Mismatch { .. }) {
             return false;
         }
-        let q = self.search.trim().to_lowercase();
+        if !self.tags.iter().all(|t| r.tags.iter().any(|x| x.trim().eq_ignore_ascii_case(t))) {
+            return false;
+        }
+        // `> address`: the search box is a direct connect, not a filter.
+        let q = if direct_text(&self.search).is_some() { String::new() } else { self.search.trim().to_lowercase() };
         if q.is_empty() {
             return true;
         }
@@ -200,6 +260,35 @@ impl Filters {
         let hay = format!("{} {} {} {} {} {}", plain(&r.name), r.tags.join(" "), r.description, r.gametype, r.address, r.key).to_lowercase();
         q.split_whitespace().all(|w| hay.contains(w))
     }
+}
+
+/// Every tag of `rows` with how many servers have it, most used first (then by name). Tags are
+/// counted in lower case, once per server.
+pub fn tag_counts(rows: &[Row]) -> Vec<(String, usize)> {
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    for r in rows {
+        let mut seen: Vec<String> = Vec::new();
+        for t in &r.tags {
+            let t = t.trim().to_lowercase();
+            if t.is_empty() || seen.contains(&t) {
+                continue;
+            }
+            match counts.iter_mut().find(|(k, _)| *k == t) {
+                Some((_, n)) => *n += 1,
+                None => counts.push((t.clone(), 1)),
+            }
+            seen.push(t);
+        }
+    }
+    counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    counts
+}
+
+/// The search box's direct connect: `> 203.0.113.5:30120` (or `>CODE`) gives what follows the
+/// `>`, None for a plain search. Whether it is an address or a code is the browser's to say
+/// (`browser::key_of`).
+pub fn direct_text(search: &str) -> Option<&str> {
+    search.trim_start().strip_prefix('>').map(str::trim)
 }
 
 /// The rows to show, in order: indices into `rows`.
@@ -329,6 +418,89 @@ mod tests {
         assert_eq!(f(|f| f.search = "^1".into()), Vec::<String>::new());
         assert_eq!(f(|f| f.search = "gone".into()), ["gone"]);
         assert!(f(|f| f.search = "nothing like it".into()).is_empty());
+    }
+
+    #[test]
+    fn hide_empty_full_and_tags() {
+        let mut rows = sample();
+        rows[0].tags = vec!["Racing".into()];
+        let mut f = Filters { hide_empty: true, hide_full: true, ..Default::default() };
+        let mut n = names(&rows, &f);
+        n.sort();
+        assert_eq!(n, ["locked", "old", "tagged"], "neither empty, silent nor full");
+        f = Filters::default();
+        f.toggle_tag(" RACING ");
+        assert_eq!(f.tags, ["racing"]);
+        assert_eq!(names(&rows, &f), ["full", "tagged"], "tags match in any case");
+        f.toggle_tag("drift");
+        assert_eq!(names(&rows, &f), ["tagged"], "every tag filtered on");
+        f.toggle_tag("Racing");
+        assert_eq!(f.tags, ["drift"], "a second click stops filtering on it");
+        f.set_tags("");
+        assert!(f.tags.is_empty());
+        assert_eq!(names(&rows, &f).len(), rows.len());
+        f.set_tags(" drift, Racing,drift,,");
+        assert_eq!(f.tags_text(), "drift,racing");
+        // Filters and tags together.
+        f.hide_full = true;
+        assert_eq!(names(&rows, &f), ["tagged"]);
+    }
+
+    #[test]
+    fn streamer_mode_shows_no_address_or_code() {
+        let mut rows = crate::demo::rows();
+        let mut odd = row("203.0.113.77:30120", "", 1, 8, Some(10));
+        odd.description = "or join 198.51.100.9:30120".into();
+        rows.push(odd);
+        let mut coded = row("Q2W3E4", "Code Q2W3E4 inside", 1, 8, Some(10));
+        coded.address = "Q2W3E4  203.0.113.90:30120".into();
+        rows.push(coded);
+        for r in &rows {
+            let s = r.shown(true);
+            for text in [&s.title, &s.name, &s.address, &s.description] {
+                assert!(!text.to_lowercase().contains(&r.key.to_lowercase()), "{:?} shows {}", text, r.key);
+                for part in r.address.split_whitespace() {
+                    assert!(!text.contains(part), "{text:?} shows {part}");
+                }
+                assert_eq!(crate::streamer::hide_ips(text), *text, "{text:?} has an address");
+            }
+            assert_eq!(s.address, "hidden");
+            // Off: as it is.
+            assert_eq!(r.shown(false).address, r.address);
+        }
+        assert_eq!(rows[rows.len() - 2].shown(true).title, "hidden", "a server with no name shows as hidden");
+        assert_eq!(rows[rows.len() - 2].shown(true).description, "or join hidden");
+        assert_eq!(rows[rows.len() - 1].shown(true).title, "Code hidden inside");
+        assert_eq!(rows[0].shown(true).title, rows[0].title(), "names stay");
+    }
+
+    #[test]
+    fn tag_counts_by_server() {
+        let mut rows = sample();
+        rows[0].tags = vec!["Racing".into(), "racing ".into(), "eu".into()];
+        rows[1].tags = vec!["eu".into(), "".into()];
+        let c = tag_counts(&rows);
+        assert_eq!(c, vec![("eu".to_string(), 2), ("racing".to_string(), 2), ("drift".to_string(), 1)]);
+        assert!(tag_counts(&[]).is_empty());
+    }
+
+    #[test]
+    fn direct_connect_in_the_search_box() {
+        assert_eq!(direct_text("> 203.0.113.5:30120"), Some("203.0.113.5:30120"));
+        assert_eq!(direct_text("  >K7Q2MZ "), Some("K7Q2MZ"));
+        assert_eq!(direct_text(">"), Some(""));
+        assert_eq!(direct_text("racing > drift"), None);
+        assert_eq!(direct_text("203.0.113.5"), None);
+        // What follows is checked by the browser: an address, an IP or a room code.
+        let key = |s: &str| direct_text(s).and_then(|t| crate::browser::key_of(t, 30120));
+        assert_eq!(key("> 203.0.113.5:30121").as_deref(), Some("203.0.113.5:30121"));
+        assert_eq!(key("> 203.0.113.5").as_deref(), Some("203.0.113.5:30120"), "the default port");
+        assert_eq!(key(">  ").as_deref(), None);
+        assert_eq!(key("> not an address!").as_deref(), None);
+        // A `>` search does not filter the list.
+        let rows = sample();
+        let f = Filters { search: "> 203.0.113.5".into(), ..Default::default() };
+        assert_eq!(names(&rows, &f).len(), rows.len());
     }
 
     #[test]

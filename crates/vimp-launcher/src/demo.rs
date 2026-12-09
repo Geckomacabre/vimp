@@ -32,13 +32,33 @@ const SERVERS: &[S] = &[
     S { name: "Old Build Test Server", key: "0DBX1D", clients: 2, max: 8, ping: Some(260), lock: false, tags: "testing", desc: "Still on an older pack.", mode: "Testing", lan: false },
     S { name: "Sunny Isles Beach Party", key: "BCH5NN", clients: 12, max: 40, ping: Some(66), lock: false, tags: "chill, social, music", desc: "Jet skis, boats and a beach full of people.", mode: "Social", lan: false },
     S { name: "Late Night Cruise ^3(Asia)", key: "CRZ1SE", clients: 7, max: 32, ping: Some(320), lock: false, tags: "cruise, cars, asia", desc: "Slow cruises, car photos, no racing.", mode: "Cruise", lan: false },
-    S { name: "Living Room Host", key: "192.0.2.10:30120", clients: 2, max: 8, ping: Some(2), lock: false, tags: "", desc: "", mode: "", lan: true },
-    S { name: "Basement Server", key: "192.0.2.24:30121", clients: 0, max: 4, ping: Some(3), lock: true, tags: "", desc: "", mode: "", lan: true },
+    S { name: "^5Ocean Drive^7 Taxi Co.", key: "TX1C0D", clients: 21, max: 48, ping: Some(62), lock: false, tags: "jobs, roleplay, chill", desc: "Drive fares across Vice City. Tips, ranks and a company garage.", mode: "Jobs", lan: false },
+    S { name: "Little Haiti Street League", key: "BSK7LH", clients: 14, max: 32, ping: Some(77), lock: false, tags: "sports, social", desc: "Pickup games every night on the public courts.", mode: "Social", lan: false },
+    S { name: "^1Wanted^7 Cops and Crooks", key: "C0PS4R", clients: 58, max: 96, ping: Some(49), lock: false, tags: "pvp, police, racing", desc: "One team runs, one team chases. Pursuits across the whole state.", mode: "PvP", lan: false },
+    S { name: "Starfish Island Yacht Club", key: "YCHT22", clients: 4, max: 16, ping: Some(103), lock: true, tags: "boats, chill, friends", desc: "Members only. Sunset cruises on Fridays.", mode: "Cruise", lan: false },
+    S { name: "^3Gold Coast^7 Car Meet", key: "M33TGC", clients: 39, max: 64, ping: Some(58), lock: false, tags: "cars, cruise, photos", desc: "Bring your best build. Judged meets every Saturday.", mode: "Car meet", lan: false },
+    S { name: "Swamp Run Airboat Races", key: "A1RB0T", clients: 11, max: 24, ping: Some(124), lock: false, tags: "racing, boats", desc: "Airboats through the grass. Watch for gators.", mode: "Racing", lan: false },
+    S { name: "Vice City ^6Nightlife", key: "NGHT1F", clients: 67, max: 128, ping: Some(41), lock: false, tags: "roleplay, social, music", desc: "Clubs, DJs and the after party. Roleplay light, music heavy.", mode: "Roleplay", lan: false },
+    S { name: "Port Gellhorn Freight", key: "FR8PG1", clients: 8, max: 32, ping: Some(151), lock: false, tags: "trucks, jobs", desc: "Haul containers from the docks to the keys.", mode: "Jobs", lan: false },
+    S { name: "^4Keys^7 Fishing Charters", key: "F1SHK3", clients: 5, max: 12, ping: Some(97), lock: false, tags: "fishing, boats, chill", desc: "Deep sea trips, tall tales and a leaderboard for the biggest catch.", mode: "Fishing", lan: false },
+    S { name: "Leonida Survival Crew", key: "SRVL9C", clients: 26, max: 40, ping: Some(83), lock: false, tags: "survival, coop, pve", desc: "Build a camp, scavenge the swamp, last the week.", mode: "Survival", lan: false },
+    S { name: "Hialeah Drag Strip", key: "DRG4HS", clients: 16, max: 24, ping: Some(69), lock: false, tags: "racing, cars", desc: "Quarter mile, Christmas tree start, slip times on the board.", mode: "Racing", lan: false },
+    S { name: "Mainland Parkour", key: "PRK0UR", clients: 9, max: 32, ping: Some(116), lock: false, tags: "parkour, stunts", desc: "Rooftop routes across the city with ghost replays.", mode: "Parkour", lan: false },
+    S { name: "^2Everglades^7 Hunting Party", key: "HNTEVG", clients: 12, max: 20, ping: Some(132), lock: false, tags: "hunting, coop", desc: "Group hunts with a shared lodge and trophies.", mode: "Hunting", lan: false },
+    S { name: "Beachfront Roleplay ^9(new)", key: "BCHRP1", clients: 33, max: 64, ping: Some(57), lock: false, tags: "roleplay, economy, eu", desc: "Fresh start: jobs, houses and a small player-run economy.", mode: "Roleplay", lan: false },
+    S { name: "Living Room Host", key: "203.0.113.60:30120", clients: 2, max: 8, ping: Some(2), lock: false, tags: "", desc: "", mode: "", lan: true },
+    S { name: "Basement Server", key: "203.0.113.61:30121", clients: 0, max: 4, ping: Some(3), lock: true, tags: "", desc: "", mode: "", lan: true },
     S { name: "Weekend Crew", key: "203.0.113.40:30120", clients: 0, max: 0, ping: None, lock: false, tags: "", desc: "", mode: "", lan: false },
 ];
 
-const NAMES: &[&str] = &["Lucia", "Jason", "NeonRider", "Cal", "Brooke", "DriftKing", "Sam", "OceanDr", "Mara", "Theo", "Jules", "Kai", "Reese", "Nova", "Ash", "Dee"];
-const MODS: &[&str] = &["chat", "spawnmanager", "mapmanager", "playernames", "races", "garage", "phone", "jobs", "housing", "hud"];
+const NAMES: &[&str] = &[
+    "Lucia", "Jason", "NeonRider", "Cal", "Brooke", "DriftKing", "Sam", "OceanDr", "Mara", "Theo", "Jules", "Kai", "Reese", "Nova", "Ash", "Dee", "Rio", "Marlo",
+    "SunsetSam", "Coral", "Vex", "Biscayne", "Indy", "Rafa", "Tamsin", "Zed", "GatorBait", "Luz", "Pike", "Wren", "Jojo", "Keys4Life", "Nico", "Sol", "Bee", "Orla",
+];
+const MODS: &[&str] = &[
+    "chat", "spawnmanager", "mapmanager", "playernames", "races", "garage", "phone", "jobs", "housing", "hud", "weather-sync", "voice", "scoreboard", "carmeet",
+    "photo-mode", "fuel", "bank", "inventory", "dispatch", "radio", "clothing", "tuning", "boats", "minimap", "admin", "anticheat-lite", "emotes", "loading-screen",
+];
 
 /// The demo's rows; the first few are also the demo's favourites and history.
 pub fn rows() -> Vec<Row> {
@@ -48,7 +68,7 @@ pub fn rows() -> Vec<Row> {
         .map(|(i, s)| {
             let room = !s.key.contains(':');
             let address = if room { format!("{}  203.0.113.{}:30120", s.key, 10 + i) } else { s.key.to_string() };
-            let shown = usize::from(s.clients).min(14);
+            let shown = usize::from(s.clients).min(NAMES.len());
             Row {
                 key: s.key.into(),
                 name: s.name.into(),
@@ -60,7 +80,7 @@ pub fn rows() -> Vec<Row> {
                 password: s.ping.map(|_| s.lock),
                 protocol: s.ping.map(|_| if s.name.starts_with("Old Build") { PROTOCOL_VERSION - 1 } else { PROTOCOL_VERSION }),
                 version: "0.1.0".into(),
-                favourite: matches!(i, 0 | 3 | 12),
+                favourite: matches!(s.key, "K7Q2MZ" | "H3E1ST" | "203.0.113.60:30120"),
                 lan: s.lan,
                 public: room,
                 description: s.desc.into(),
@@ -68,8 +88,8 @@ pub fn rows() -> Vec<Row> {
                 gametype: s.mode.into(),
                 icon: String::new(),
                 banner: String::new(),
-                players: (0..shown).map(|k| NAMES[(i * 5 + k) % NAMES.len()].to_string()).collect(),
-                mods: if s.ping.is_some() { MODS.iter().take(4 + i % 6).map(|m| m.to_string()).collect() } else { Vec::new() },
+                players: (0..shown).map(|k| NAMES[(i * 7 + k) % NAMES.len()].to_string()).collect(),
+                mods: if s.ping.is_some() { MODS.iter().take(6 + (i * 7) % 23).map(|m| m.to_string()).collect() } else { Vec::new() },
             }
         })
         .collect()
@@ -77,5 +97,5 @@ pub fn rows() -> Vec<Row> {
 
 /// The demo's history (recently joined keys).
 pub fn recent() -> Vec<&'static str> {
-    vec!["D9F3KM", "K7Q2MZ", "192.0.2.10:30120", "203.0.113.40:30120"]
+    vec!["D9F3KM", "K7Q2MZ", "203.0.113.60:30120", "203.0.113.40:30120"]
 }

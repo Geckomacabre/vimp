@@ -43,6 +43,8 @@ pub enum Mode {
     Join { target: String, password: String },
     /// Start hosting at once (the game's listen server, `VIMP_HOST=1`).
     Host,
+    /// Story mode: the game with vimp loaded, neither joining nor hosting (F7 still can).
+    Story,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,6 +145,11 @@ impl LaunchSpec {
                 e.push(("VIMP_JOIN".into(), String::new()));
                 e.push(("VIMP_PUBLIC".into(), if self.public && !self.rendezvous.trim().is_empty() { "1" } else { "0" }.into()));
                 e.extend(self.listing.env());
+            }
+            Mode::Story => {
+                // vimp.ini may say host = 1 or join = ...: both are cleared.
+                e.push(("VIMP_HOST".into(), "0".into()));
+                e.push(("VIMP_JOIN".into(), String::new()));
             }
         }
         if !self.rendezvous.trim().is_empty() {
@@ -414,6 +421,20 @@ mod tests {
         // Joining does not send them.
         s.mode = Mode::Join { target: "10.0.0.5".into(), password: String::new() };
         assert!(!s.env().unwrap().iter().any(|(k, _)| k.starts_with("VIMP_SERVER_")));
+    }
+
+    #[test]
+    fn story_mode_env() {
+        let mut s = spec(Mode::Story);
+        s.public = true;
+        s.rendezvous = "rv.example.net:30199".into();
+        s.listing = HostListing { name: "Mine".into(), ..Default::default() };
+        let e = s.env().unwrap();
+        assert_eq!(get(&e, "VIMP_HOST"), Some("0"), "vimp.ini's host = 1 does not count");
+        assert_eq!(get(&e, "VIMP_JOIN"), Some(""), "nor its join");
+        assert_eq!(get(&e, "VIMP_PUBLIC"), None);
+        assert!(!e.iter().any(|(k, _)| k.starts_with("VIMP_SERVER_") || k == "VIMP_PASSWORD"));
+        assert_eq!(get(&e, "VIMP_NAME"), Some("Ann"));
     }
 
     #[test]
