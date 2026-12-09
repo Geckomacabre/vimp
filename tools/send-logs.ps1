@@ -49,7 +49,7 @@ function Protect-Text {
     # Listing keys wherever they appear (they start vimp_).
     $t = [regex]::Replace($t, '\bvimp_[A-Za-z0-9_-]{8,}', '<removed>')
     # IPv4 (not a version number such as "version 1.2.0.0", "v1.2.3.4" or ".NET 1.0.0.0").
-    $t = [regex]::Replace($t, '(?<!(?i:version|ver|v|\.net)\s?)(?<![\d.])(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}(?![\d.])', {
+    $t = [regex]::Replace($t, '(?<!(?:(?i)\b(?:version|ver|v)|\.(?i:net))\s?)(?<![\d.])(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}(?![\d.])', {
             param($m)
             if ($m.Value -eq '127.0.0.1' -or $m.Value -eq '0.0.0.0') { $m.Value } else { '<ip>' }
         })
@@ -88,7 +88,9 @@ if ($SelfTest) {
         @('log C:\Users\you\AppData\x.log', 'log C:\Users\<user>\AppData\x.log'),
         @('weapon 0x1b06d571 at (1.50, 2.00, 3.00)', 'weapon 0x1b06d571 at (1.50, 2.00, 3.00)'),
         @('vimp 0.1.0 (protocol 14)', 'vimp 0.1.0 (protocol 14)'),
-        @('Script Hook VI .NET 1.0.2.1 and v1.2.3.4, peer 198.51.100.7', 'Script Hook VI .NET 1.0.2.1 and v1.2.3.4, peer <ip>')
+        @('Script Hook VI .NET 1.0.2.1 and v1.2.3.4, peer 198.51.100.7', 'Script Hook VI .NET 1.0.2.1 and v1.2.3.4, peer <ip>'),
+        @('connecting to server 203.0.113.9:30120', 'connecting to server <ip>:30120'),
+        @('recv 198.51.100.2 srv 192.0.2.7 dev 203.0.113.4', 'recv <ip> srv <ip> dev <ip>')
     )
     $failed = 0
     foreach ($c in $cases) {
