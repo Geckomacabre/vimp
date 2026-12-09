@@ -1000,7 +1000,7 @@ impl Client {
             self.coop.next_compass_ms = now_ms + 500;
             let w = self.world.borrow();
             let here = w.local.map(|l| l.state.pos);
-            let rows: Vec<String> = match here {
+            let mut rows: Vec<String> = match here {
                 Some(here) => w
                     .players
                     .iter()
@@ -1010,6 +1010,13 @@ impl Client {
                     .collect(),
                 None => Vec::new(),
             };
+            // Whose game runs the shared peds and traffic here (ReVIved-MP's "whose area" bar).
+            let area = match &self.role {
+                Role::Follower(h) => w.players.get(h).map(|p| format!("shared world: {}'s", p.name)),
+                Role::Host(f) if !f.is_empty() => Some("shared world: yours".to_string()),
+                _ => None,
+            };
+            rows.splice(0..0, area);
             drop(w);
             self.ui.compass = rows;
         }

@@ -322,6 +322,10 @@ fn a_shared_ambient_car_can_stand_for_anothers() {
     rig.until("Ann joined", |r| r.c(a).phase == Phase::Ready);
     let idb = rig.c(b).me();
     rig.until("Bob hosts Ann", |r| r.c(a).role == vimp_client::Role::Follower(idb));
+    // Each is shown whose game runs the shared world (their "whose area" bar).
+    rig.until("both are told whose world it is", |r| {
+        r.c(a).ui.compass.first().map(String::as_str) == Some("shared world: Bob's") && r.c(b).ui.compass.first().map(String::as_str) == Some("shared world: yours")
+    });
     let spot = [105.0, 205.0, 30.0];
     let parked = rig.g(b).make_ambient(EntityKind::Vehicle, CAR, spot);
     let copy_at_anns = |r: &Rig| r.g(a).entities.iter().any(|(_, e)| e.model == CAR && !e.ambient);

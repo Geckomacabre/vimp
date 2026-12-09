@@ -464,7 +464,7 @@ things a few times (A2, A106, A107, A119, A123, B102, B117); both are listed.
 | A115 | NPC outfit as one asset | taken (R3) |
 | A116, B122 | Police across players, wanted host | taken (R2) |
 | A117 | The same NPCs on every screen | to check |
-| A118 | Area hosting, seamless hand-over, "whose area" | to check |
+| A118 | Area hosting, seamless hand-over, "whose area" | area hosting equal; "whose area" taken (T9); the seamless hand-over open (T9: why, and the way to it) |
 | A119, B123 | A joiner's hits reach the host; rate budgets | taken (R1) |
 | A120 | Launcher | equal or better: vimp's launcher has a server browser (LAN, internet list, favourites, history), direct connect, hosting with a listing, saves, updates and streamer mode; their Larp page (find and check larp) is vimp's pack check |
 | A121 | Split screen, no-mods launch, previous sessions | split screen taken (T6); no-mods launch n/a (a pack without vimp is plain larp); previous sessions: see the launcher row below |
@@ -719,3 +719,35 @@ the copy's task part is checked first (`pedguard::TASKS`).
 copy should raise its gun towards where they aim, and lower it when they stop. The log says "a
 player's copy takes the aiming stance (aim_pose)" once.
 
+
+## T9. Whose shared world you are in (their A118)
+
+**What they found.** [ReVIved-MP](https://github.com/DerpyLeader/ReVIved-MP), A118 (0.0.65): more
+than one world host, one per area; their top bar says "Your area" or "*name*'s area"; and when an
+area changes hands, the far pedestrians (which the game keeps in a simplified form that can't be
+driven) are paired with the new host's own and swapped on the spot once the copy is dressed, so 54
+of 60 stay (cars only 0-2 of them).
+
+**What vimp had.** Area hosting already: the server groups players who share population (priority
+order, each joins the nearest host within `radius`, 85 m, kept up to 1.25 x that so roles don't
+flap) and tells each its role; a host nobody follows runs its own world unshared. Nothing said whose
+world a player saw.
+
+**What we did.** The co-op compass (the panel with the other players' names and distances) now
+starts with "shared world: *name*'s" for a follower and "shared world: yours" for a host with
+followers; nothing when nobody shares.
+
+**Not done: the seamless hand-over.** In vimp the population a game shares stays with it and goes
+with it: when roles change, the old host's shared peds and cars are deleted on every follower, and
+the new host's game fills the street again (the pop-in they fixed). The way to it here: when a
+follower becomes the host, release the copies it has (no longer mission entities, untamed) instead
+of deleting them, so its game takes them as its own ambient peds and the next pass shares them; the
+old host, now a follower, clears its own in the area as it does already. Whether a released copy of
+this build carries on as an ambient ped (and drops the copy's invincibility and calm) has to be seen
+in game first, so it is left for a game session.
+
+**Tests.** `a_shared_ambient_car_can_stand_for_anothers` (loopback) now also waits for the two
+compass rows.
+
+**In game.** Two players near each other: the follower's compass starts with "shared world:
+*host*'s", the host's with "shared world: yours"; walk apart past about 100 m and the rows go.
