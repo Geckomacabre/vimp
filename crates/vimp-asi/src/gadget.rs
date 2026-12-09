@@ -1,10 +1,13 @@
 //! Gadgets on other players' copies: the fishing rod, binoculars and flashlight.
 //!
-//! The game will not give these to a copy through the give wrapper (the give ends and the copy
-//! does not have them), so a copy whose player holds one has its guns put away and the gadget's
-//! model made as an object and attached to its right hand, as the title's scripts attach a hand
-//! prop: the PH_R_Hand bone (tag 7966), no offset, no rotation. At most one prop per copy; it
-//! goes when the held weapon changes, when the copy is removed or gone, and when vimp unloads.
+//! A copy is given its player's gadget for real, as a weapon (see `give_args` in `game`): asked
+//! with no ammo count, as the title's scripts give these to their own peds, the game puts it in
+//! the copy's inventory and hand with its grip and hold animations. This module is the fallback
+//! when that give fails (larp cannot give, the give could not start, or the game refused the
+//! gadget): the copy's guns are put away and the gadget's model is made as an object and
+//! attached to its right hand, as the title's scripts attach a hand prop: the PH_R_Hand bone
+//! (tag 7966), no offset, no rotation. At most one prop per copy; it goes when the held weapon
+//! changes, when the copy is removed or gone, and when vimp unloads.
 //!
 //! The objects come from vimp's spawn queue (the title's own object wrapper, which streams the
 //! model itself). Model keys: the 64-bit model key, else the name's joaat (the asset index's
@@ -30,6 +33,11 @@ pub const SKEL_R_HAND: u64 = 0x590E;
 const MAX_PROPS: usize = 64;
 /// Live props are checked this often: a copy gone without being removed takes its prop along.
 const CHECK_EVERY: Duration = Duration::from_secs(1);
+
+/// Whether `weapon` is one of the gadgets (no ammo; a prop when the give fails).
+pub fn is_gadget(weapon: u32) -> bool {
+    prop_name(weapon).is_some()
+}
 
 /// The prop model's name for a gadget.
 pub fn prop_name(weapon: u32) -> Option<&'static str> {
@@ -323,6 +331,8 @@ mod tests {
         assert_eq!(prop_name(BINOCULARS), Some("w_kit_binoculars_01"));
         assert_eq!(prop_name(FLASHLIGHT), Some("w_kit_torch_01"));
         assert_eq!(prop_name(0x241C_85A2), None, "a gun is not a gadget");
+        assert!(is_gadget(ROD) && is_gadget(BINOCULARS) && is_gadget(FLASHLIGHT));
+        assert!(!is_gadget(0x241C_85A2) && !is_gadget(0), "guns and nothing are not gadgets");
         let m = prop_models(ROD).unwrap();
         assert_eq!(m[0], model_key("w_sports_fishingrod_01_rod_01"));
         assert_eq!(m[1], 0x4474_06AA, "the asset index's joaat");

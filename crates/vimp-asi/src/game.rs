@@ -87,14 +87,28 @@ const IK_ARM_R: u64 = 4;
 /// Where a pointing arm aims: this far along the camera (m).
 const POINT_RANGE: f32 = 1000.0;
 
+/// The ammo a give asks for (+0x1C, mode 1: this many). A count above 0 asks for that much of the
+/// item's ammo, and the game refuses an item that has none: the gadgets (rod, binoculars,
+/// flashlight) ended "given" yet not owned with 9999 (2026-12-09). They are asked with -1, no
+/// ammo, as the title's scripts give them to their own peds; guns get 9999.
+fn give_ammo(weapon: u32) -> u32 {
+    if gadget::is_gadget(weapon) { u32::MAX } else { 9999 }
+}
+
+/// Whether an ended give was a refusal by the game: it finished, the copy is there and does
+/// not have the item. A timeout, a gone copy or an unknown answer is not.
+fn gadget_refused_by(finished: bool, exists: bool, has: Option<bool>) -> bool {
+    finished && exists && has == Some(false)
+}
+
 /// The give wrapper's cells: the ped (2), the 48-byte give request by value (weapon +0x10, ammo
-/// mode 1 at +0x18, ammo +0x1C, slot 0xE4DF46D5 at +0x24, equip +0x28: 1 in hand, 0 stowed),
-/// token 0, the task type.
+/// mode 1 at +0x18, ammo +0x1C by item kind ([`give_ammo`]), slot 0xE4DF46D5 at +0x24, equip
+/// +0x28: 1 in hand, 0 stowed), token 0, the task type.
 fn give_args(ped: GameRef, weapon: u32, equip: bool) -> [u64; 13] {
     let mut b = [0u8; 48];
     b[0x10..0x14].copy_from_slice(&weapon.to_le_bytes());
     b[0x18..0x1C].copy_from_slice(&1u32.to_le_bytes());
-    b[0x1C..0x20].copy_from_slice(&9999u32.to_le_bytes());
+    b[0x1C..0x20].copy_from_slice(&give_ammo(weapon).to_le_bytes());
     b[0x24..0x28].copy_from_slice(&0xE4DF_46D5u32.to_le_bytes());
     b[0x28..0x2C].copy_from_slice(&u32::from(equip).to_le_bytes());
     let mut a = [0u64; 13];
@@ -379,6 +393,9 @@ pub struct LarpGame {
     /// Gives the script thread was not ready for: ped, weapon, tries.
     give_retry: Vec<(GameRef, u32, u32)>,
     give_off: bool,
+    /// Gadgets the game refused to give a copy (the give finished, the copy did not have it):
+    /// shown as props from then on, without asking again.
+    gadget_refused: std::collections::HashSet<u32>,
     /// The weapon each copy is to hold (its player's; UNARMED put away): a give ending for it
     /// puts it in the hand, any other give leaves the hand as it is.
     held: HashMap<GameRef, u32>,
@@ -534,6 +551,7 @@ impl LarpGame {
             held_logged: 0,
             give_retry: Vec::new(),
             give_off: false,
+            gadget_refused: std::collections::HashSet::new(),
             held: HashMap::new(),
             stow_queue: VecDeque::new(),
             stowing: HashMap::new(),
@@ -1131,6 +1149,7 @@ impl LarpGame {
                     self.give_retry.remove(i);
                     self.given.remove(&(ped, weapon));
                     self.stow_ended(ped, weapon, false);
+                    self.gadget_fallback(ped, weapon, "its give could not start in 20 tries");
                 } else {
                     self.give_retry[i].2 = tries + 1;
                 }
@@ -1184,6 +1203,16 @@ impl LarpGame {
                 self.given.remove(&(ped, weapon));
             }
             self.stow_ended(ped, weapon, ok);
+            if gadget::is_gadget(weapon) {
+                if ok {
+                    ffi::log(&format!("vimp: gadget: {weapon:#010x} given to a player's copy for real (no prop)"));
+                } else {
+                    if gadget_refused_by(finished, exists, has) && self.gadget_refused.insert(weapon) {
+                        ffi::log(&format!("vimp: gadget: the game refused {weapon:#010x} to a player's copy: copies show it as a prop from now on"));
+                    }
+                    self.gadget_fallback(ped, weapon, if finished { "the game did not give it" } else { "its give timed out" });
+                }
+            }
             // The hand: the copy's player's weapon (a stowed give may have taken it), or put away
             // again as the scripts put the story characters' weapons away.
             if let Some(&h) = self.held.get(&ped)
@@ -1579,6 +1608,35 @@ impl LarpGame {
 
     pub fn uptime_ms(&self) -> u64 {
         self.started.elapsed().as_millis() as u64
+    }
+
+    /// The weapon `ped` is to hold, remembered (a give ending for it puts it in the hand).
+    fn remember_held(&mut self, ped: GameRef, w: u32) {
+        if self.held.len() > 256 {
+            self.held.clear();
+        }
+        self.held.insert(ped, w);
+    }
+
+    /// A gadget the copy could not be given, while it is still what the copy is to hold
+    /// (`gadget_props`): its guns are put away and the gadget is shown as a prop in its right
+    /// hand (`gadget`).
+    fn gadget_fallback(&mut self, ped: GameRef, weapon: u32, why: &str) {
+        if !self.gadget_props || !gadget::is_gadget(weapon) || self.held.get(&ped) != Some(&weapon) {
+            return;
+        }
+        self.with_gadgets(|p, g| p.set(g, ped, weapon));
+        let unarmed = self.unarmed(ped);
+        self.held.insert(ped, unarmed);
+        self.put_away(ped, unarmed);
+        if self.hidden.len() > 256 {
+            self.hidden.clear();
+        }
+        if self.weapon_hide && self.hidden.insert(ped) {
+            self.n.call("SET_PED_CURRENT_WEAPON_VISIBLE", &weapon_visible_args(ped, false));
+        }
+        self.check_hand(ped, 0);
+        ffi::log(&format!("vimp: weapons: a player's copy holds gadget {weapon:#010x} as a prop ({why}): its guns put away (gadget_props = 1)"));
     }
 }
 
@@ -2102,18 +2160,23 @@ impl Game for LarpGame {
     /// alone left the gun in a copy's hand (2026-12-09). The hand is read back and logged a moment
     /// later (pump_weapon_checks).
     ///
-    /// A gadget (`gadget_props`): the game will not give it to a copy, so the copy's guns are put
-    /// away and the gadget is shown as a prop in its right hand (`gadget`); any other weapon
-    /// removes that prop.
+    /// A gadget (rod, binoculars, flashlight) is given and drawn like a gun ([`give_ammo`] asks it
+    /// without ammo), so the copy holds it with the game's grip and hold animations. Should that
+    /// fail (`gadget_props`), it is shown as a prop instead ([`Self::gadget_fallback`]); a gadget
+    /// the game refused, or any gadget when larp cannot give, goes straight to the prop. Any
+    /// draw removes the copy's earlier prop.
     fn ped_weapon(&mut self, ped: GameRef, weapon: u32) {
-        let gadget = self.gadget_props && self.with_gadgets(|p, g| p.set(g, ped, weapon));
-        let unarmed = self.unarmed(ped);
-        let put_away = gadget || self.is_unarmed(ped, weapon);
-        let w = if put_away { unarmed } else { weapon };
-        if self.held.len() > 256 {
-            self.held.clear();
+        let is_gadget = gadget::is_gadget(weapon);
+        if is_gadget && self.gadget_props && (self.give_off || self.gadget_refused.contains(&weapon)) {
+            self.remember_held(ped, weapon);
+            let why = if self.give_off { "larp cannot give" } else { "the game refused it before" };
+            self.gadget_fallback(ped, weapon, why);
+            return;
         }
-        self.held.insert(ped, w);
+        self.with_gadgets(|p, g| p.drop_ped(g, ped, "its player holds something else"));
+        let put_away = self.is_unarmed(ped, weapon);
+        let w = if put_away { self.unarmed(ped) } else { weapon };
+        self.remember_held(ped, w);
         if put_away {
             self.put_away(ped, w);
             if self.hidden.len() > 256 {
@@ -2126,19 +2189,24 @@ impl Game for LarpGame {
             if self.hidden.remove(&ped) {
                 self.n.call("SET_PED_CURRENT_WEAPON_VISIBLE", &weapon_visible_args(ped, true));
             }
-            if self.give_weapon(ped, w) == Give::Had {
-                self.n.call("SET_CURRENT_PED_WEAPON", &hold_args(ped, w));
+            match self.give_weapon(ped, w) {
+                Give::Had => {
+                    self.n.call("SET_CURRENT_PED_WEAPON", &hold_args(ped, w));
+                }
+                Give::Off if is_gadget => {
+                    self.check_hand(ped, w);
+                    self.gadget_fallback(ped, w, "larp cannot give");
+                    return;
+                }
+                _ => {}
             }
         }
         self.check_hand(ped, if put_away { 0 } else { w });
-        if gadget {
-            ffi::log(&format!("vimp: weapons: a player's copy holds gadget {weapon:#010x}: its guns put away, the gadget shown as a prop (gadget_props = 1)"));
-            return;
-        }
         ffi::log(&format!(
-            "vimp: weapons: a player's copy {} {w:#010x}{}",
+            "vimp: weapons: a player's copy {} {w:#010x}{}{}",
             if put_away { "puts its weapon away (holster), unarmed" } else { "draws" },
-            if put_away && self.weapon_hide { " (and hides the hand's weapon: weapon_hide = 1)" } else { "" }
+            if put_away && self.weapon_hide { " (and hides the hand's weapon: weapon_hide = 1)" } else { "" },
+            if is_gadget { " (a gadget, given for real with no ammo; a prop should the give fail)" } else { "" }
         ));
     }
 
@@ -3121,10 +3189,46 @@ mod tests {
         let a = give_args([7, 8], 0xCCCA_787D, false);
         assert_eq!((a[0], a[1], a[9]), (7, 8, 0xF80));
         assert_eq!(a[2 + 2] as u32, 0xCCCA_787D, "weapon at +0x10");
-        assert_eq!((a[2 + 3] as u32, (a[2 + 3] >> 32) as u32), (1, 9999), "ammo mode, ammo");
+        assert_eq!((a[2 + 3] as u32, (a[2 + 3] >> 32) as u32), (1, u32::MAX), "ammo mode 1, no ammo (-1) for a gadget");
         assert_eq!((a[2 + 4] >> 32) as u32, 0xE4DF_46D5, "slot at +0x24");
         assert_eq!(a[2 + 5] as u32, 0, "stowed: equip 0 at +0x28");
         assert_eq!(give_args([7, 8], 1, true)[2 + 5] as u32, 1, "in hand: equip 1");
+    }
+
+    /// The give request by item kind: a gun with 9999 ammo, each gadget with none (-1), as the
+    /// scripts give them; the rest of the request alike (mode 1, +0x14/+0x20/+0x2C zero, slot
+    /// 0xE4DF46D5, equip as asked).
+    #[test]
+    fn give_request_by_item_kind() {
+        let bytes = |a: &[u64; 13]| -> Vec<u8> { a[2..8].iter().flat_map(|c| c.to_le_bytes()).collect() };
+        let u32_at = |b: &[u8], off: usize| u32::from_le_bytes(b[off..off + 4].try_into().unwrap());
+        for (w, ammo) in [(0x241C_85A2, 9999), (gadget::ROD, u32::MAX), (gadget::BINOCULARS, u32::MAX), (gadget::FLASHLIGHT, u32::MAX)] {
+            assert_eq!(give_ammo(w), ammo, "{w:#x}");
+            for equip in [false, true] {
+                let a = give_args([7, 8], w, equip);
+                assert_eq!((a[0], a[1], a[8], a[9], a[10], a[11], a[12]), (7, 8, 0, 0xF80, 0, 0, 0), "{w:#x}: ped, token 0, task type");
+                let b = bytes(&a);
+                assert!(b[..0x10].iter().all(|&x| x == 0), "{w:#x}: head zero");
+                assert_eq!(u32_at(&b, 0x10), w, "item at +0x10");
+                assert_eq!(u32_at(&b, 0x14), 0, "no catalog item at +0x14");
+                assert_eq!(u32_at(&b, 0x18), 1, "mode 1: the count as given");
+                assert_eq!(u32_at(&b, 0x1C), ammo, "{w:#x}: ammo by kind");
+                assert_eq!(u32_at(&b, 0x20), 0, "no ammo type at +0x20");
+                assert_eq!(u32_at(&b, 0x24), 0xE4DF_46D5, "slot");
+                assert_eq!(u32_at(&b, 0x28), u32::from(equip), "equip");
+                assert_eq!(u32_at(&b, 0x2C), 0);
+            }
+        }
+    }
+
+    /// Only a finished give whose copy is there and answers "no" is a refusal.
+    #[test]
+    fn a_refusal_is_a_finished_give_without_the_item() {
+        assert!(gadget_refused_by(true, true, Some(false)));
+        assert!(!gadget_refused_by(false, true, Some(false)), "timed out");
+        assert!(!gadget_refused_by(true, false, None), "copy gone");
+        assert!(!gadget_refused_by(true, true, None), "unknown");
+        assert!(!gadget_refused_by(true, true, Some(true)), "given");
     }
 
     /// The copies' weapon calls take the layouts and cell counts the game's scripts use.
@@ -3177,20 +3281,26 @@ mod tests {
         assert!(g.stow_queue.is_empty() && g.stowing.is_empty() && g.giving.is_empty());
     }
 
-    /// A gadget is not given: the copy's guns are put away and its prop asked for; without larp
-    /// the request fails cleanly and nothing stays tracked. Off, a gadget is given as before.
+    /// A gadget is given like a gun; without larp the give is off, so it falls back to the prop:
+    /// the copy's guns put away and its prop asked for, and later draws of it go straight to the
+    /// prop. The request fails cleanly without larp and nothing stays tracked. Off, a gadget is
+    /// only given.
     #[test]
-    fn a_gadget_is_a_prop_not_a_give() {
+    fn a_gadget_is_given_and_falls_back_to_a_prop() {
         let mut g = LarpGame::new();
         g.ped_weapon([1, 2], gadget::ROD);
-        assert_eq!(g.held.get(&[1, 2]), Some(&UNARMED), "guns put away");
-        assert!(g.giving.is_empty() && g.give_retry.is_empty() && !g.given.contains(&([1, 2], gadget::ROD)), "no give");
+        assert!(g.give_off, "the give was tried (and larp is missing)");
+        assert_eq!(g.held.get(&[1, 2]), Some(&UNARMED), "fallback: guns put away");
+        assert!(g.giving.is_empty() && g.give_retry.is_empty() && !g.given.contains(&([1, 2], gadget::ROD)));
         assert_eq!(g.gadgets.len(), 1);
         assert_eq!(g.spawns.len(), 1, "one prop asked for");
         assert_eq!(g.spawns[0].kind, EntityKind::Object);
         assert_eq!(g.spawns[0].model, vimp_proto::model::model_key("w_sports_fishingrod_01_rod_01"));
+        assert_eq!(g.weapon_checks.len(), 1);
+        assert_eq!(g.weapon_checks[0].1, 0, "checked as put away");
         g.ped_weapon([1, 2], gadget::ROD);
         assert_eq!(g.spawns.len(), 1, "the same gadget again asks nothing more");
+        assert_eq!(g.held.get(&[1, 2]), Some(&UNARMED));
         g.pump_spawns();
         assert_eq!(g.gadgets.len(), 0, "failed without larp: nothing tracked");
         assert!(g.spawns.is_empty() && g.finished.is_empty(), "no request left behind");
@@ -3199,6 +3309,28 @@ mod tests {
         off.ped_weapon([1, 2], gadget::ROD);
         assert_eq!(off.held.get(&[1, 2]), Some(&gadget::ROD), "off: held as a weapon");
         assert!(off.spawns.is_empty() && off.gadgets.len() == 0);
+    }
+
+    /// A gadget the game refused before goes straight to the prop without a give; a gun drawn
+    /// next drops the prop; the fallback leaves alone a copy that holds something else by then.
+    #[test]
+    fn a_refused_gadget_is_a_prop_and_a_gun_drops_it() {
+        let mut g = LarpGame::new();
+        g.gadget_refused.insert(gadget::FLASHLIGHT);
+        g.ped_weapon([1, 2], gadget::FLASHLIGHT);
+        assert!(!g.give_off, "no give tried");
+        assert!(g.given.is_empty() && g.giving.is_empty() && g.give_retry.is_empty());
+        assert_eq!(g.gadgets.len(), 1, "the prop at once");
+        assert_eq!(g.spawns[0].model, vimp_proto::model::model_key("w_kit_torch_01"));
+        assert_eq!(g.held.get(&[1, 2]), Some(&UNARMED));
+        g.ped_weapon([1, 2], 0x5875_B5DC);
+        assert_eq!(g.gadgets.len(), 0, "a gun drops the prop");
+        assert_eq!(g.held.get(&[1, 2]), Some(&0x5875_B5DC));
+        g.gadget_fallback([1, 2], gadget::BINOCULARS, "late");
+        assert_eq!(g.gadgets.len(), 0, "not held any more: no prop");
+        assert_eq!(g.held.get(&[1, 2]), Some(&0x5875_B5DC), "the hand left alone");
+        g.gadget_fallback([1, 2], 0x5875_B5DC, "a gun");
+        assert_eq!(g.gadgets.len(), 0, "a gun never becomes a prop");
     }
 
     #[test]
