@@ -180,6 +180,8 @@ pub struct LarpGame {
     /// give tasks still running: ped, weapon, task, pin, started.
     given: std::collections::HashSet<(GameRef, u32)>,
     giving: Vec<(GameRef, u32, u64, u64, Instant)>,
+    /// The local player's held weapon as last logged (a change is logged once, for the log).
+    held_logged: u32,
     /// Gives the script thread was not ready for: ped, weapon, tries.
     give_retry: Vec<(GameRef, u32, u32)>,
     give_off: bool,
@@ -266,6 +268,7 @@ impl LarpGame {
             horns: HashMap::new(),
             given: std::collections::HashSet::new(),
             giving: Vec::new(),
+            held_logged: 0,
             give_retry: Vec::new(),
             give_off: false,
             steadied: false,
@@ -312,10 +315,16 @@ impl LarpGame {
     fn current_weapon(&mut self, ped: GameRef) -> u32 {
         let mut out = [0u64; 4];
         let p = out.as_mut_ptr() as u64;
-        match self.n.call("GET_CURRENT_PED_WEAPON", &[ped[0], ped[1], p, 0, 0]) {
+        let w = match self.n.call("GET_CURRENT_PED_WEAPON", &[ped[0], ped[1], p, 0, 0]) {
             Some(_) => out[0] as u32,
             None => 0,
+        };
+        if w != self.held_logged {
+            // Which hash a held tool (binoculars, flashlight) reads as, for the copies.
+            self.held_logged = w;
+            ffi::log(&format!("vimp: you hold weapon {w:#010x}"));
         }
+        w
     }
 
     /// Ammo for `weapon`: GET_PED_AMMO_TYPE_FROM_WEAPON(ped, weapon) then
@@ -677,6 +686,7 @@ impl LarpGame {
                     self.given.clear();
                 }
                 self.giving.push((ped, weapon, task, pin, Instant::now()));
+                ffi::log(&format!("vimp: weapons: giving {weapon:#010x} to a player's ped"));
                 true
             }
             Err(rc) => {
