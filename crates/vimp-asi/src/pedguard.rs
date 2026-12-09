@@ -1,0 +1,57 @@
+//! Ped commands that crash on a ped missing one of its parts (build b99f876b; RVAs from the
+//! image's preferred base 0x140000000). Found by ReVIved-MP (DerpyLeader): the game keeps far
+//! pedestrians in a simplified form without some components, and a few commands look a component
+//! up and use it without checking it is there. Each such component is looked up first here with
+//! the title's own lookup (by the ped object's id at +0x9C); without it the command is not made.
+//!
+//! - HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY on a ped reads the component of lookup RVA 0x4F03110.
+//! - CLEAR_PED_TASKS_IMMEDIATELY reads the component of lookup RVA 0x4E59150.
+
+use std::sync::OnceLock;
+
+/// A component lookup: its address and its first 16 bytes (ped ids only; the jump differs).
+pub struct Part {
+    rva: usize,
+    head: [u8; 16],
+    ok: OnceLock<bool>,
+}
+
+pub static DAMAGE: Part = Part { rva: 0x4F0_3110, head: *b"\x89\xc8\x25\x00\x00\x3e\x00\x3d\x00\x00\x06\x00\x75\x23\x81\xe1", ok: OnceLock::new() };
+pub static CLEAR_TASKS: Part = Part { rva: 0x4E5_9150, head: *b"\x89\xc8\x25\x00\x00\x3e\x00\x3d\x00\x00\x06\x00\x75\x3a\x81\xe1", ok: OnceLock::new() };
+
+/// A ped's object id is a ped's (the type bits these lookups test).
+pub fn is_ped_id(id: u32) -> bool {
+    id & 0x3E_0000 == 0x6_0000
+}
+
+/// Whether `ped` has the part (None: not a ped now, or not this build: ask as before).
+pub fn has(ped: [u64; 2], part: &Part) -> Option<bool> {
+    crate::vehctl::with_ped(ped, |base, object| {
+        let ok = *part.ok.get_or_init(|| {
+            let mut b = [0u8; 16];
+            crate::look::guarded_read((base + part.rva) as u64, &mut b) && b == part.head
+        });
+        // SAFETY: a live ped object under the script lock (`with_ped`).
+        let id = unsafe { crate::vehctl::object_id(object) };
+        if !ok || !is_ped_id(id) {
+            return None;
+        }
+        // SAFETY: the title's lookup (bytes checked) with a ped id, as its ped commands call it.
+        let comp = unsafe {
+            let lookup: unsafe extern "C" fn(u32) -> u64 = std::mem::transmute(base + part.rva);
+            lookup(id)
+        };
+        Some(comp != 0)
+    })
+    .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn ped_ids_by_type_bits() {
+        assert!(super::is_ped_id(0x6_1234));
+        assert!(!super::is_ped_id(0x4_1234), "a vehicle's");
+        assert!(!super::is_ped_id(0));
+    }
+}

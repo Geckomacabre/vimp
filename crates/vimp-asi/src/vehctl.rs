@@ -85,15 +85,34 @@ type ReadKey = unsafe extern "C" fn(usize, *mut u64, u64);
 /// Runs `f` with the vehicle's object (image base, object), under the script lock; None when the
 /// reference is not a vehicle now.
 pub(crate) fn with_object<R>(vehicle: [u64; 2], f: impl FnOnce(usize, usize) -> R) -> Option<R> {
+    with_resolved(VEHICLE, vehicle, f)
+}
+
+/// The ped resolver: reference -> ped object or null (IsA ped), as the ped natives call it.
+const PED: usize = 0x526_E340;
+const PED_HEAD: [u8; 16] = *b"\x56\x48\x83\xec\x20\xe8\x86\x8f\x1c\xfb\x48\x85\xc0\x74\x1e\x48";
+
+/// As [`with_object`], for a ped.
+pub(crate) fn with_ped<R>(ped: [u64; 2], f: impl FnOnce(usize, usize) -> R) -> Option<R> {
+    static OK: OnceLock<bool> = OnceLock::new();
+    let base = base()?;
+    let mut b = [0u8; 16];
+    if !*OK.get_or_init(|| crate::look::guarded_read((base + PED) as u64, &mut b) && b == PED_HEAD) {
+        return None;
+    }
+    with_resolved(PED, ped, f)
+}
+
+fn with_resolved<R>(resolver: usize, entity: [u64; 2], f: impl FnOnce(usize, usize) -> R) -> Option<R> {
     let base = base()?;
     // SAFETY: the title's functions at the addresses checked above, called as its vehicle natives
     // call them (Win64), from a plugin tick (a script thread); the lock is recursive.
     unsafe {
         let lock: Lock = std::mem::transmute(base + LOCK);
         let unlock: Lock = std::mem::transmute(base + UNLOCK);
-        let resolve: Vehicle = std::mem::transmute(base + VEHICLE);
+        let resolve: Vehicle = std::mem::transmute(base + resolver);
         lock(base + LOCK_OBJECT);
-        let object = resolve(&vehicle);
+        let object = resolve(&entity);
         let r = (object != 0).then(|| f(base, object));
         unlock(base + LOCK_OBJECT);
         r

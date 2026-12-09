@@ -127,3 +127,24 @@ and hold a crouched, still body with a **timed duck** (2.6 s), given again every
 **In game:** stand on a car roof: the other player's copy of you is up there within half a second.
 Climb a wall or vault a fence: the copy climbs. With `stance_sync = 1`, crouch and stand still: the
 copy stays crouched. Jumps: still the open question vimp's log already tracks ("rose N m").
+
+## 5. Further items
+
+### 5a. Ped commands that crash on far, simplified peds (their "guards for three game natives")
+
+**Their finding** (README "Achievements log" 2026-12-07 night; code in
+[dedicated.rs](https://github.com/DerpyLeader/ReVIved-MP/blob/main/client/src/game/dedicated.rs),
+the ped component checks): far pedestrians are kept in a simplified form that lacks some
+components, and a few commands look a component up and use it unchecked: IS_PED_IN_WRITHE,
+GET_ITEM_INTERACTION_STATE, the task-giving helper, CLEAR_PED_TASKS_IMMEDIATELY and
+HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY (the last two named with their lookups).
+
+**vimp** calls two of them: HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY on every replica that lost health
+(adopted game peds included), and CLEAR_PED_TASKS_IMMEDIATELY when a copy leaves a car.
+`crates/vimp-asi/src/pedguard.rs` looks the component up first with the title's own lookup
+(0x4F03110 and 0x4E59150, by the ped object's id at +0x9C, which the title's own callers pass) and
+skips the command for a ped without it. vimp does not call the other three.
+
+**Tests:** `pedguard::tests` (ped ids by their type bits). The lookups themselves need the game.
+
+**In game:** nothing to see when it works; a crash in those commands should no longer happen.

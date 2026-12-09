@@ -28,7 +28,7 @@ use vimp_script::natives::{c2f, f2c, pack_xy, sdk_hash, vec_of};
 
 use crate::carlook::{self, CarLooks};
 use crate::ffi;
-use crate::{bag, pending};
+use crate::{bag, pedguard, pending};
 use crate::look::{Dresser, LookNatives, Worn, guarded_read, parse_worn};
 
 /// The title's "native" script program and its creation wrappers (build b99f876b74d4a77f).
@@ -1543,6 +1543,8 @@ impl Game for LarpGame {
             Some(v) => {
                 self.n.call("SET_PED_INTO_VEHICLE", &[ped[0], ped[1], v[0], v[1], i64::from(seat) as u64]);
             }
+            // Not on a ped without the part the command reads unchecked (see `pedguard`).
+            None if pedguard::has(ped, &pedguard::CLEAR_TASKS) == Some(false) => {}
             None => {
                 self.n.call("CLEAR_PED_TASKS_IMMEDIATELY", &[ped[0], ped[1], 0, 0]);
             }
@@ -1608,6 +1610,10 @@ impl Game for LarpGame {
 
     /// HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY(victim, attacker, 1, 1): the game's scripts.
     fn damaged_by(&mut self, victim: GameRef, attacker: GameRef) -> bool {
+        // A simplified ped (far off) lacks the part the command reads unchecked (see `pedguard`).
+        if pedguard::has(victim, &pedguard::DAMAGE) == Some(false) {
+            return false;
+        }
         self.n.call("HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY", &[victim[0], victim[1], attacker[0], attacker[1], 1, 1]).is_some_and(|r| r[0] & 0xFF != 0)
     }
 
