@@ -250,6 +250,17 @@ pub trait Game {
     fn free_seat(&mut self, _vehicle: GameRef) -> Option<i8> {
         None
     }
+    /// The vehicle a ped is getting into and the seat it is going for (-1 the driver's), while it
+    /// gets in.
+    fn entering(&mut self, _ped: GameRef) -> Option<(GameRef, i8)> {
+        None
+    }
+    /// Who sits in a seat of a vehicle (-1 the driver's).
+    fn seat_occupant(&mut self, vehicle: GameRef, seat: i8) -> Option<GameRef> {
+        if seat == -1 { self.vehicle_driver(vehicle) } else { None }
+    }
+    /// The ped stops what it is doing (getting in, here).
+    fn stop_tasks(&mut self, _ped: GameRef) {}
     // ---- time and weather (`world_sync = 1`). The defaults know nothing and do nothing.
 
     /// The game clock: hours, minutes, seconds.

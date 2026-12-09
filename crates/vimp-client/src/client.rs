@@ -337,6 +337,8 @@ pub struct Client {
     remotes: BTreeMap<u16, Remote>,
     /// When the next "your vehicle is not sent" line may be logged.
     next_vehicle_warn_ms: u64,
+    /// The next look at the seat the local player is getting into ([`Client::jack_guard`]).
+    next_jack_check_ms: u64,
     /// States of the vehicle we sit in sent since the last report, and when the next report is.
     my_vehicle_sent: u32,
     /// The last cars the local player sat in: never removed to make room for a copy.
@@ -453,6 +455,7 @@ impl Client {
             started: Instant::now(),
             remotes: BTreeMap::new(),
             next_vehicle_warn_ms: 0,
+            next_jack_check_ms: 0,
             my_vehicle_sent: 0,
             used_vehicles: Vec::new(),
             next_vehicle_report_ms: 0,
@@ -662,6 +665,41 @@ impl Client {
         self.left_session = true;
         let now = self.now_ms();
         self.ui.add_chat("vimp", "left the session: story mode (online play starts from the vimp launcher)", 0x9FD8FF, now);
+    }
+
+    /// The local player going for a seat where another player's copy sits would pull the copy out,
+    /// and the copy is seated again a second later: a tug of war that throws both about. Four
+    /// times a second, while getting in: such a seat is given up for a free one in the same car.
+    fn jack_guard(&mut self, now_ms: u64) {
+        if now_ms < self.next_jack_check_ms {
+            return;
+        }
+        self.next_jack_check_ms = now_ms + 250;
+        let Some(local) = self.world.borrow().local else { return };
+        let copies: HashSet<GameRef> = self
+            .remotes
+            .values()
+            .filter_map(|r| match r.ped {
+                Slot::Live { entity, .. } => Some(entity),
+                _ => None,
+            })
+            .collect();
+        if copies.is_empty() {
+            return;
+        }
+        let mut g = self.game.borrow_mut();
+        let Some((vehicle, seat)) = g.entering(local.ped) else { return };
+        if !g.seat_occupant(vehicle, seat).is_some_and(|p| copies.contains(&p)) {
+            return;
+        }
+        g.stop_tasks(local.ped);
+        let free = g.free_seat(vehicle);
+        if let Some(s) = free {
+            g.ped_enter(local.ped, vehicle, s);
+        }
+        drop(g);
+        let to = free.map_or("no free seat: stopped".to_string(), |s| format!("sent to seat {s}"));
+        self.log(&format!("vimp: the seat you went for has another player in it: {to} (jack guard)"));
     }
 
     /// A goodbye the embedder keeps for when the game's process ends with no frame to come (see
@@ -1188,6 +1226,7 @@ impl Client {
             self.requests();
             t = self.tick_times.part("scripts", t);
             self.remote_players(now_ms);
+            self.jack_guard(now_ms);
             t = self.tick_times.part("players", t);
             self.net_entities(now_ms);
             t = self.tick_times.part("entities", t);

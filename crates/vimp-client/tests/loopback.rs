@@ -1908,3 +1908,43 @@ fn soak_eight_players_coming_and_going() {
     assert!(rejoins >= 1);
     println!("soak: {secs} s, {rejoins} rejoins, all eight in");
 }
+
+/// Bob goes for the driver's seat of Ann's car while her copy sits in it: he is sent to a free
+/// seat instead of pulling her copy out (their A111 jack guard). A seat with nobody in it, or an
+/// NPC, is left alone.
+#[test]
+fn getting_into_a_players_seat_takes_a_free_one() {
+    let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
+    let a = rig.add("Ann", [100.0, 200.0, 30.0], "");
+    let b = rig.add("Bob", [106.0, 200.0, 30.0], "");
+    rig.until("both joined", |r| [a, b].iter().all(|i| r.c(*i).phase == Phase::Ready));
+    let ida = rig.c(a).me();
+    rig.until("each has the other's ped", |r| [a, b].iter().all(|i| r.c(*i).remote_peds().len() == 1));
+    let car = {
+        let mut g = rig.g(a);
+        let car = g.make(EntityKind::Vehicle, CAR, [103.0, 200.0, 30.0], 0.0);
+        g.local_vehicle = Some(car);
+        car
+    };
+    rig.until("the car is networked", |r| r.c(a).entity_refs().iter().any(|(_, _, g)| *g == Some(car)));
+    let net = rig.c(a).entity_refs().iter().find(|(_, _, g)| *g == Some(car)).unwrap().0;
+    let copy = |r: &Rig| r.c(b).entity_refs().iter().find(|(id, _, _)| *id == net).and_then(|e| e.2);
+    let ann_at_bobs = |r: &Rig| r.c(b).remote_peds().iter().find(|(id, _)| *id == ida).map(|p| p.1);
+    rig.until("Bob sees Ann at the wheel", |r| {
+        let (Some(cc), Some(p)) = (copy(r), ann_at_bobs(r)) else { return false };
+        r.g(b).entities[&p].vehicle == Some((cc, -1))
+    });
+    let cc = copy(&rig).unwrap();
+    rig.g(b).board_tasks = true;
+    rig.g(b).local_entering = Some((cc, -1));
+    rig.run_for(400);
+    let me = rig.g(b).player.unwrap();
+    assert_eq!(rig.g(b).local_entering, None, "the getting-in was stopped");
+    assert!(rig.g(b).boardings.contains(&(me, Some((cc, 0)))), "sent to the free seat: {:?}", rig.g(b).boardings);
+    // A free seat: left alone.
+    rig.g(b).boardings.clear();
+    rig.g(b).local_entering = Some((cc, 1));
+    rig.run_for(400);
+    assert_eq!(rig.g(b).local_entering, Some((cc, 1)));
+    assert!(rig.g(b).boardings.iter().all(|(p, _)| *p != me), "{:?}", rig.g(b).boardings);
+}

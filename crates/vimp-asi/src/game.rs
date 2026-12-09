@@ -307,6 +307,8 @@ pub struct LarpGame {
     pub npc_outfits: bool,
     /// `aim_pose`: an aiming copy is given the game's aiming task, not only turned (unconfirmed).
     pub aim_pose: bool,
+    /// `jack_guard` (on unless 0): [`Game::entering`] answers; off, it never does.
+    pub jack_guard: bool,
     /// Copies holding the aiming task: where they aim and when it was given.
     aims: HashMap<GameRef, ([f32; 3], Instant)>,
     npc_outfit_off: bool,
@@ -444,6 +446,7 @@ impl LarpGame {
             outfits: bag::Bags::outfits(),
             npc_outfits: false,
             aim_pose: false,
+            jack_guard: true,
             aims: HashMap::new(),
             npc_outfit_off: false,
             npc_outfit_reads: 0,
@@ -2121,6 +2124,35 @@ impl Game for LarpGame {
     fn free_seat(&mut self, v: GameRef) -> Option<i8> {
         let max = self.n.call("GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS", &[v[0], v[1]])?[0] as u32 as i32;
         (0..max.clamp(0, 15) as i8).find(|&seat| self.n.call("IS_VEHICLE_SEAT_FREE", &[v[0], v[1], i64::from(seat) as u64]).is_some_and(|r| r[0] & 0xFF != 0))
+    }
+
+    /// GET_VEHICLE_PED_IS_ENTERING(ped, 0) and GET_SEAT_PED_IS_TRYING_TO_ENTER(ped), called as
+    /// ReVIved-MP's jack guard calls them on this build (not yet seen here: `jack_guard = 0` turns
+    /// it off). Asked only of the local player, four times a second.
+    fn entering(&mut self, ped: GameRef) -> Option<(GameRef, i8)> {
+        if !self.jack_guard {
+            return None;
+        }
+        let r = self.n.call("GET_VEHICLE_PED_IS_ENTERING", &[ped[0], ped[1], 0])?;
+        let v = [r[0], r[1]];
+        if v == [0, 0] {
+            return None;
+        }
+        let seat = self.n.call("GET_SEAT_PED_IS_TRYING_TO_ENTER", &[ped[0], ped[1]])?[0] as u32 as i32;
+        (-1..=15).contains(&seat).then_some((v, seat as i8))
+    }
+
+    /// GET_PED_IN_VEHICLE_SEAT(v, seat).
+    fn seat_occupant(&mut self, vehicle: GameRef, seat: i8) -> Option<GameRef> {
+        let r = self.n.call("GET_PED_IN_VEHICLE_SEAT", &[vehicle[0], vehicle[1], i64::from(seat) as u64])?;
+        let p = [r[0], r[1]];
+        (p != [0, 0]).then_some(p)
+    }
+
+    /// CLEAR_PED_TASKS(ped, 0, 0): the local player stops getting in (no copy here: a copy's
+    /// tasks part is checked where it is cleared).
+    fn stop_tasks(&mut self, ped: GameRef) {
+        self.n.call("CLEAR_PED_TASKS", &[ped[0], ped[1], 0, 0]);
     }
 
     /// SET_ENTITY_AS_MISSION_ENTITY(v, 1, 1), as for vimp's own spawns, unless a script holds it

@@ -438,8 +438,8 @@ things a few times (A2, A106, A107, A119, A123, B102, B117); both are listed.
 | A92 | Grey areas: native handlers read in the exe | to check |
 | A93 | Two games on one PC; viewer tests | two games taken (T6); their scripted viewer jobs (a runner moving the camera and taking screenshots) are their test rig, n/a |
 | A94, A95 | A world car the other game lacks (a car made inside another) | taken (T2); vimp already used a same-model car on the spot (twins, 5 m) |
-| A96 | A standing player's changes reach the others late | to check |
-| A97 | Two-game list of small faults | to check |
+| A96 | A standing player's changes reach the others late | equal: vimp reads the local player every frame whatever the camera does and sends its state on a fixed schedule (20 a second), standing or not; their cause (no state while the idle camera runs) is not in vimp |
+| A97 | Two-game list of small faults | equal: a copy whose player got out is taken out and stays out (seated only while the state says a car); off while aiming standing is T1; held items are given as the real item, never a stand-in pistol (binoculars stay binoculars); a car copy on the local player is A94/A95 (T2) |
 | A98 | Gun type (two hashes per held item) | equal (round one, 5b) |
 | A99 | On-foot desync: wandering bodies | taken, the two rules vimp lacked (T1); the rest equal: vimp already places a copy more than `ped_snap` (3 m) off, or stuck for 2 s, or at another height |
 | A100 | Time of day from the server's clock | to check |
@@ -457,7 +457,7 @@ things a few times (A2, A106, A107, A119, A123, B102, B117); both are listed.
 | A108, B111 | Ambient ped outfits | taken (R3) |
 | A109, A119, A127, A128 | README, public copy, branding | n/a |
 | A110, B120 | An NPC's death on every screen | to check |
-| A111 | Players thrown about near others' cars | to check |
+| A111 | Players thrown about near others' cars | jack guard taken (T12, unconfirmed); the rest equal: cars vimp makes get the title's post-create (round one, 1), a car at rest where its owner's stands is left alone (no forced velocity), and traffic copies are the host's own cars |
 | A112 | NPC reader (tasks, scenario, item, pace, group, downed); activity on the wire | to check |
 | A113 | Weather sync | to check |
 | A114 | Vehicle condition | to check |
@@ -792,3 +792,28 @@ again, only the parting is sent, and the server sees "game closed".
 **In game.** Two players; one quits the game from its own menu (or the window's X): on the other
 screen their copy goes at once, with "left" in chat, not 10 s later. Killing the game in Task
 Manager still takes the 10 s.
+
+## T12. Getting into a seat another player sits in (their A111 jack guard)
+
+**What they found.** [ReVIved-MP](https://github.com/DerpyLeader/ReVIved-MP), A111: players were
+thrown about near others' cars. Among the causes, getting into a seat where another player's copy
+sat: the game pulled the copy out, their code seated it again, and the two fought. Their guard,
+while the local player gets in (GET_VEHICLE_PED_IS_ENTERING, GET_SEAT_PED_IS_TRYING_TO_ENTER), finds
+a copy in that seat, stops the getting-in and sends the player to the first free seat.
+
+**What vimp had.** The same tug of war: a copy pulled out of its seat is seated again within a
+second ("thrown out, jacked, the car remade").
+
+**What we did** (`Client::jack_guard`, four times a second): if the local player is getting into a
+seat where a remote player's copy sits, the getting-in is stopped (CLEAR_PED_TASKS on the local
+player) and the player is sent to a free passenger seat of the same car (`free_seat`,
+TASK_ENTER_VEHICLE), or just stopped if there is none. Seats with nobody or an NPC in them are left
+alone (carjacking NPCs still works). The two queries are called as theirs are on this build, but
+not yet seen in vimp: `jack_guard = 0` in vimp.ini turns it off.
+
+**Tests.** `getting_into_a_players_seat_takes_a_free_one` (loopback): Bob going for the driver's seat
+of his copy of Ann's car is stopped and sent to seat 0; going for a free seat is left alone.
+
+**In game.** Ann drives; Bob walks to her car and presses enter at the driver's door: he should go
+round to a passenger seat, Ann's copy staying at the wheel. The log says "the seat you went for has
+another player in it".

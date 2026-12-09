@@ -52,6 +52,9 @@ capture_key = F9
 ; Others' copies aiming take the game's aiming stance, not only face where they aim (1; not yet
 ; seen working, off by default).
 aim_pose = 0
+; Getting into a seat another player's copy sits in sends you to a free seat instead of pulling
+; the copy out (0: off; not yet seen working here).
+jack_guard = 1
 ; Two games on one PC (tools\two-games.ps1 sets it): the controllers this game reads. Empty or
 ; all: every pad; none: mouse and keyboard only; 1..4: only that controller.
 pad =

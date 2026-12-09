@@ -412,6 +412,7 @@ fn run() {
     larp.bag_sync = cfg.appearance.enabled && (ini.get("bag_sync").is_empty() || ini.flag("bag_sync"));
     larp.npc_outfits = cfg.appearance.enabled && cfg.population.npc_outfits;
     larp.aim_pose = ini.flag("aim_pose");
+    larp.jack_guard = ini.get("jack_guard").is_empty() || ini.flag("jack_guard");
     match pads::Pads::parse(ini.get("pad")) {
         Some(p) => ffi::log(&format!("vimp: {}", pads::install(p))),
         None => ffi::log(&format!("vimp: pad = {:?}: not all, none or 1-4; every controller works", ini.get("pad"))),

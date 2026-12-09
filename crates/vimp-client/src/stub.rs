@@ -111,6 +111,8 @@ pub struct StubGame {
     /// Peds get in and out of vehicles by task (`ped_enter` / `ped_leave`); the tasks given (the
     /// ped, the vehicle and seat getting in, None getting out). The test finishes them.
     pub board_tasks: bool,
+    /// The local player is getting into this vehicle's seat (`entering`), until seated or stopped.
+    pub local_entering: Option<(GameRef, i8)>,
     pub boardings: Vec<(GameRef, Option<(GameRef, i8)>)>,
     /// `closest_ambient` searches made.
     pub probes: u32,
@@ -732,6 +734,17 @@ impl Game for StubGame {
     }
     fn is_own_prop_near(&mut self, e: GameRef, at: [f32; 3], radius: f32) -> bool {
         self.own_props.contains(&e) && self.entities.get(&e).is_some_and(|x| ((x.pos[0] - at[0]).powi(2) + (x.pos[1] - at[1]).powi(2) + (x.pos[2] - at[2]).powi(2)).sqrt() <= radius)
+    }
+    fn entering(&mut self, ped: GameRef) -> Option<(GameRef, i8)> {
+        if Some(ped) == self.player { self.local_entering } else { None }
+    }
+    fn seat_occupant(&mut self, vehicle: GameRef, seat: i8) -> Option<GameRef> {
+        self.entities.iter().find(|(_, e)| e.vehicle == Some((vehicle, seat))).map(|(r, _)| *r)
+    }
+    fn stop_tasks(&mut self, ped: GameRef) {
+        if Some(ped) == self.player {
+            self.local_entering = None;
+        }
     }
     fn free_seat(&mut self, vehicle: GameRef) -> Option<i8> {
         let n = self.passenger_seats.get(&vehicle).copied().unwrap_or(3);
