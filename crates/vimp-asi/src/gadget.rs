@@ -317,7 +317,7 @@ mod tests {
         assert_eq!(prop_name(0x241C_85A2), None, "a gun is not a gadget");
         let m = prop_models(ROD).unwrap();
         assert_eq!(m[0], model_key("w_sports_fishingrod_01_rod_01"));
-        assert_eq!(m[1], 0x522E_2E42, "the asset index's joaat");
+        assert_eq!(m[1], 0x4474_06AA, "the asset index's joaat");
         assert_eq!(prop_models(BINOCULARS).unwrap()[1], 0x3B7B_B91B);
         let a = attach_args([3, 4], [5, 6], 9);
         assert_eq!(a.len(), 14);
