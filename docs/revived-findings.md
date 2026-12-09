@@ -466,7 +466,7 @@ things a few times (A2, A106, A107, A119, A123, B102, B117); both are listed.
 | A117 | The same NPCs on every screen | to check |
 | A118 | Area hosting, seamless hand-over, "whose area" | to check |
 | A119, B123 | A joiner's hits reach the host; rate budgets | taken (R1) |
-| A120 | Launcher | to check |
+| A120 | Launcher | equal or better: vimp's launcher has a server browser (LAN, internet list, favourites, history), direct connect, hosting with a listing, saves, updates and streamer mode; their Larp page (find and check larp) is vimp's pack check |
 | A121 | Split screen, no-mods launch, previous sessions | split screen taken (T6); no-mods launch n/a (a pack without vimp is plain larp); previous sessions: see the launcher row below |
 | A122 | Stash bags dropped and picked up | to check |
 | A123 | Hand-played recorder with an F4 marker | taken (R4) |
@@ -497,8 +497,8 @@ things a few times (A2, A106, A107, A119, A123, B102, B117); both are listed.
 | (none) | Crash or rejoin under the same name; bad connections | rejoin taken (T4); bad connections equal (vimp-net: heartbeats, a 10 s timeout, interpolation that holds a frozen player still) |
 | (none) | Death slow motion stays local | to check |
 | (none) | Server pacing: join backlog, NPC combat and wanted limits | to check |
-| (none) | Tester kit; Send-Logs; Join-Larp remembers answers; ten sessions of logs | to check |
-| (none) | Launcher Legal, Saves and Sessions pages | to check |
+| (none) | Tester kit; Send-Logs; Join-Larp remembers answers; ten sessions of logs | Send-Logs taken (R4); ten sessions of logs taken (T7); remembering answers equal (vimp-launcher.ini keeps the name, folders, port, host settings, favourite and 12 recent servers, the last list); the tester kit equal (vimp's packs: launcher, play.bat, README, the updater) |
+| (none) | Launcher Legal, Saves and Sessions pages | Legal taken (T7); Saves equal (vimp's launcher has a Saves page); Sessions page open: the client logs it would read are larp's play logs, and a page of per-session stats is a feature of its own |
 | (none) | Motorbikes, boats, planes; passengers | to check |
 
 ## T1. A standing copy that can't get back is placed; aim turns it only near its spot (their A99)
@@ -669,4 +669,26 @@ made-up pack.
 hosting and joins it. Game 1's log says "controllers: none", game 2's "controllers: only
 controller 1". A controller moves only game 2's player; mouse and keyboard play the window in
 front. Watch for larp losing the GPU device (its log names the fix).
+
+## T7. Launcher: a Legal page, the last ten sessions' logs (their launcher 2.1, 0.0.74 kit)
+
+**What they had.** [ReVIved-MP](https://github.com/DerpyLeader/ReVIved-MP): launcher 2.1 has a Legal
+page (their LEGAL.md: unofficial, no game files, private sessions, the licence), and the 0.0.74 kit
+keeps the logs of the last ten sessions. Their Join-Larp also remembers what was typed.
+
+**What we did.**
+- **Legal page** (Settings > Legal notices; text in `vimp_launcher::legal`, written for vimp): an
+  unofficial fan project, no game files, private sessions only, GPL-3.0-or-later and no warranty,
+  other projects' work (larp, Script Hook VI, VI Menu, ReVIved-MP's findings) and what data goes where.
+- **Ten sessions of logs** (`launch::prune_logs`, before each start from the launcher): in the
+  pack's `home\logs` only the newest 10 `play-*.log` (with a `.err` beside one) and the newest 10
+  `ghost-*.log` are kept. Captures, traces and any other file there are never touched.
+- Remembering answers: the launcher already keeps them in `vimp-launcher.ini` (no change).
+
+**Tests.** `launch::tests::only_the_newest_ten_game_logs_of_each_kind_are_kept` (in a temp folder:
+13 play logs by age, an `.err`, ghost logs, a capture and a note; the 3 oldest play logs go, the
+rest stays), `legal::tests`.
+
+**In game.** Settings > Legal notices opens the page. After eleven starts from the launcher,
+`home\logs` holds ten play logs.
 

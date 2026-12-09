@@ -146,6 +146,7 @@ enum Page {
     Detail,
     Saves,
     Settings,
+    Legal,
 }
 
 impl Page {
@@ -2647,10 +2648,29 @@ impl App {
         });
     }
 
+    /// Legal notices (`vimp_launcher::legal`).
+    fn legal_page(&mut self, ui: &mut egui::Ui, full: Rect) {
+        self.column_page(ui, full, "Legal", |_app, ui| {
+            theme::card(ui, |ui| {
+                ui.set_width(ui.available_width());
+                for (head, text) in vimp_launcher::legal::NOTICES {
+                    theme::section(ui, head);
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(*text).color(DIM).size(14.0));
+                    ui.add_space(12.0);
+                }
+            });
+        });
+    }
+
     fn settings_page(&mut self, ui: &mut egui::Ui, full: Rect) {
         let mut changed = false;
         self.column_page(ui, full, "Settings", |app, ui| {
             let field_w = 420.0;
+            if ui.button(RichText::new("Legal notices").size(14.0)).clicked() {
+                app.set_page(Page::Legal);
+            }
+            ui.add_space(8.0);
             theme::card(ui, |ui| {
                 ui.set_width(ui.available_width());
                 theme::section(ui, "Streamer mode");
@@ -3173,6 +3193,7 @@ impl eframe::App for App {
                 Page::Home => self.home(ui, full),
                 Page::Saves => self.saves_page(ui, full),
                 Page::Settings => self.settings_page(ui, full),
+                Page::Legal => self.legal_page(ui, full),
                 Page::Detail => self.detail_page(ui, full),
                 _ => self.list_page(ui, full),
             }

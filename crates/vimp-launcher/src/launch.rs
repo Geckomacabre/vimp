@@ -203,6 +203,46 @@ impl LaunchSpec {
     }
 }
 
+/// Game logs kept in the pack's `home\\logs`: the newest this many of each kind (after ReVIved-MP's
+/// "logs of the last ten sessions are kept", 0.0.74).
+pub const KEEP_LOGS: usize = 10;
+
+/// Deletes all but the newest `keep` of each kind of game log in `dir`: `play-*.log` (and a
+/// `.err` beside one) and `ghost-*.log`. Nothing else in the folder is touched (bug-report
+/// captures, traces, other files). Returns what was deleted.
+pub fn prune_logs(dir: &Path, keep: usize) -> Vec<PathBuf> {
+    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut kinds: [Vec<(std::time::SystemTime, PathBuf)>; 2] = [Vec::new(), Vec::new()];
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+        let kind = if name.starts_with("play-") && name.ends_with(".log") {
+            0
+        } else if name.starts_with("ghost-") && name.ends_with(".log") {
+            1
+        } else {
+            continue;
+        };
+        let Ok(m) = e.metadata() else { continue };
+        if m.is_file() {
+            kinds[kind].push((m.modified().unwrap_or(std::time::UNIX_EPOCH), e.path()));
+        }
+    }
+    let mut gone = Vec::new();
+    for mut v in kinds {
+        v.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        for (_, p) in v.into_iter().skip(keep) {
+            if std::fs::remove_file(&p).is_ok() {
+                let err = p.with_extension("log.err");
+                if err.is_file() {
+                    let _ = std::fs::remove_file(&err);
+                }
+                gone.push(p);
+            }
+        }
+    }
+    gone
+}
+
 /// The pack's script for two games on this PC (one hosting, one joining it; see the script).
 pub const TWO_GAMES_PS1: &str = "tools\\two-games.ps1";
 
@@ -339,6 +379,7 @@ const KEEP_LINES: usize = 400;
 
 impl Running {
     pub fn start(spec: &LaunchSpec) -> Result<Self, String> {
+        prune_logs(&spec.pack_dir.join("home").join("logs"), KEEP_LOGS);
         let mut cmd = spec.command()?;
         let mut child = cmd.spawn().map_err(|e| format!("cannot start powershell: {e}"))?;
         let (tx, rx) = mpsc::channel();
@@ -636,5 +677,40 @@ Write-Host "larp exited with 3"
         let at = |k: &str| a.iter().position(|x| x == k).map(|i| a[i + 1].as_str());
         assert!(a[5].ends_with("tools\\two-games.ps1"), "{a:?}");
         assert_eq!((at("-Pack"), at("-GameDir"), at("-Names")), (Some("D:\\Games\\VIMP"), Some("E:\\GTA6"), Some("Ann,Ann-2")));
+    }
+
+    #[test]
+    fn only_the_newest_ten_game_logs_of_each_kind_are_kept() {
+        let dir = std::env::temp_dir().join(format!("vimp-prune-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let t0 = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        let make = |name: &str, age_s: u64| {
+            let p = dir.join(name);
+            std::fs::write(&p, b"x").unwrap();
+            let f = std::fs::File::options().write(true).open(&p).unwrap();
+            f.set_modified(t0 + std::time::Duration::from_secs(1000 - age_s)).unwrap();
+        };
+        for i in 0..13u64 {
+            make(&format!("play-2026120{}-0000{i:02}.log", i % 9), i);
+        }
+        make("play-old.log.err", 0);
+        make("ghost-a.log", 1);
+        make("ghost-b.log", 2);
+        make("vimp-capture-20261201-000000.txt", 900);
+        make("notes.txt", 900);
+        let gone = prune_logs(&dir, KEEP_LOGS);
+        assert_eq!(gone.len(), 3, "{gone:?}");
+        let left: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(left.iter().filter(|n| n.starts_with("play-") && n.ends_with(".log")).count(), 10);
+        for n in ["play-2026120{}-000000.log", "play-20261202-000002.log"] {
+            let n = n.replace("{}", "0");
+            assert!(left.contains(&n), "the newest stay: {n} in {left:?}");
+        }
+        for n in ["ghost-a.log", "ghost-b.log", "vimp-capture-20261201-000000.txt", "notes.txt"] {
+            assert!(left.contains(&n.to_string()), "{n}");
+        }
+        assert!(!left.iter().any(|n| n.contains("000012")), "the oldest go");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -10,6 +10,7 @@ pub mod browser;
 pub mod demo;
 pub mod dialog;
 pub mod launch;
+pub mod legal;
 pub mod list;
 pub mod manifest;
 pub mod master;
