@@ -11,21 +11,23 @@ pub const TEMPLATE: &str = "; vimp settings. Every key can be overridden with an
 name = player
 ; The password of the server you join (if it has one).
 password =
-; The UDP port your game hosts on (F7 > Host).
+; The UDP port your game hosts on when the launcher's Host a server has none.
 port = 30120
-; Online play (joining or hosting) starts from the vimp launcher only; join= and host= are no
-; longer read.
+; Online play (joining or hosting) starts from the vimp launcher only: it hands the game a
+; one-time session. join= and host= are no longer read; without a session the game is story mode.
 ; A rendezvous service (host:port) for room codes and hole punching. Empty: none.
 rendezvous =
-; Hosting: put your server on the internet list (1): the master list (needs license_key) and the
-; rendezvous service's public list (needs rendezvous). Off by default: it makes your IP public.
-public = 0
+; Whether a hosted server is on the internet list is the launcher's choice (Settings > Your
+; server > Internet list); it needs license_key for the master list or rendezvous for the
+; rendezvous service's list.
 ; Hosting: your listing key for the master list (as FiveM's sv_licenseKey; see the README's
-; Host a public server). Keep it secret. Empty: the listen server's server.cfg's.
+; Host a public server), used when the launcher has none. Keep it secret. Empty: the listen
+; server.cfg's.
 license_key =
 ; Another master list (https). Empty: vimp's.
 master =
-; Hosting: what the server browser shows about your server. Empty: the listen server's
+; Hosting: what the server browser shows about your server when the launcher's Your server
+; leaves it empty. Empty: the listen server's
 ; server.cfg's (sv_hostname, sv_projectDesc, sets tags, sets gametype, sv_icon, sets
 ; banner_detail, sv_maxclients). Tags are comma separated; icon and banner are https addresses of
 ; PNG images; server_max_players 0 keeps server.cfg's.
