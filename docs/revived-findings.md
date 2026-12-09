@@ -370,3 +370,26 @@ was also run on a made-up pack folder here.
 **In game.** Press F4 while connected: the chat line names the file and it is in `home\logs`.
 Check F4 does nothing else in the game or in VI Menu. Run Send-Logs from the pack folder and look
 inside the ZIP.
+
+## R5. Looked at, not built: name tags in the game's UI, robbery object state
+
+- **Name tags** (their M1 "ghosts"): ReVIved projects each body's head through the live camera and
+  draws the tag in its own DXGI overlay. vimp draws only through Larp's two panels (`menu_show`,
+  `hud_show`: fixed places, no text at a screen point), and this build's script commands have no
+  text drawing at all (no DRAW_TEXT family; GET_SCREEN_COORD_FROM_WORLD_COORD exists). The game's own
+  world prompts (`_UI_PROMPT_CONTEXT_SET_POINT` / `_RADIUS` / `_VOLUME`, `_SET_INTERACTION_ACTION_TEXT`)
+  might carry a name at a point, but nothing creates such a prompt from a script that we know of, and
+  guessing their arguments offline risks a crash. What is there instead: the co-op compass (name,
+  distance, direction, stars) and `friend_blips`. Next step, in game: probe the prompt commands on
+  the local player, or ask Larp for a "text at screen point" call and project with the command above.
+- **Robbery object state** (their A123, 0.0.69): the game keeps "has been broken" (bit 1 of the
+  dword at +0xB0 of the object) and "fully looted" (bit 0 of the byte at +0xEE); they report changes
+  near the player by model and the place the object first stood (within 0.12 m), and apply them with
+  `_DAMAGE_OBJECT_FRAGMENT_BY_INDEX` on every fragment (BREAK_ENTITY_GLASS and bullets did not set
+  "broken"; panes need it after the fragment damage) and `_SET_ENTITY_FULLY_LOOTED`; the server keeps
+  the states for late joiners. Not built: it needs a walk of the object pool that makes no script
+  handles. Their first version asked for a handle per nearby object a few times a second and the
+  title's handle pool ran out (two crashes on 2026-12-08, c93-99/100); vimp's only object listing,
+  Larp's `world_get_all`, makes a handle per object, which is the same trap (vimp's round-one guard
+  only stops it before the pool runs low). With a pool walker in vimp-asi (the object pool's layout
+  for this build) the rest is a message like `EntityOutfit` and a server store.
