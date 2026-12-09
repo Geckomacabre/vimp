@@ -378,6 +378,7 @@ fn run() {
     if let Some(k) = vk_of(ini.get("chat_key")) {
         client.ui.chat_key = k;
     }
+    client.ui.streamer = ini.flag("streamer_mode");
     if ffi::larp().is_none() {
         ffi::log("vimp: Larp's plugin table (larp_set_host) is missing: no menu, and remote players cannot be spawned");
     }

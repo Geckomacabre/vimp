@@ -38,6 +38,8 @@ server_gametype =
 server_icon =
 server_banner =
 server_max_players = 0
+; Streamer mode (1): IP addresses in chat are hidden too (the online menu never shows one).
+streamer_mode = 0
 ; Keys (VK names: F1..F12, or a letter).
 menu_key = F7
 chat_key = T

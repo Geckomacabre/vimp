@@ -186,6 +186,51 @@ pub struct Ui {
     pub compass: Vec<String>,
     /// In a session (connecting or playing): the menu and chat exist only then.
     online: bool,
+    /// Streamer mode (`streamer_mode` in vimp.ini): IP addresses in chat are hidden too (the
+    /// menu never shows one).
+    pub streamer: bool,
+}
+
+/// Streamer mode: every IPv4 address (with its port) in `s` replaced by "[hidden]".
+pub fn hide_ips(s: &str) -> String {
+    let b: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_ascii_digit() && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == '.')) {
+            // Four dot-separated runs of 1-3 digits, then an optional :port.
+            let mut j = i;
+            let mut parts = 0;
+            loop {
+                let start = j;
+                while j < b.len() && b[j].is_ascii_digit() && j - start < 3 {
+                    j += 1;
+                }
+                if j == start || (j < b.len() && b[j].is_ascii_digit()) {
+                    break;
+                }
+                parts += 1;
+                if parts == 4 || j >= b.len() || b[j] != '.' || !b.get(j + 1).is_some_and(|c| c.is_ascii_digit()) {
+                    break;
+                }
+                j += 1;
+            }
+            if parts == 4 && !b.get(j).is_some_and(|c| c.is_ascii_alphanumeric() || *c == '.') {
+                if b.get(j) == Some(&':') && b.get(j + 1).is_some_and(|c| c.is_ascii_digit()) {
+                    j += 1;
+                    while j < b.len() && b[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                }
+                out.push_str("[hidden]");
+                i = j;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    out
 }
 
 impl Default for Ui {
@@ -200,6 +245,7 @@ impl Default for Ui {
             nui_focus: false,
             compass: Vec::new(),
             online: false,
+            streamer: false,
         }
     }
 }
@@ -241,6 +287,13 @@ impl Ui {
     }
 
     pub fn add_chat(&mut self, author: &str, text: &str, rgb: u32, now_ms: u64) {
+        let hidden;
+        let text = if self.streamer {
+            hidden = hide_ips(text);
+            hidden.as_str()
+        } else {
+            text
+        };
         // Long lines are split so the panel stays narrow.
         let mut rest: Vec<char> = text.chars().collect();
         let mut first = true;
@@ -468,6 +521,25 @@ mod tests {
             };
             ui.key(vk, true, shift);
         }
+    }
+
+    #[test]
+    fn streamer_mode_hides_addresses_in_chat() {
+        assert_eq!(hide_ips("connecting to 203.0.113.10:30120..."), "connecting to [hidden]...");
+        assert_eq!(hide_ips("from 127.0.0.1 and 10.0.0.2:5"), "from [hidden] and [hidden]");
+        assert_eq!(hide_ips("v1.2.3.4a 1.2.3 2026.12.08 999.1.1.1.1"), "v1.2.3.4a 1.2.3 2026.12.08 999.1.1.1.1");
+        assert_eq!(hide_ips("12 of 49 items"), "12 of 49 items");
+        let mut ui = Ui { streamer: true, ..Default::default() };
+        ui.add_chat("Ann", "join me at 198.51.100.7:30120", 0, 0);
+        assert_eq!(ui.chat.back().unwrap().text, "join me at [hidden]");
+        ui.set_online(true);
+        ui.add_chat("vimp", "host is 203.0.113.10", 0, 0);
+        let t = ui.hud_text(0).unwrap_or_default();
+        assert!(!t.contains("203.0.113.10"), "{t}");
+        // Off: chat is shown as typed.
+        let mut plain = Ui::default();
+        plain.add_chat("Ann", "join me at 198.51.100.7:30120", 0, 0);
+        assert_eq!(plain.chat.back().unwrap().text, "join me at 198.51.100.7:30120");
     }
 
     #[test]
