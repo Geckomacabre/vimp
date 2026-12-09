@@ -44,7 +44,7 @@ const PROLOGUES: [(usize, [u8; 16]); 7] = [
 ];
 
 /// The title image's base in this process, if this build's image is loaded.
-fn image_base() -> Option<usize> {
+pub(crate) fn image_base() -> Option<usize> {
     unsafe extern "system" {
         fn GetModuleHandleW(name: *const u16) -> *mut std::ffi::c_void;
     }
@@ -82,8 +82,9 @@ type Read = unsafe extern "C" fn(usize) -> f32;
 type Write = unsafe extern "C" fn(usize, u64, *const u64, u32, u32) -> u64;
 type ReadKey = unsafe extern "C" fn(usize, *mut u64, u64);
 
-/// Runs `f` with the vehicle's control store, under the script lock.
-fn with_store<R>(vehicle: [u64; 2], f: impl FnOnce(usize, usize) -> R) -> Option<R> {
+/// Runs `f` with the vehicle's object (image base, object), under the script lock; None when the
+/// reference is not a vehicle now.
+pub(crate) fn with_object<R>(vehicle: [u64; 2], f: impl FnOnce(usize, usize) -> R) -> Option<R> {
     let base = base()?;
     // SAFETY: the title's functions at the addresses checked above, called as its vehicle natives
     // call them (Win64), from a plugin tick (a script thread); the lock is recursive.
@@ -91,14 +92,31 @@ fn with_store<R>(vehicle: [u64; 2], f: impl FnOnce(usize, usize) -> R) -> Option
         let lock: Lock = std::mem::transmute(base + LOCK);
         let unlock: Lock = std::mem::transmute(base + UNLOCK);
         let resolve: Vehicle = std::mem::transmute(base + VEHICLE);
-        let store_of: Store = std::mem::transmute(base + STORE);
         lock(base + LOCK_OBJECT);
         let object = resolve(&vehicle);
-        let store = if object == 0 { 0 } else { store_of(*((object + 0x9C) as *const u32)) };
-        let r = (store != 0).then(|| f(base, store));
+        let r = (object != 0).then(|| f(base, object));
         unlock(base + LOCK_OBJECT);
         r
     }
+}
+
+/// The object's id (what the title's per-object stores and sets are keyed by).
+/// # Safety
+/// `object` is a live vehicle object (from [`with_object`]).
+pub(crate) unsafe fn object_id(object: usize) -> u32 {
+    // SAFETY: as documented.
+    unsafe { *((object + 0x9C) as *const u32) }
+}
+
+/// Runs `f` with the vehicle's control store, under the script lock.
+fn with_store<R>(vehicle: [u64; 2], f: impl FnOnce(usize, usize) -> R) -> Option<R> {
+    with_object(vehicle, |base, object| {
+        // SAFETY: the store lookup checked above, as the vehicle natives call it.
+        let store_of: Store = unsafe { std::mem::transmute(base + STORE) };
+        let store = unsafe { store_of(object_id(object)) };
+        (store != 0).then(|| f(base, store))
+    })
+    .flatten()
 }
 
 /// The vehicle's steering, -1 (right) .. 1 (left) of full lock.

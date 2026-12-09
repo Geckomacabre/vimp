@@ -28,6 +28,7 @@ use vimp_script::natives::{c2f, f2c, pack_xy, sdk_hash, vec_of};
 
 use crate::carlook::{self, CarLooks};
 use crate::ffi;
+use crate::pending;
 use crate::look::{Dresser, LookNatives, Worn, guarded_read, parse_worn};
 
 /// The title's "native" script program and its creation wrappers (build b99f876b74d4a77f).
@@ -316,6 +317,17 @@ pub struct LarpGame {
     steady_told: bool,
     /// The density natives found or not, logged once (`suppress_population`).
     density_told: bool,
+    /// Cars vimp made and when they appeared: checked once [`pending::SETTLE`] later to have left
+    /// the title's table of new vehicles (see `pending`).
+    fresh_cars: Vec<(GameRef, Instant)>,
+    /// The table: most entries seen, when last read, a vehicle request waiting for room (logged
+    /// once a wait), cars of ours taken off it.
+    pending_max: u32,
+    pending_read: Option<Instant>,
+    pending_waiting: bool,
+    pending_drops: u32,
+    /// An object listing skipped for the reference pool (logged once).
+    refs_told: bool,
 }
 
 /// Natives for the dresser (a borrow of LarpGame's table); `check`: a replica's worn list may be
@@ -407,6 +419,12 @@ impl LarpGame {
             steadied: false,
             steady_told: false,
             density_told: false,
+            fresh_cars: Vec::new(),
+            pending_max: 0,
+            pending_read: None,
+            pending_waiting: false,
+            pending_drops: 0,
+            refs_told: false,
         }
     }
 
@@ -745,6 +763,40 @@ impl LarpGame {
         self.pump_gives();
         self.pump_points();
         self.pump_jumps();
+        self.pump_pending();
+    }
+
+    /// Cars vimp made that the title has not finished (see `pending`): each is looked at once,
+    /// [`pending::SETTLE`] after it appeared, and taken off the table if it is still there. The
+    /// table's size is read every few seconds and a new high logged.
+    fn pump_pending(&mut self) {
+        if self.pending_read.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(5)) {
+            self.pending_read = Some(Instant::now());
+            if let Some(p) = pending::vehicles() {
+                let n = p.ids.len() as u32;
+                if n > self.pending_max && n >= 10 {
+                    ffi::log(&format!("vimp: {n} new vehicles unfinished in the game's table (of {})", p.capacity));
+                }
+                self.pending_max = self.pending_max.max(n);
+            }
+        }
+        if self.fresh_cars.is_empty() {
+            return;
+        }
+        let due: Vec<GameRef> = self.fresh_cars.iter().filter(|c| c.1.elapsed() >= pending::SETTLE).map(|c| c.0).collect();
+        self.fresh_cars.retain(|c| c.1.elapsed() < pending::SETTLE);
+        for car in due {
+            if pending::check(car, true) == Some(true) {
+                self.pending_drops += 1;
+                if self.pending_drops <= 20 {
+                    ffi::log(&format!(
+                        "vimp: a car vimp made was still in the game's table of unfinished vehicles {} s on; taken off ({} so far)",
+                        pending::SETTLE.as_secs(),
+                        self.pending_drops
+                    ));
+                }
+            }
+        }
     }
 
     /// 350 ms after a copy is told to jump: did it rise? If TASK_JUMP left it on the ground,
@@ -1026,6 +1078,9 @@ impl LarpGame {
                     } else {
                         self.n.call("SET_ENTITY_AS_MISSION_ENTITY", &[r[0], r[1], 1, 1]);
                     }
+                    if s.kind == EntityKind::Vehicle {
+                        self.fresh_cars.push((r, Instant::now()));
+                    }
                     Job::Done(r)
                 }
                 Ok(None) if now.duration_since(since).as_millis() < SPAWN_TIMEOUT_MS => Job::Running { task, pin, since },
@@ -1055,10 +1110,28 @@ impl LarpGame {
     }
 
     fn start(&mut self, s: &Spawn) -> Job {
+        // A new vehicle waits while the title's table of unfinished new vehicles is filling (see
+        // `pending`); it does not count as a refusal.
+        if s.kind == EntityKind::Vehicle
+            && let Some(p) = pending::vehicles()
+        {
+            self.pending_max = self.pending_max.max(p.ids.len() as u32);
+            if !p.room() {
+                if !self.pending_waiting {
+                    self.pending_waiting = true;
+                    ffi::log(&format!("vimp: {} new vehicles are still unfinished in the game's table (of {}): vimp's next car waits", p.ids.len(), p.capacity));
+                }
+                return Job::Retry { at: Instant::now() + std::time::Duration::from_millis(500), tries: s.tries };
+            }
+            self.pending_waiting = false;
+        }
         match self.request(s) {
             Ok((task, pin)) => match Self::task_result(task) {
                 Ok(Some(r)) => {
                     Self::unpin(pin);
+                    if s.kind == EntityKind::Vehicle {
+                        self.fresh_cars.push((r, Instant::now()));
+                    }
                     Job::Done(r)
                 }
                 Ok(None) => Job::Running { task, pin, since: Instant::now() },
@@ -1259,6 +1332,14 @@ impl Game for LarpGame {
     }
 
     fn delete(&mut self, entity: GameRef) {
+        // A vehicle deleted while in the title's table of unfinished vehicles would stay listed.
+        if self.kinds.get(&entity) == Some(&EntityKind::Vehicle) {
+            self.fresh_cars.retain(|c| c.0 != entity);
+            if pending::check(entity, true) == Some(true) {
+                self.pending_drops += 1;
+                ffi::log("vimp: a car vimp deletes was still in the game's table of unfinished vehicles; taken off first");
+            }
+        }
         let mut r = entity;
         self.n.call("SET_ENTITY_AS_MISSION_ENTITY", &[r[0], r[1], 1, 1]);
         let p = std::ptr::addr_of_mut!(r) as u64;
@@ -1718,6 +1799,18 @@ impl Game for LarpGame {
             // Only listed for `share_props` (thousands, each a new script reference).
             EntityKind::Object => ffi::SHVI_ENTITY_OBJECT,
         };
+        // Each listed object keeps a script reference until it is gone, from a fixed pool the
+        // title traps on when it runs dry (see `pending`): no object listing while it is filling.
+        if kind == EntityKind::Object
+            && let Some(u) = pending::ref_pool_use()
+            && u > pending::REF_POOL_MAX_USE
+        {
+            if !self.refs_told {
+                self.refs_told = true;
+                ffi::log(&format!("vimp: share_props: the game's script references are {:.0}% used; objects are not listed until that drops", u * 100.0));
+            }
+            return None;
+        }
         if !self.lists {
             return None;
         }

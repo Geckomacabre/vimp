@@ -20,6 +20,7 @@ pub mod game;
 pub mod host;
 pub mod ini;
 pub mod look;
+mod pending;
 mod vehctl;
 mod weapons;
 
