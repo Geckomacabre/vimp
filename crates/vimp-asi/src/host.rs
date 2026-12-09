@@ -46,7 +46,8 @@ impl ListenServer {
     /// `listing`: vimp.ini's name, description, tags... for the browser, over server.cfg's.
     /// `master`: vimp.ini's `license_key` (and `master`): with `public`, the server is on the master
     /// list (the launcher's Internet tab); empty: server.cfg's sv_licenseKey, if any.
-    pub fn start(cfg: &Path, port: u16, rendezvous: Option<String>, public: bool, listing: vimp_server::Listing, master: MasterIni) -> Result<Self, String> {
+    /// `password`: the server's (empty: the listen server.cfg's sv_password, if any).
+    pub fn start(cfg: &Path, port: u16, rendezvous: Option<String>, public: bool, listing: vimp_server::Listing, master: MasterIni, password: String) -> Result<Self, String> {
         let stop = Arc::new(AtomicBool::new(false));
         let (log_tx, log_rx) = mpsc::channel::<String>();
         let (cmd_tx, cmd_rx) = mpsc::channel::<String>();
@@ -56,7 +57,7 @@ impl ListenServer {
         let thread = std::thread::Builder::new()
             .name("vimp-server".into())
             .spawn(move || {
-                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| serve(&cfg, port, rendezvous, public, &listing, &master, &stop2, &log_tx, &cmd_rx, &ready_tx, &room2)));
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| serve(&cfg, port, rendezvous, public, &listing, &master, &password, &stop2, &log_tx, &cmd_rx, &ready_tx, &room2)));
                 if r.is_err() {
                     let _ = log_tx.send("vimp: the listen server stopped on an internal error (panic)".into());
                     let _ = ready_tx.send(Err("internal error".into()));
@@ -102,6 +103,7 @@ fn serve(
     public: bool,
     listing: &vimp_server::Listing,
     master: &MasterIni,
+    password: &str,
     stop: &AtomicBool,
     log: &mpsc::Sender<String>,
     commands: &mpsc::Receiver<String>,
@@ -126,6 +128,9 @@ fn serve(
     }
     boot.public |= public;
     master.apply(&mut boot, public);
+    if !password.is_empty() {
+        boot.cfg.password = password.to_string();
+    }
     listing.apply(&mut boot);
     let mut server = match vimp_server::boot(&boot, &[]) {
         Ok(s) => s,

@@ -11,7 +11,9 @@
 //! tried with one game.
 //!
 //!     vimp-ghost [--server 127.0.0.1:30120] [--name Ghost] [--follow NAME] [--delay 8]
-//!                [--password X]
+//!                [--password X] [--session FILE --token TOKEN]
+//!
+//! `--session` joins what a launcher session file names (as the game would, used once).
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -46,6 +48,7 @@ fn args() -> Result<Args, String> {
         circle: None,
         log: None,
     };
+    let (mut session_file, mut session_token): (Option<String>, Option<String>) = (None, None);
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
         let mut v = || it.next().ok_or_else(|| format!("{k} needs a value"));
@@ -56,6 +59,8 @@ fn args() -> Result<Args, String> {
                 a.server = s.to_socket_addrs().map_err(|e| format!("--server {s}: {e}"))?.next().ok_or("--server: no address")?;
             }
             "--name" => a.name = v()?,
+            "--session" => session_file = Some(v()?),
+            "--token" => session_token = Some(v()?),
             "--follow" => a.follow = Some(v()?),
             "--delay" => a.delay = Duration::from_secs_f32(v()?.parse::<f32>().map_err(|e| format!("--delay: {e}"))?.clamp(0.0, 60.0)),
             "--password" => a.password = v()?,
@@ -68,9 +73,19 @@ fn args() -> Result<Args, String> {
                 a.circle = Some([n[0], n[1], n[2]]);
             }
             "--log" => a.log = Some(v()?.into()),
-            "-h" | "--help" => return Err("usage: vimp-ghost [--server 127.0.0.1:30120] [--name Ghost] [--follow NAME] [--delay 8] [--password X] [--circle x,y,z] [--log FILE]".into()),
+            "-h" | "--help" => return Err("usage: vimp-ghost [--server 127.0.0.1:30120] [--name Ghost] [--follow NAME] [--delay 8] [--password X] [--session FILE --token TOKEN] [--circle x,y,z] [--log FILE]".into()),
             _ => return Err(format!("unknown option {k} (--help)")),
         }
+    }
+    if let Some(file) = session_file {
+        let token = session_token.ok_or("--session needs --token")?;
+        let s = vimp_client::session::take(&token, std::path::Path::new(&file), vimp_client::session::now_s())?;
+        let vimp_proto::session::SessionMode::Join { target, password } = s.mode else { return Err("--session: a host session (the ghost only joins)".into()) };
+        match vimp_proto::joincode::parse_join(&target, 30120) {
+            Some(vimp_proto::joincode::JoinTarget::Addr(addr)) => a.server = addr,
+            _ => return Err(format!("--session: not an address: {target}")),
+        }
+        a.password = password;
     }
     Ok(a)
 }

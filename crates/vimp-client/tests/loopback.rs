@@ -516,6 +516,39 @@ fn status_query_beside_a_normal_join() {
     assert_eq!(r.iter().filter_map(|r| ServerInfo::decode(r)).find(|i| i.challenge == "o").and_then(|i| i.password), Some(false));
 }
 
+/// The launcher's way in: a session file and token (as the launcher writes them) are taken once
+/// and the client joins the password server they name; without a session nothing is joined.
+#[test]
+fn join_through_a_launcher_session() {
+    use vimp_client::session::{self, Taken};
+    use vimp_proto::session::{ENV_FILE, ENV_TOKEN, Session, SessionMode};
+    let cfg = ServerConfig { password: "pw".into(), ..Default::default() };
+    let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), cfg);
+    let dir = std::env::temp_dir().join(format!("vimp-loopback-session-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("vimp-session.txt");
+    let s = Session::new(SessionMode::Join { target: rig.server.local_addr().to_string(), password: "pw".into() }, session::now_s());
+    std::fs::write(&file, s.encode()).unwrap();
+    let (token, path) = (s.token.clone(), file.display().to_string());
+    let env = move |k: &str| match k {
+        ENV_TOKEN => Some(token.clone()),
+        ENV_FILE => Some(path.clone()),
+        _ => None,
+    };
+    let game = Rc::new(RefCell::new(StubGame::new(PLAYER_MODEL, [0.0; 3])));
+    let mut c = Client::new(ClientConfig { name: "Eve".into(), ..Default::default() }, game.clone(), Box::new(NoClientScripts));
+    let Taken::Session(taken) = session::take_from_env(&env, session::now_s()) else { panic!("no session") };
+    assert!(session::join(&mut c, &taken));
+    rig.clients.push((c, game));
+    let i = rig.clients.len() - 1;
+    rig.until("joined through the session", |r| r.c(i).phase == Phase::Ready);
+    assert!(!file.exists(), "the session is used once");
+    assert!(matches!(session::take_from_env(&env, session::now_s()), Taken::Refused(_)));
+    // No session: story mode, nothing on the network.
+    assert_eq!(session::take_from_env(&|_| None, session::now_s()), Taken::None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn room_code_join_through_rendezvous() {
     // The rendezvous service, the server registering with it, a client joining by room code.

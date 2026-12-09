@@ -24,13 +24,14 @@ mod vehctl;
 
 use std::cell::RefCell;
 use std::ffi::c_void;
-use std::net::{SocketAddr, SocketAddrV4, ToSocketAddrs};
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use vimp_client::ui::UiAction;
+use vimp_client::session::Taken;
+use vimp_proto::session::{HostSession, SessionMode};
 use vimp_client::{Client, ClientConfig, ClientResources, CombatConfig, MotionConfig, NoClientScripts, PopulationConfig, RemoteMotion, SharedGame, VehicleConfig, WorldConfig, AppearanceConfig};
 use vimp_script::NativeTable;
 
@@ -203,16 +204,6 @@ fn load_natives(ini: &Ini, dir: &Path) -> Option<Rc<NativeTable>> {
     Some(Rc::new(t))
 }
 
-/// This PC's LAN address (the one a default route uses; no packet is sent).
-fn lan_ip() -> Option<std::net::Ipv4Addr> {
-    let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
-    s.connect("192.0.2.1:9").ok()?;
-    match s.local_addr().ok()? {
-        SocketAddr::V4(a) if !a.ip().is_unspecified() => Some(*a.ip()),
-        _ => None,
-    }
-}
-
 struct App {
     client: Client,
     game: Rc<RefCell<LarpGame>>,
@@ -224,35 +215,38 @@ struct App {
 }
 
 impl App {
-    fn host(&mut self) {
+    /// Hosts as the launcher's session says (its settings over vimp.ini's `server_*`, over the
+    /// listen server.cfg's), and joins the server with this game.
+    fn host(&mut self, h: &HostSession) {
         if self.server.is_some() {
             return;
         }
-        let port = self.ini.num("port", 30120u16);
+        let port = if h.port != 0 { h.port } else { self.ini.num("port", 30120u16) };
         let cfg = self.ini.path("server_cfg", &self.dir, self.dir.join("vimp-server").join("server.cfg"));
         let rv = Some(self.ini.get("rendezvous").to_string()).filter(|s| !s.is_empty());
         self.client.disconnect("hosting");
+        let pick = |own: &str, key: &str| if own.trim().is_empty() { self.ini.get(key).to_string() } else { own.to_string() };
         let listing = vimp_server::Listing {
-            name: self.ini.get("server_name").to_string(),
-            description: self.ini.get("server_description").to_string(),
-            tags: self.ini.get("server_tags").to_string(),
-            gametype: self.ini.get("server_gametype").to_string(),
-            icon: self.ini.get("server_icon").to_string(),
-            banner: self.ini.get("server_banner").to_string(),
-            max_players: Some(self.ini.num("server_max_players", 0u16)).filter(|n| *n != 0),
+            name: pick(&h.name, "server_name"),
+            description: pick(&h.description, "server_description"),
+            tags: pick(&h.tags, "server_tags"),
+            gametype: pick(&h.gametype, "server_gametype"),
+            icon: pick(&h.icon, "server_icon"),
+            banner: pick(&h.banner, "server_banner"),
+            max_players: Some(if h.max_players != 0 { h.max_players } else { self.ini.num("server_max_players", 0u16) }).filter(|n| *n != 0),
         };
-        let master = host::MasterIni { license_key: vimp_server::master::LicenseKey::new(self.ini.get("license_key")), master: self.ini.get("master").to_string() };
-        match ListenServer::start(&cfg, port, rv, self.ini.flag("public"), listing, master) {
+        let master = host::MasterIni { license_key: vimp_server::master::LicenseKey::new(&pick(&h.license_key, "license_key")), master: pick(&h.master, "master") };
+        match ListenServer::start(&cfg, port, rv, h.listed, listing, master, h.password.clone()) {
             Ok(s) => {
-                ffi::log(&format!("vimp: hosting on udp {}", s.addr));
+                ffi::log(&format!("vimp: hosting on udp port {}", s.addr.port()));
                 self.client.hosting = true;
-                self.client.join_code = lan_ip().map(|ip| vimp_proto::joincode::encode_addr(SocketAddrV4::new(ip, s.addr.port())));
+                self.client.cfg.password = h.password.clone();
                 self.client.connect(SocketAddr::from(([127, 0, 0, 1], s.addr.port())));
                 self.server = Some(s);
             }
             Err(e) => {
                 let now = self.client.now_ms();
-                self.client.ui.add_chat("vimp", &format!("cannot host: {e}"), 0xFF8080, now);
+                self.client.ui.add_chat("vimp", &format!("cannot host: {e}: story mode"), 0xFF8080, now);
                 ffi::log(&format!("vimp: cannot host: {e}"));
             }
         }
@@ -267,7 +261,28 @@ impl App {
             }
         }
         self.client.hosting = false;
-        self.client.join_code = None;
+    }
+
+    /// What the launcher handed this start: join, host, or nothing (story mode).
+    fn start_session(&mut self, taken: Taken) {
+        match taken {
+            Taken::None => ffi::log("vimp: story mode (online play starts from the vimp launcher)"),
+            Taken::Refused(why) => {
+                ffi::log(&format!("vimp: story mode: the launcher's session was not used: {why}"));
+                let now = self.client.now_ms();
+                self.client.ui.add_chat("vimp", &format!("story mode: {why}"), 0xFF8080, now);
+            }
+            Taken::Session(s) => match &s.mode {
+                SessionMode::Join { .. } => {
+                    ffi::log("vimp: joining (session from the launcher)");
+                    vimp_client::session::join(&mut self.client, &s);
+                }
+                SessionMode::Host(h) => {
+                    ffi::log("vimp: hosting (session from the launcher)");
+                    self.host(h);
+                }
+            },
+        }
     }
 
     fn frame(&mut self) {
@@ -278,11 +293,7 @@ impl App {
                 self.shift = down;
                 continue;
             }
-            match self.client.key(vk, down, self.shift) {
-                Some(UiAction::Host) => self.host(),
-                Some(UiAction::StopHosting) => self.stop_hosting(),
-                _ => {}
-            }
+            self.client.key(vk, down, self.shift);
         }
         self.game.borrow_mut().pump_spawns();
         let shared = EXTERNAL.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default();
@@ -301,15 +312,13 @@ impl App {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.client.disconnect("vimp internal error")));
             }
         }
+        // Disconnect (menu or /disconnect) while hosting stops the server too: story mode.
+        if std::mem::take(&mut self.client.left_session) {
+            self.stop_hosting();
+        }
         if let Some(s) = &self.server {
             for l in s.log.try_iter() {
                 ffi::log(&l);
-            }
-            if let Ok(room) = s.room.lock()
-                && let Some(code) = room.as_ref()
-                && self.client.join_code.as_deref() != Some(code.as_str())
-            {
-                self.client.join_code = Some(code.clone());
             }
         }
         // The plugin's own work around the tick (spawns, keys, the listen server's log).
@@ -322,6 +331,13 @@ fn run() {
     let dir = module_dir();
     let ini_path = std::env::var_os("VIMP_INI").map(PathBuf::from).unwrap_or_else(|| dir.join("vimp.ini"));
     let ini = Ini::load(&ini_path, &|k| std::env::var(k).ok());
+    // Online play starts from the launcher only: its session, taken once (the file is deleted).
+    let taken = vimp_client::session::take_from_env(&|k| std::env::var(k).ok(), vimp_client::session::now_s());
+    for k in ["join", "host"] {
+        if !ini.get(k).is_empty() && ini.get(k) != "0" {
+            ffi::log(&format!("vimp: {k}= in vimp.ini (or VIMP_{}) is no longer used: start online play from the vimp launcher", k.to_ascii_uppercase()));
+        }
+    }
     ffi::log(&format!("vimp {} (protocol {}): settings {}", env!("CARGO_PKG_VERSION"), vimp_proto::status::protocol_in(&PROTOCOL_TAG).unwrap_or(0), ini_path.display()));
     let natives = load_natives(&ini, &dir);
     let rendezvous = Some(ini.get("rendezvous")).filter(|s| !s.is_empty()).and_then(|s| s.to_socket_addrs().ok()).and_then(|mut a| a.find(SocketAddr::is_ipv4));
@@ -363,13 +379,8 @@ fn run() {
         ffi::log("vimp: Larp's plugin table (larp_set_host) is missing: no menu, and remote players cannot be spawned");
     }
     let mut app = App { client, game, server: None, ini, dir, shift: false, panics: 0 };
-    if app.ini.flag("host") {
-        app.host();
-    } else if !app.ini.get("join").is_empty() {
-        let j = app.ini.get("join").to_string();
-        app.client.join(&j);
-    }
-    ffi::log(&format!("vimp: ready ({} opens the menu, {} chat)", app.ini.get("menu_key"), app.ini.get("chat_key")));
+    app.start_session(taken);
+    ffi::log(&format!("vimp: ready (online: {} opens the menu, {} chat)", app.ini.get("menu_key"), app.ini.get("chat_key")));
     loop {
         app.frame();
         ffi::wait(0);

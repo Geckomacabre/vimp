@@ -11,6 +11,7 @@ pub mod motion;
 pub mod netstats;
 pub mod population;
 pub mod scripted;
+pub mod session;
 pub mod stub;
 pub mod ui;
 pub mod vehicle;

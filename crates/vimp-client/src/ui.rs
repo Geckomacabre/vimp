@@ -1,5 +1,9 @@
-//! vimp's in-game UI on Larp's two overlay panels: the side menu (connect, host, players)
+//! vimp's in-game UI on Larp's two overlay panels: the side menu (players, co-op, disconnect)
 //! and the bottom-right panel (chat, notices). Pure state and text; the game draws it.
+//!
+//! Online play starts from the launcher only (it hands the game a session; see
+//! `vimp_proto::session`): the menu and chat exist only while the game is online, and nothing on
+//! them shows an address. Offline, the menu key only says where to go.
 //!
 //! Panel text format (Larp's `panel_of`): one row a line, the first character the band (`H`
 //! head, `T` title, `S` selected, `P` plain, `R` rule), then spans `\x1f<column>\x1e<tone>\x1e<text>`;
@@ -104,19 +108,17 @@ pub fn key_char(vk: u32, shift: bool) -> Option<char> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiAction {
-    Host,
-    StopHosting,
-    Join(String),
+    /// Leave the server (and stop hosting): back to story mode.
     Disconnect,
     Chat(String),
     /// A built-in command from the co-op menu (as typed after `/` in chat).
     Command(String),
+    /// The menu key while offline: the embedder says how to go online (the launcher).
+    Offline,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Item {
-    Host,
-    Join,
     Players,
     Coop,
     Disconnect,
@@ -127,7 +129,7 @@ enum Item {
 enum Mode {
     Closed,
     Menu { index: usize },
-    Typing { join: bool },
+    Chat,
     Players,
     Coop { index: usize },
 }
@@ -158,13 +160,11 @@ pub struct ChatLine {
     pub at_ms: u64,
 }
 
-/// What the menu shows about the session.
+/// What the menu shows about the session (no address: see the module docs).
 #[derive(Debug, Clone, Default)]
 pub struct Status {
-    pub line: String,
     pub hosting: bool,
     pub connected: bool,
-    pub join_code: Option<String>,
     pub players: Vec<(u16, String, u32)>,
 }
 
@@ -177,7 +177,6 @@ pub struct Ui {
     pub open_key: u32,
     pub chat_key: u32,
     input: String,
-    pub join_text: String,
     pub chat: VecDeque<ChatLine>,
     history: Vec<String>,
     /// A resource's NUI-lite page holds the side panel and keys while set.
@@ -185,6 +184,8 @@ pub struct Ui {
     /// The co-op compass: a row per other player (name, distance, direction, wanted level),
     /// shown above the chat.
     pub compass: Vec<String>,
+    /// In a session (connecting or playing): the menu and chat exist only then.
+    online: bool,
 }
 
 impl Default for Ui {
@@ -194,16 +195,16 @@ impl Default for Ui {
             open_key: vk::F7,
             chat_key: vk::T,
             input: String::new(),
-            join_text: String::new(),
             chat: VecDeque::new(),
             history: Vec::new(),
             nui_focus: false,
             compass: Vec::new(),
+            online: false,
         }
     }
 }
 
-const ITEMS: [Item; 6] = [Item::Host, Item::Join, Item::Players, Item::Coop, Item::Disconnect, Item::Close];
+const ITEMS: [Item; 4] = [Item::Players, Item::Coop, Item::Disconnect, Item::Close];
 
 impl Ui {
     /// Is the UI taking the keyboard (the game's input must be held)?
@@ -212,11 +213,31 @@ impl Ui {
     }
 
     pub fn menu_open(&self) -> bool {
-        matches!(self.mode, Mode::Menu { .. } | Mode::Players | Mode::Coop { .. } | Mode::Typing { join: true })
+        matches!(self.mode, Mode::Menu { .. } | Mode::Players | Mode::Coop { .. })
     }
 
     pub fn chat_open(&self) -> bool {
-        self.mode == (Mode::Typing { join: false })
+        self.mode == Mode::Chat
+    }
+
+    /// Online or not; going offline closes the menu and chat.
+    pub fn set_online(&mut self, online: bool) {
+        self.online = online;
+        if !online {
+            self.mode = Mode::Closed;
+            self.input.clear();
+        }
+    }
+
+    pub fn online(&self) -> bool {
+        self.online
+    }
+
+    /// Opens the menu (`/menu`), if online.
+    pub fn open_menu(&mut self) {
+        if self.online {
+            self.mode = Mode::Menu { index: 0 };
+        }
     }
 
     pub fn add_chat(&mut self, author: &str, text: &str, rgb: u32, now_ms: u64) {
@@ -239,13 +260,17 @@ impl Ui {
         if !down || self.nui_focus {
             return None;
         }
+        if !self.online {
+            self.mode = Mode::Closed;
+            return (vkey == self.open_key).then_some(UiAction::Offline);
+        }
         match self.mode.clone() {
             Mode::Closed => {
                 if vkey == self.open_key {
                     self.mode = Mode::Menu { index: 0 };
                 } else if vkey == self.chat_key {
                     self.input.clear();
-                    self.mode = Mode::Typing { join: false };
+                    self.mode = Mode::Chat;
                 }
                 None
             }
@@ -263,15 +288,6 @@ impl Ui {
                     None
                 }
                 vk::RETURN => match ITEMS[index] {
-                    Item::Host => {
-                        self.mode = Mode::Closed;
-                        Some(UiAction::Host)
-                    }
-                    Item::Join => {
-                        self.input = self.join_text.clone();
-                        self.mode = Mode::Typing { join: true };
-                        None
-                    }
                     Item::Players => {
                         self.mode = Mode::Players;
                         None
@@ -293,13 +309,13 @@ impl Ui {
             },
             Mode::Players => {
                 if matches!(vkey, vk::ESCAPE | vk::BACK | vk::RETURN) || vkey == self.open_key {
-                    self.mode = Mode::Menu { index: 2 };
+                    self.mode = Mode::Menu { index: 0 };
                 }
                 None
             }
             Mode::Coop { index } => match vkey {
                 k if k == self.open_key || k == vk::ESCAPE || k == vk::BACK => {
-                    self.mode = Mode::Menu { index: 3 };
+                    self.mode = Mode::Menu { index: 1 };
                     None
                 }
                 vk::UP => {
@@ -316,16 +332,16 @@ impl Ui {
                 }
                 _ => None,
             },
-            Mode::Typing { join } => match vkey {
+            Mode::Chat => match vkey {
                 vk::ESCAPE => {
-                    self.mode = if join { Mode::Menu { index: 1 } } else { Mode::Closed };
+                    self.mode = Mode::Closed;
                     None
                 }
                 vk::BACK => {
                     self.input.pop();
                     None
                 }
-                vk::UP if !join => {
+                vk::UP => {
                     if let Some(h) = self.history.last() {
                         self.input = h.clone();
                     }
@@ -333,22 +349,16 @@ impl Ui {
                 }
                 vk::RETURN => {
                     let text = std::mem::take(&mut self.input);
-                    if join {
-                        self.join_text = text.trim().to_string();
-                        self.mode = Mode::Closed;
-                        Some(UiAction::Join(self.join_text.clone()))
-                    } else {
-                        self.mode = Mode::Closed;
-                        let t = text.trim().to_string();
-                        if t.is_empty() {
-                            return None;
-                        }
-                        self.history.push(t.clone());
-                        if self.history.len() > 20 {
-                            self.history.remove(0);
-                        }
-                        Some(UiAction::Chat(t))
+                    self.mode = Mode::Closed;
+                    let t = text.trim().to_string();
+                    if t.is_empty() {
+                        return None;
                     }
+                    self.history.push(t.clone());
+                    if self.history.len() > 20 {
+                        self.history.remove(0);
+                    }
+                    Some(UiAction::Chat(t))
                 }
                 k => {
                     if let Some(c) = key_char(k, shift)
@@ -365,11 +375,7 @@ impl Ui {
     /// The side menu's text (None: hidden).
     pub fn menu_text(&self, s: &Status) -> Option<String> {
         let mut p = Panel::new();
-        p.row('H', &[(1, "h", "vimp multiplayer"), (24, "d", if s.hosting { "hosting" } else if s.connected { "online" } else { "offline" })]);
-        p.row('P', &[(1, "d", &s.line)]);
-        if let Some(code) = &s.join_code {
-            p.row('P', &[(1, "d", "join code"), (12, "v", code)]);
-        }
+        p.row('H', &[(1, "h", "vimp"), (24, "d", if s.hosting { "hosting" } else if s.connected { "online" } else { "connecting" })]);
         p.rule();
         match &self.mode {
             Mode::Menu { index } => {
@@ -377,23 +383,15 @@ impl Ui {
                 for (i, item) in ITEMS.iter().enumerate() {
                     let band = if i == *index { 'S' } else { 'P' };
                     let (label, value) = match item {
-                        Item::Host => (if s.hosting { "Stop hosting" } else { "Host a server" }, String::new()),
-                        Item::Join => ("Join", if self.join_text.is_empty() { "ip:port or code".into() } else { self.join_text.clone() }),
                         Item::Players => ("Players", s.players.len().to_string()),
                         Item::Coop => ("Co-op", String::new()),
-                        Item::Disconnect => ("Disconnect", String::new()),
+                        Item::Disconnect => (if s.hosting { "Stop hosting" } else { "Disconnect" }, "story mode".to_string()),
                         Item::Close => ("Close", String::new()),
                     };
                     p.row(band, &[(1, "t", label), (16, "v", &value)]);
                 }
                 p.rule();
                 p.row('P', &[(1, "d", "Up/Down, Enter, Esc")]);
-            }
-            Mode::Typing { join: true } => {
-                p.row('T', &[(1, "#5db6e5", "JOIN")]);
-                p.row('S', &[(1, "t", &format!("{}_", self.input))]);
-                p.row('P', &[(1, "d", "ip:port, address code or room code")]);
-                p.row('P', &[(1, "d", "Enter joins, Esc goes back")]);
             }
             Mode::Coop { index } => {
                 p.row('T', &[(1, "#5db6e5", "CO-OP"), (30, "t", &format!("{} / {}", index + 1, COOP_ITEMS.len()))]);
@@ -483,29 +481,48 @@ mod tests {
     }
 
     #[test]
-    fn chat_and_join_flow() {
+    fn offline_has_no_menu_or_chat() {
         let mut ui = Ui::default();
-        assert!(!ui.wants_input());
+        assert_eq!(ui.key(vk::F7, true, false), Some(UiAction::Offline), "the menu key says to use the launcher");
+        assert_eq!(ui.key(vk::T, true, false), None);
+        assert!(!ui.wants_input() && !ui.menu_open() && !ui.chat_open());
+        assert!(ui.menu_text(&Status::default()).is_none());
+        ui.open_menu();
+        assert!(!ui.menu_open(), "/menu does nothing offline");
+    }
+
+    #[test]
+    fn chat_and_menu_online() {
+        let mut ui = Ui::default();
+        ui.set_online(true);
         ui.key(vk::T, true, false);
         assert!(ui.chat_open() && ui.wants_input());
         typed(&mut ui, "Hi /there");
         assert_eq!(ui.key(vk::RETURN, true, false), Some(UiAction::Chat("Hi /there".into())));
         assert!(!ui.wants_input());
-        // Menu: down to Join, type an address, enter.
+        // The menu: Players, Co-op, Disconnect, Close; no Host, no Join, no address.
         ui.key(vk::F7, true, false);
         assert!(ui.menu_open());
+        let t = ui.menu_text(&Status { connected: true, ..Default::default() }).unwrap();
+        for gone in ["Host", "Join", "join code", "ip:port"] {
+            assert!(!t.contains(gone), "{gone} in {t}");
+        }
         ui.key(vk::DOWN, true, false);
         ui.key(vk::RETURN, true, false);
-        typed(&mut ui, "127.0.0.1:30120");
-        let t = ui.menu_text(&Status::default()).unwrap();
-        assert!(t.contains("127.0.0.1:30120_"), "{t}");
-        assert_eq!(ui.key(vk::RETURN, true, false), Some(UiAction::Join("127.0.0.1:30120".into())));
-        assert_eq!(ui.join_text, "127.0.0.1:30120");
-        // Host is the first item.
+        assert!(ui.menu_text(&Status::default()).unwrap().contains("CO-OP"));
+        assert_eq!(ui.key(vk::RETURN, true, false), Some(UiAction::Command("board".into())));
         ui.key(vk::F7, true, false);
-        assert_eq!(ui.key(vk::RETURN, true, false), Some(UiAction::Host));
-        // Key ups do nothing.
+        ui.key(vk::UP, true, false);
+        ui.key(vk::UP, true, false);
+        assert_eq!(ui.key(vk::RETURN, true, false), Some(UiAction::Disconnect));
+        // Key ups do nothing; going offline closes everything.
         assert_eq!(ui.key(vk::F7, false, false), None);
+        ui.key(vk::F7, true, false);
+        ui.set_online(false);
+        assert!(!ui.menu_open() && !ui.wants_input());
+        ui.set_online(true);
+        ui.open_menu();
+        assert!(ui.menu_open());
     }
 
     #[test]
@@ -517,9 +534,10 @@ mod tests {
         assert!(ui.hud_text(CHAT_FADE_MS + 1).is_none(), "faded");
         ui.add_chat("x", &"y".repeat(150), 0xFFFFFF, 0);
         assert_eq!(ui.chat.len(), 4, "a long line is split");
+        ui.set_online(true);
         ui.key(vk::F7, true, false);
         let m = ui.menu_text(&Status { players: vec![(1, "a".into(), 20)], ..Default::default() }).unwrap();
         assert!(m.lines().all(|l| matches!(l.chars().next(), Some('H' | 'T' | 'S' | 'P' | 'R'))), "{m}");
-        assert!(m.contains("\nS\x1f1\x1et\x1eHost a server"));
+        assert!(m.contains("\nS\x1f1\x1et\x1ePlayers"));
     }
 }

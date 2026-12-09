@@ -310,10 +310,11 @@ pub struct Client {
     last_send_ms: u64,
     shown_menu: Option<String>,
     shown_hud: Option<String>,
-    /// Status line for the menu.
+    /// Where the session stands (logged; not shown in game, as it may hold an address).
     pub status_line: String,
     pub hosting: bool,
-    pub join_code: Option<String>,
+    /// The player left the session (Disconnect, `/disconnect`): the embedder stops hosting too.
+    pub left_session: bool,
     rv_sent_ms: u64,
     /// Script spawns waiting to exist: (ticket, kind, model, pos, heading, local id, networked).
     script_spawns: Vec<(Ticket, EntityKind, u64, [f32; 3], f32, u32, bool)>,
@@ -397,7 +398,7 @@ impl Client {
             shown_hud: None,
             status_line: "not connected".into(),
             hosting: false,
-            join_code: None,
+            left_session: false,
             rv_sent_ms: 0,
             script_spawns: Vec::new(),
             jump: JumpDetector::default(),
@@ -562,6 +563,22 @@ impl Client {
     fn fail(&mut self, why: &str) {
         self.set_status(why.to_string());
         self.phase = Phase::Failed(why.to_string());
+        let now = self.now_ms();
+        self.ui.add_chat("vimp", &format!("{}: back to story mode", hide_addresses(why)), 0xFF8080, now);
+        self.ui.set_online(false);
+    }
+
+    /// In a session (looking up, connecting, downloading or playing).
+    pub fn in_session(&self) -> bool {
+        !matches!(self.phase, Phase::Idle | Phase::Failed(_))
+    }
+
+    /// The player leaves: back to story mode (the embedder stops hosting, see `left_session`).
+    pub fn leave(&mut self) {
+        self.disconnect("left");
+        self.left_session = true;
+        let now = self.now_ms();
+        self.ui.add_chat("vimp", "left the session: story mode (online play starts from the vimp launcher)", 0x9FD8FF, now);
     }
 
     /// Leaves the server: scripts stop, replicas go.
@@ -576,8 +593,13 @@ impl Client {
         self.teardown();
         if self.phase != Phase::Idle {
             self.set_status(format!("disconnected ({reason})"));
+            if !matches!(reason, "left" | "joining another server" | "hosting" | "stopped hosting") && !matches!(self.phase, Phase::Failed(_)) {
+                let now = self.now_ms();
+                self.ui.add_chat("vimp", &format!("disconnected ({}): story mode", hide_addresses(reason)), 0xFF8080, now);
+            }
         }
         self.phase = Phase::Idle;
+        self.ui.set_online(false);
     }
 
     fn teardown(&mut self) {
@@ -640,20 +662,19 @@ impl Client {
         if self.scripts.wants_focus() && self.scripts.key(&self.world, vk, down, shift) {
             return None;
         }
+        self.ui.set_online(self.in_session());
         let action = self.ui.key(vk, down, shift)?;
         match &action {
-            UiAction::Join(text) => {
-                let t = text.clone();
-                self.join(&t);
-            }
-            UiAction::Disconnect => self.disconnect("left"),
+            UiAction::Disconnect => self.leave(),
             UiAction::Chat(text) => self.chat(text),
             UiAction::Command(cmd) => {
                 let line = format!("/vimp {cmd}");
                 self.chat(&line);
             }
-            // Host / StopHosting are the embedder's (vimp.asi starts the server).
-            UiAction::Host | UiAction::StopHosting => return Some(action),
+            UiAction::Offline => {
+                let now = self.now_ms();
+                self.ui.add_chat("vimp", "story mode: online play starts from the vimp launcher (Connect or Host a server)", 0x9FD8FF, now);
+            }
         }
         Some(action)
     }
@@ -662,7 +683,7 @@ impl Client {
     pub fn chat(&mut self, text: &str) {
         if self.phase != Phase::Ready {
             let now = self.now_ms();
-            self.ui.add_chat("vimp", "not connected (F7 opens the menu)", 0xFF8080, now);
+            self.ui.add_chat("vimp", "not connected yet", 0xFF8080, now);
             return;
         }
         if let Some(cmd) = text.strip_prefix('/') {
@@ -671,7 +692,7 @@ impl Client {
             if let Some(own) = cmd.strip_prefix("vimp ") {
                 if !self.builtin(own) {
                     let now = self.now_ms();
-                    self.ui.add_chat("vimp", "vimp commands: board, tp, summon, accept, deny, q, skip", 0x9FD8FF, now);
+                    self.ui.add_chat("vimp", "vimp commands: board, tp, summon, accept, deny, q, skip, menu, disconnect", 0x9FD8FF, now);
                 }
                 return;
             }
@@ -698,6 +719,14 @@ impl Client {
             "deny" => self.answer_summon(words.next(), false),
             "q" => self.quick_chat(words.next()),
             "skip" => self.skip_vote(),
+            "menu" => {
+                self.ui.open_menu();
+                return true;
+            }
+            "disconnect" | "leave" => {
+                self.leave();
+                return true;
+            }
             _ => return false,
         };
         let now = self.now_ms();
@@ -1021,6 +1050,7 @@ impl Client {
 
     /// One client frame (call once per game tick).
     pub fn tick(&mut self) {
+        self.ui.set_online(self.in_session());
         let started = self.tick_times.start();
         let now_ms = self.now_ms();
         self.world.borrow_mut().now_ms = now_ms;
@@ -2744,13 +2774,7 @@ impl Client {
         {
             me.2 = s.rtt_ms as u32;
         }
-        Status {
-            line: self.status_line.clone(),
-            hosting: self.hosting,
-            connected: self.phase == Phase::Ready,
-            join_code: self.join_code.clone(),
-            players,
-        }
+        Status { hosting: self.hosting, connected: self.phase == Phase::Ready, players }
     }
 
     fn draw(&mut self, now_ms: u64) {
@@ -3140,4 +3164,26 @@ fn steer_vehicle(g: &mut dyn Game, mc: &MotionConfig, e: &mut NetEnt, entity: Ga
     let vel = motion::vehicle_velocity(mc, t, cur.unwrap_or(t.pos));
     let r = motion::vehicle_rotation_dt(mc, t, rot, dt_ms as f32 / 1000.0);
     g.steer_entity(entity, vel, r, t);
+}
+
+/// `text` with IPv4 addresses (and ports) replaced by "the server": chat lines never show one.
+fn hide_addresses(text: &str) -> String {
+    text.split(' ')
+        .map(|w| {
+            let core = w.trim_matches(|c: char| !(c.is_ascii_digit() || c == '.' || c == ':')).trim_end_matches(['.', ':']);
+            let ip = core.split(':').next().unwrap_or("");
+            if !core.is_empty() && ip.parse::<std::net::Ipv4Addr>().is_ok() { w.replace(core, "the server") } else { w.to_string() }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(test)]
+mod hide_tests {
+    #[test]
+    fn chat_lines_hide_addresses() {
+        assert_eq!(super::hide_addresses("no answer from 203.0.113.5:30120."), "no answer from the server.");
+        assert_eq!(super::hide_addresses("timed out (10.0.0.2)"), "timed out (the server)");
+        assert_eq!(super::hide_addresses("protocol 9 is not 10"), "protocol 9 is not 10");
+    }
 }

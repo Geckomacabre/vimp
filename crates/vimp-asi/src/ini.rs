@@ -13,10 +13,8 @@ name = player
 password =
 ; The UDP port your game hosts on (F7 > Host).
 port = 30120
-; Join on load: ip:port, an address code (XXXXX-XXXXX) or a room code. Empty: use the menu.
-join =
-; Host on load (1) instead of waiting for the menu.
-host = 0
+; Online play (joining or hosting) starts from the vimp launcher only; join= and host= are no
+; longer read.
 ; A rendezvous service (host:port) for room codes and hole punching. Empty: none.
 rendezvous =
 ; Hosting: put your server on the internet list (1): the master list (needs license_key) and the
@@ -221,9 +219,15 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("vimp.ini");
         std::fs::write(&p, "[vimp]\nname = Ann ; me\nport=30121\n").unwrap();
-        let ini = Ini::load(&p, &|k| (k == "VIMP_PORT").then(|| "30199".to_string()));
+        let ini = Ini::load(&p, &|k| match k {
+            "VIMP_PORT" => Some("30199".to_string()),
+            "VIMP_JOIN" => Some("203.0.113.5:30120".to_string()),
+            "VIMP_HOST" => Some("1".to_string()),
+            _ => None,
+        });
         assert_eq!(ini.get("name"), "Ann");
         assert_eq!(ini.num("port", 0u16), 30199, "the environment wins");
+        assert_eq!((ini.get("join"), ini.get("host")), ("", ""), "VIMP_JOIN / VIMP_HOST no longer start a session");
         std::fs::remove_file(&p).unwrap();
         let made = Ini::load(&p, &|_| None);
         assert_eq!(made.get("menu_key"), "F7");
