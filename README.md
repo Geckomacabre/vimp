@@ -31,7 +31,11 @@ What was **seen in a real two-player game** is kept apart from what is only writ
 | ✅ | Explosions from others' rockets show and hurt you | Seen working |
 | ✅ | Collision with another player's parked bike | Seen working |
 | 🔧 | Clothes on other players | Were naked / missing shoes; now each copy's clothes are read back and put on again until every item is on (next release), not yet seen |
-| 🔧 | Weapons in other players' hands | Were empty-handed; fix in release w, not yet seen |
+| 🔧 | Weapons in other players' hands | Were empty-handed; fixed in release w. The fishing rod is given to the copy; binoculars and the flashlight still don't show in a copy's hands (seen 2026-12-08) |
+| 🔧 | Jumping | Each jump is sent and the copy is told to jump; not yet seen on screen |
+| 🔧 | Running copies | Stopped for a moment and ran on; a copy now keeps its gait through short changes (next release) |
+| 🐞 | Backpacks and satchels on other players | Only the strap shows, and a dropped bag leaves the copy too (seen 2026-12-08) |
+| ❌ | Fishing | Others see the rod, not the casting or reeling; fishing isn't synced yet |
 | 🔧 | Standing on another player's moving boat | Knocked you over; fix in release w, the boat can still jerk |
 | 🔧 | Another player's car showing twice | Fix in release y (your game uses the car it already has), not yet seen |
 | 📝 | Co-op compass: each other player's name, distance, direction and wanted stars above the chat | In the code, not yet confirmed |
@@ -44,13 +48,15 @@ What was **seen in a real two-player game** is kept apart from what is only writ
 | 🧪 | Shared NPCs and traffic | Didn't work; reworked in release y, **off by default** (`shared_population = 1` on both PCs) |
 | 📝 | Damage and deaths beyond explosions, aiming poses | In the code, not yet confirmed |
 | 📝 | Time and weather following the host | In the code, not yet confirmed |
-| 📝 | Car damage, lock, doors, windows, tyres, health, looks and switches | In the code, not yet confirmed |
+| 🐞 | Damage from cars | Doesn't show on the others' copies (seen 2026-12-08) |
+| 📝 | Car lock, doors, windows, tyres, health, looks and switches | In the code, not yet confirmed |
 | 📝 | Entering and leaving cars with the game's animations | In the code, not yet confirmed |
 | 📝 | Riding as a passenger: others' copies sit in the seat they sit in; F7 > Co-op > "Get in a friend's car" (`/board`) puts you in a free seat of the nearest friend's car | In the code, not yet confirmed |
 | ❌ | Car colour indices, mods, plate text, livery, indicators | No way found yet on this build |
 | ❌ | Custom streamed assets; HTML NUI | Not possible yet (see NUI-lite) |
+| 📝 | Streamer mode (`streamer_mode = 1`): IP addresses, address codes and room codes hidden in chat and menus | Used on a live stream; not every screen checked |
 
-<sub>✅ seen working · 🔧 fixed, waiting for a test · 🧪 testing, off by default · 📝 in the code, unconfirmed · ❌ not possible yet</sub>
+<sub>✅ seen working · 🔧 fixed, waiting for a test · 🐞 seen broken · 🧪 testing, off by default · 📝 in the code, unconfirmed · ❌ not possible yet</sub>
 
 ## 🎮 Quick start
 
