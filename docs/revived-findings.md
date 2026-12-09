@@ -148,3 +148,25 @@ skips the command for a ped without it. vimp does not call the other three.
 **Tests:** `pedguard::tests` (ped ids by their type bits). The lookups themselves need the game.
 
 **In game:** nothing to see when it works; a crash in those commands should no longer happen.
+
+### 5b. Looked at, nothing taken (yet)
+
+- **Held items** (rod, binoculars, flashlight): their A98 found that the equipped slot holds two
+  hashes, the weapon info's (what GET_CURRENT_PED_WEAPON-style reads give) and the inventory
+  item's (what a ped can be given), and fixed guns with the item hash; vimp's guns already show.
+  Their binoculars pair maps to a hash vimp's table names as the Military Pistol, and their README
+  lists "item in hand" as open. No usable finding.
+- **Damage between players and on NPCs, damage from cars:** theirs is shooter-decides plus "the
+  joiner reports the hit, the host fires it into the original from one metre" (A119). A design
+  change, not a fact to port; left for a separate task.
+- **Vehicle condition** (A114): the same natives vimp already uses (doors, windows, tyres, health
+  on the 0-1 scale). Nothing new.
+- **NPC outfits as one asset** (A115), **police across players** (A116), **robbery pieces** (A123):
+  real findings (dress a copy from the original's outfit asset reference; wanted player hosts its
+  area, officers' shots by ammo; two state bits per breakable object at +0xB0 and +0xEE), each a
+  feature of its own. `bag.rs` already has the reference reading and streaming the first needs;
+  their A126 warns that capturing a ped without its clothing component crashes the game, so that
+  needs a component check first.
+- **The crash while bodies are rebuilt** (their A107, 0x50B42E7): they saw it when writing asset
+  references into an outfit whose assets were not streamed. vimp does not write references; `bag.rs`
+  streams before applying.

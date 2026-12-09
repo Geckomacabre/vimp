@@ -32,6 +32,7 @@ What was **seen in a real two-player game** is kept apart from what is only writ
 | ✅ | Collision with another player's parked bike | Seen working |
 | 🔧 | Clothes on other players | Were naked / missing shoes; now each copy's clothes are read back and put on again until every item is on (next release), not yet seen |
 | 🔧 | Weapons in other players' hands | Were empty-handed; fix in release w, not yet seen |
+| 📝 | A carried bag (the stash bag) on others' copies, not only its strap; copies stand on what their player stands on (a car roof) and climb when they climb | New (`bag_sync = 1`), not yet seen; findings from [ReVIved-MP](https://github.com/DerpyLeader/ReVIved-MP) |
 | 📝 | Others' copies carry every weapon their player carries and put their weapon away when their player does | New (`share_loadout = 1`, on), not yet seen |
 | 📝 | Point: hold B on foot and your character points (as FiveM's B); the others see it | New (`point_key = B`), not yet seen; plays the game's pointing gesture |
 | 🔧 | Standing on another player's moving boat | Knocked you over; fix in release w, the boat can still jerk |
