@@ -15,6 +15,17 @@
 //! a replica takes off what it wears in a category and puts on the owner's. Whether each change took
 //! is read back two seconds later and logged (the first few), so a session shows if it works.
 
+//!
+//! **Fitted items** (ReVIved-MP, DerpyLeader: a GTA VI car's look *is* its list of fitted items,
+//! 130-160 per car, paint among them; copied with the add and remove natives above, their copies
+//! matched 52 of 52). The list is read from the car's appearance component (the title's lookup by
+//! object id at RVA 0x4E68150; u32 count at +0x304, a pointer at +0x308 to item pointers, each
+//! item's hash at +0x20, the list the add and remove natives search). An owner sends it whole; a
+//! replica has what it lacks added and what the owner's car lacks taken off, starting
+//! [`FIT_FIRST`] after the list arrives (a car just made settles first), read back [`FIT_AGAIN`]
+//! later and worked on again while items are off, [`FIT_PASSES`] passes at most.
+//! When the list is readable it replaces the per-category recipes above.
+
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -62,6 +73,162 @@ const SEEDS: &[&str] = &[
     "GLOBAL_AMBIENT_STYLING_PASTEL_PAINT_ONLY",
     "GLOBAL_AMBIENT_STYLING_WRECK",
 ];
+
+/// A replica's fitted list is read back and worked on again this long after a pass.
+pub const FIT_AGAIN: Duration = Duration::from_secs(2);
+/// Passes at most for one wanted list.
+pub const FIT_PASSES: u32 = 4;
+/// The first pass waits this long after the list arrives.
+pub const FIT_FIRST: Duration = Duration::from_millis(1500);
+/// A car whose list cannot be read is tried this many times before it is left.
+const FIT_UNREADABLE: u32 = 5;
+/// Add and remove calls at most per tick, all replicas together.
+const FIT_CALLS_PER_TICK: usize = 40;
+
+const COMPONENT: usize = 0x4E6_8150;
+const COMPONENT_HEAD: [u8; 28] = *b"\x89\xc8\x25\x00\x00\x3e\x00\x3d\x00\x00\x04\x00\x75\x3a\x81\xe1\xff\xff\x01\x00\x0f\xaf\x0d\x79\x5e\xd5\x05\x48";
+
+/// What to take off and what to add for a car that has `have` to have `want` (both sorted).
+pub fn fit_diff(have: &[u32], want: &[u32]) -> (Vec<u32>, Vec<u32>) {
+    let off = have.iter().copied().filter(|h| want.binary_search(h).is_err()).collect();
+    let on = want.iter().copied().filter(|w| have.binary_search(w).is_err()).collect();
+    (off, on)
+}
+
+/// The items fitted to the car whose appearance component is at `comp`, sorted (None: not
+/// readable). `read(addr, buf)` is false where memory cannot be read.
+pub fn parse_fitted(comp: u64, read: &mut dyn FnMut(u64, &mut [u8]) -> bool) -> Option<Vec<u32>> {
+    let (mut n, mut list) = ([0u8; 4], [0u8; 8]);
+    if comp < 0x10000 || !read(comp + 0x304, &mut n) || !read(comp + 0x308, &mut list) {
+        return None;
+    }
+    let n = u32::from_le_bytes(n) as usize;
+    if n > vimp_proto::MAX_FITTED {
+        return None;
+    }
+    let list = u64::from_le_bytes(list);
+    if n == 0 {
+        return Some(Vec::new());
+    }
+    let mut ptrs = vec![0u8; n * 8];
+    if list < 0x10000 || !read(list, &mut ptrs) {
+        return None;
+    }
+    let mut items = Vec::with_capacity(n);
+    for p in ptrs.chunks_exact(8) {
+        let p = u64::from_le_bytes(p.try_into().ok()?);
+        let mut h = [0u8; 4];
+        if p < 0x10000 || !read(p + 0x20, &mut h) {
+            return None;
+        }
+        items.push(u32::from_le_bytes(h));
+    }
+    items.sort_unstable();
+    items.dedup();
+    Some(items)
+}
+
+/// The items fitted to `v` now (None: not this build, not a vehicle, not readable).
+pub fn fitted(v: GameRef) -> Option<Vec<u32>> {
+    crate::vehctl::with_object(v, |base, object| {
+        static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let ok = *OK.get_or_init(|| {
+            let mut b = [0u8; 28];
+            crate::look::guarded_read((base + COMPONENT) as u64, &mut b) && b == COMPONENT_HEAD
+        });
+        if !ok {
+            return None;
+        }
+        // SAFETY: the title's component lookup (bytes checked) with a live vehicle's id, under the
+        // script lock (`with_object`), as the title's look code calls it; then guarded reads.
+        let comp = unsafe {
+            let lookup: unsafe extern "C" fn(u32) -> u64 = std::mem::transmute(base + COMPONENT);
+            lookup(crate::vehctl::object_id(object))
+        };
+        parse_fitted(comp, &mut crate::look::guarded_read)
+    })
+    .flatten()
+}
+
+struct Fit {
+    want: Vec<u32>,
+    due: Instant,
+    pass: u32,
+    /// Reads that failed in a row.
+    unread: u32,
+}
+
+/// Replicas being given their owner's fitted list.
+#[derive(Default)]
+pub struct Fits {
+    jobs: HashMap<GameRef, Fit>,
+    /// Lists fitted in full, lists left with items off, for the log.
+    done: u32,
+    short: u32,
+    logged: u32,
+}
+
+impl Fits {
+    /// `v` should have exactly `want` (sorted) fitted.
+    pub fn set(&mut self, v: GameRef, want: Vec<u32>, now: Instant) {
+        if self.jobs.get(&v).is_some_and(|f| f.want == want) {
+            return;
+        }
+        self.jobs.insert(v, Fit { want, due: now + FIT_FIRST, pass: 0, unread: 0 });
+    }
+
+    pub fn has(&self, v: GameRef) -> bool {
+        self.jobs.contains_key(&v)
+    }
+
+    /// Works the due replicas: `have(v)` reads a car's list (None: gone or not readable now).
+    pub fn tick(&mut self, c: &mut dyn Calls, have: &mut dyn FnMut(GameRef) -> Option<Vec<u32>>, now: Instant) {
+        let mut calls = 0;
+        let due: Vec<GameRef> = self.jobs.iter().filter(|(_, f)| f.due <= now).map(|(v, _)| *v).collect();
+        for v in due {
+            if calls >= FIT_CALLS_PER_TICK {
+                break;
+            }
+            let Some(f) = self.jobs.get_mut(&v) else { continue };
+            let Some(h) = have(v) else {
+                f.unread += 1;
+                f.due = now + FIT_AGAIN;
+                if f.unread >= FIT_UNREADABLE {
+                    self.jobs.remove(&v);
+                }
+                continue;
+            };
+            f.unread = 0;
+            let (off, on) = fit_diff(&h, &f.want);
+            let left = off.len() + on.len();
+            if left == 0 || f.pass >= FIT_PASSES {
+                let pass = f.pass;
+                self.jobs.remove(&v);
+                let line = if left == 0 {
+                    self.done += 1;
+                    format!("vimp: car look: a replica has its owner's {} fitted items (pass {pass})", h.len())
+                } else {
+                    self.short += 1;
+                    format!("vimp: car look: a replica has {left} items off its owner's after {pass} passes")
+                };
+                if self.logged < MAX_LOG {
+                    self.logged += 1;
+                    c.log(&format!("{line} ({} lists fitted, {} short)", self.done, self.short));
+                }
+                continue;
+            }
+            for item in &off {
+                c.call(REMOVE, &veh_args(v, *item));
+            }
+            for item in &on {
+                c.call(ADD, &veh_args(v, *item));
+            }
+            calls += left;
+            f.pass += 1;
+            f.due = now + FIT_AGAIN;
+        }
+    }
+}
 
 /// The game, as the look code needs it.
 pub trait Calls {
@@ -209,6 +376,118 @@ impl CarLooks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fitted_lists_are_read_and_diffed() {
+        // A component with 3 items, its list, then the items (hash at +0x20).
+        let mut mem: HashMap<u64, u8> = HashMap::new();
+        let mut put = |at: u64, b: &[u8]| {
+            for (i, x) in b.iter().enumerate() {
+                mem.insert(at + i as u64, *x);
+            }
+        };
+        put(0x10_1000 + 0x304, &3u32.to_le_bytes());
+        put(0x10_1000 + 0x308, &0x10_2000u64.to_le_bytes());
+        for (i, h) in [30u32, 10, 20].iter().enumerate() {
+            let item = 0x10_3000 + 0x100 * i as u64;
+            put(0x10_2000 + 8 * i as u64, &item.to_le_bytes());
+            put(item + 0x20, &h.to_le_bytes());
+        }
+        let mut read = |a: u64, buf: &mut [u8]| {
+            for (i, b) in buf.iter_mut().enumerate() {
+                match mem.get(&(a + i as u64)) {
+                    Some(x) => *b = *x,
+                    None => return false,
+                }
+            }
+            true
+        };
+        assert_eq!(parse_fitted(0x10_1000, &mut read), Some(vec![10, 20, 30]));
+        assert_eq!(parse_fitted(0x10_5000, &mut read), None, "unreadable");
+        assert_eq!(parse_fitted(0, &mut read), None);
+        assert_eq!(fit_diff(&[1, 2, 3], &[2, 3, 4]), (vec![1], vec![4]));
+        assert_eq!(fit_diff(&[1, 2], &[1, 2]), (vec![], vec![]));
+    }
+
+    /// The car's list, where add and remove apply at once (or never, `lazy`).
+    struct FitFake {
+        cars: HashMap<GameRef, Vec<u32>>,
+        lazy: bool,
+        calls: usize,
+        logs: Vec<String>,
+    }
+
+    impl Calls for FitFake {
+        fn call(&mut self, hash: u64, a: &[u64]) -> Option<[u64; 4]> {
+            self.calls += 1;
+            if !self.lazy {
+                let list = self.cars.entry([a[0], a[1]]).or_default();
+                let item = a[2] as u32;
+                match hash {
+                    ADD if !list.contains(&item) => list.push(item),
+                    REMOVE => list.retain(|i| *i != item),
+                    _ => {}
+                }
+                list.sort_unstable();
+            }
+            Some([0; 4])
+        }
+        fn log(&mut self, line: &str) {
+            self.logs.push(line.into());
+        }
+    }
+
+    #[test]
+    fn a_replica_is_fitted_with_its_owners_list() {
+        let car = [1, 2];
+        let mut f = FitFake { cars: HashMap::from([(car, vec![1, 2, 3])]), lazy: false, calls: 0, logs: Vec::new() };
+        let mut fits = Fits::default();
+        let t = Instant::now();
+        fits.set(car, vec![2, 3, 4, 5], t);
+        let tick = |fits: &mut Fits, f: &mut FitFake, at: Instant| {
+            let cars = f.cars.clone();
+            fits.tick(f, &mut |v| cars.get(&v).cloned(), at);
+        };
+        tick(&mut fits, &mut f, t);
+        assert_eq!(f.calls, 0, "a new car settles first");
+        let t = t + FIT_FIRST;
+        tick(&mut fits, &mut f, t);
+        assert_eq!(f.cars[&car], vec![2, 3, 4, 5]);
+        assert_eq!(f.calls, 3, "one off, two on");
+        tick(&mut fits, &mut f, t + Duration::from_millis(500));
+        assert!(fits.has(car), "read back only after FIT_AGAIN");
+        tick(&mut fits, &mut f, t + FIT_AGAIN);
+        assert!(!fits.has(car), "done");
+        assert!(f.logs[0].contains("owner's 4 fitted items"), "{:?}", f.logs);
+        // The same list again: nothing to do.
+        fits.set(car, vec![2, 3, 4, 5], t);
+        tick(&mut fits, &mut f, t + FIT_AGAIN * 2);
+        assert_eq!(f.calls, 3);
+
+        // Items that never take: FIT_PASSES passes, then left.
+        let mut f = FitFake { cars: HashMap::from([(car, vec![1])]), lazy: true, calls: 0, logs: Vec::new() };
+        let mut fits = Fits::default();
+        fits.set(car, vec![7, 8], t);
+        for i in 0..8 {
+            tick(&mut fits, &mut f, t + FIT_FIRST + FIT_AGAIN * i);
+        }
+        assert!(!fits.has(car));
+        assert_eq!(f.calls, 3 * FIT_PASSES as usize, "every pass");
+        assert!(f.logs[0].contains("3 items off its owner's after 4 passes"), "{:?}", f.logs);
+        // A car not readable for a moment is tried again; one that stays so is left.
+        fits.set([9, 9], vec![1], t);
+        tick(&mut fits, &mut f, t + FIT_FIRST);
+        assert!(fits.has([9, 9]), "tried again");
+        f.cars.insert([9, 9], vec![]);
+        f.lazy = false;
+        tick(&mut fits, &mut f, t + FIT_FIRST + FIT_AGAIN);
+        assert_eq!(f.cars[&[9, 9]], vec![1], "fitted once readable");
+        fits.set([8, 8], vec![1], t);
+        for i in 0..6 {
+            tick(&mut fits, &mut f, t + FIT_FIRST + FIT_AGAIN * i);
+        }
+        assert!(!fits.has([8, 8]), "never readable: left");
+    }
 
     /// Cars and the recipe each wears per category; a change applies at once.
     #[derive(Default)]

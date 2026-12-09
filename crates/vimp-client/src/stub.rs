@@ -23,6 +23,9 @@ pub struct StubEntity {
     pub task: Option<([f32; 3], f32)>,
     pub tasks: u32,
     pub jumps: u32,
+    /// Climbs (`ped_climb`) and ducks (`ped_crouch(true)`) it was told.
+    pub climbs: u32,
+    pub ducks: u32,
     /// Stance: knocked down (`ped_down`), how often, and crouched (`ped_crouch`).
     pub down: bool,
     pub downs: u32,
@@ -54,6 +57,22 @@ pub struct StubEntity {
     pub switches: (u16, u16),
     pub detail: Option<VehicleDetail>,
     pub vehicle_ops: Vec<VehicleOp>,
+    /// Weapons it carries (`carried_weapons`; given by `stow_weapons`), and where it points
+    /// (`ped_point`) and how often it started.
+    pub carried: Vec<u32>,
+    pub pointing: Option<[f32; 3]>,
+    pub points: u32,
+    /// Police sync: police or not, rounds for its weapon, its combat target (set by a test or
+    /// `task_combat`), combat tasks given, and bullets with damage fired (to, damage).
+    pub police: bool,
+    pub ammo: Option<i32>,
+    pub combat_target: Option<GameRef>,
+    pub combat_tasks: u32,
+    pub bullets: Vec<([f32; 3], i32)>,
+    /// NPC outfits: the asset it was dressed from (set by a test: what `npc_outfit` reads), and
+    /// those it was dressed from by `dress_npc`.
+    pub outfit: Option<[u32; 3]>,
+    pub dressed_from: Vec<[u32; 3]>,
 }
 
 #[derive(Debug, Default)]
@@ -65,6 +84,10 @@ pub struct StubGame {
     /// Ticks a spawn takes.
     pub spawn_ticks: u32,
     pub fail_models: Vec<u64>,
+    /// Another plugin's menu (or the pause menu) is open (`other_menu_open`).
+    pub other_menu: bool,
+    /// Where the gameplay camera looks (`point_target`).
+    pub camera_target: Option<[f32; 3]>,
     pub player: Option<GameRef>,
     pub local: PlayerState,
     pub local_vehicle: Option<GameRef>,
@@ -88,6 +111,14 @@ pub struct StubGame {
     /// Peds get in and out of vehicles by task (`ped_enter` / `ped_leave`); the tasks given (the
     /// ped, the vehicle and seat getting in, None getting out). The test finishes them.
     pub board_tasks: bool,
+    /// The ground at the local player is not loaded yet (`ground_loaded` says no).
+    pub ground_missing: bool,
+    /// The local player is held in place (`hold_local`).
+    pub held: bool,
+    /// Peds told to run from a copy (`scare_peds`): (copy, ped).
+    pub scared: Vec<(GameRef, GameRef)>,
+    /// The local player is getting into this vehicle's seat (`entering`), until seated or stopped.
+    pub local_entering: Option<(GameRef, i8)>,
     pub boardings: Vec<(GameRef, Option<(GameRef, i8)>)>,
     /// `closest_ambient` searches made.
     pub probes: u32,
@@ -115,11 +146,13 @@ pub struct StubGame {
     pub own_props: std::collections::HashSet<GameRef>,
     /// Vehicles made undamageable (`guard_replica`).
     pub guarded: std::collections::HashSet<GameRef>,
+    /// The maximum wanted level (`set_max_wanted`; None: not readable).
+    pub max_wanted: Option<u8>,
 }
 
 impl StubGame {
     pub fn new(model: u64, pos: [f32; 3]) -> Self {
-        let mut g = Self { spawn_ticks: 2, clock: Some((12, 0, 0)), weather_state: (0x614A_1F91, 0x614A_1F91, 0.0), ..Default::default() };
+        let mut g = Self { spawn_ticks: 2, clock: Some((12, 0, 0)), weather_state: (0x614A_1F91, 0x614A_1F91, 0.0), max_wanted: Some(5), ..Default::default() };
         let r = g.make(EntityKind::Ped, model, pos, 0.0);
         g.player = Some(r);
         g.local = PlayerState { pos, model, health: 200, ..Default::default() };
@@ -142,6 +175,8 @@ impl StubGame {
                 task: None,
                 tasks: 0,
                 jumps: 0,
+                climbs: 0,
+                ducks: 0,
                 down: false,
                 downs: 0,
                 crouched: false,
@@ -162,6 +197,16 @@ impl StubGame {
                 switches: (0, 0),
                 detail: None,
                 vehicle_ops: Vec::new(),
+                carried: Vec::new(),
+                pointing: None,
+                points: 0,
+                police: false,
+                ammo: None,
+                combat_target: None,
+                combat_tasks: 0,
+                bullets: Vec::new(),
+                outfit: None,
+                dressed_from: Vec::new(),
             },);
         r
     }
@@ -294,9 +339,15 @@ impl Game for StubGame {
             e.downs += u32::from(down);
         }
     }
+    fn ped_climb(&mut self, ped: GameRef) {
+        if let Some(e) = self.entities.get_mut(&ped) {
+            e.climbs += 1;
+        }
+    }
     fn ped_crouch(&mut self, ped: GameRef, on: bool) {
         if let Some(e) = self.entities.get_mut(&ped) {
             e.crouched = on;
+            e.ducks += u32::from(on);
         }
     }
     fn ped_face(&mut self, ped: GameRef, heading: f32) {
@@ -330,7 +381,13 @@ impl Game for StubGame {
             rot: e.rot,
             vel: e.vel,
             health: e.health.clamp(0, 65535) as u16,
-            flags: if e.health <= 0 { vimp_proto::entity_flags::DEAD } else { 0 },
+            flags: if e.health <= 0 {
+                vimp_proto::entity_flags::DEAD
+            } else if e.down && e.kind == EntityKind::Ped {
+                vimp_proto::entity_flags::DOWN
+            } else {
+                0
+            },
             vehicle: 0,
             seat: 0,
             ang_vel: [0.0; 3],
@@ -390,10 +447,72 @@ impl Game for StubGame {
             e.weapon = weapon;
         }
     }
+    fn carried_weapons(&mut self, ped: GameRef) -> Option<Vec<u32>> {
+        self.entities.get(&ped).map(|e| e.carried.clone())
+    }
+    fn stow_weapons(&mut self, ped: GameRef, weapons: &[u32]) -> crate::loadout::Stowed {
+        let mut s = crate::loadout::Stowed::default();
+        let Some(e) = self.entities.get_mut(&ped) else {
+            s.failed = weapons.len();
+            return s;
+        };
+        for &w in weapons {
+            if e.carried.contains(&w) {
+                s.had += 1;
+            } else {
+                e.carried.push(w);
+                s.given += 1;
+            }
+        }
+        s
+    }
+    fn ped_point(&mut self, ped: GameRef, at: Option<[f32; 3]>) {
+        if let Some(e) = self.entities.get_mut(&ped) {
+            e.points += u32::from(e.pointing.is_none() && at.is_some());
+            e.pointing = at;
+        }
+    }
+    fn point_target(&mut self) -> Option<[f32; 3]> {
+        self.camera_target
+    }
+    fn other_menu_open(&mut self) -> bool {
+        self.other_menu
+    }
     fn fire_shot(&mut self, shooter: GameRef, from: [f32; 3], to: [f32; 3], weapon: u32) {
         if let Some(e) = self.entities.get_mut(&shooter) {
             e.shots.push((from, to, weapon));
         }
+    }
+    fn fire_bullet(&mut self, shooter: GameRef, from: [f32; 3], to: [f32; 3], weapon: u32, damage: i32) {
+        self.fire_shot(shooter, from, to, weapon);
+        if let Some(e) = self.entities.get_mut(&shooter) {
+            e.bullets.push((to, damage));
+        }
+    }
+    fn ped_combat(&mut self, ped: GameRef) -> Option<crate::police::PedCombat> {
+        let e = self.entities.get(&ped)?;
+        Some(crate::police::PedCombat { weapon: e.weapon, target: e.combat_target, police: e.police, ammo: e.ammo })
+    }
+    fn npc_outfit(&mut self, ped: GameRef) -> Option<[u32; 3]> {
+        self.entities.get(&ped).and_then(|e| e.outfit)
+    }
+    fn dress_npc(&mut self, ped: GameRef, outfit: [u32; 3]) {
+        if let Some(e) = self.entities.get_mut(&ped) {
+            e.outfit = Some(outfit);
+            e.dressed_from.push(outfit);
+        }
+    }
+    fn task_combat(&mut self, ped: GameRef, target: GameRef) {
+        if let Some(e) = self.entities.get_mut(&ped) {
+            e.combat_target = Some(target);
+            e.combat_tasks += 1;
+        }
+    }
+    fn max_wanted(&mut self) -> Option<u8> {
+        self.max_wanted
+    }
+    fn set_max_wanted(&mut self, level: u8) {
+        self.max_wanted = Some(level);
     }
     fn ped_aim(&mut self, ped: GameRef, at: Option<[f32; 3]>, heading: f32) {
         if let Some(e) = self.entities.get_mut(&ped) {
@@ -491,6 +610,10 @@ impl Game for StubGame {
             VehicleOp::Livery(l) => {
                 d.has |= detail::LIVERY;
                 d.livery = *l;
+            }
+            VehicleOp::Fitted(items) => {
+                d.has |= detail::FITTED;
+                d.fitted = items.clone();
             }
             VehicleOp::Look { category, recipe } => {
                 d.has |= detail::LOOKS;
@@ -624,6 +747,25 @@ impl Game for StubGame {
     fn is_own_prop_near(&mut self, e: GameRef, at: [f32; 3], radius: f32) -> bool {
         self.own_props.contains(&e) && self.entities.get(&e).is_some_and(|x| ((x.pos[0] - at[0]).powi(2) + (x.pos[1] - at[1]).powi(2) + (x.pos[2] - at[2]).powi(2)).sqrt() <= radius)
     }
+    fn scare_peds(&mut self, from: GameRef, at: [f32; 3], radius: f32) -> usize {
+        let near = |p: [f32; 3]| ((p[0] - at[0]).powi(2) + (p[1] - at[1]).powi(2) + (p[2] - at[2]).powi(2)).sqrt() <= radius;
+        let peds: Vec<GameRef> = self.entities.iter().filter(|(_, e)| e.ambient && e.kind == EntityKind::Ped && e.vehicle.is_none() && near(e.pos)).map(|(r, _)| *r).collect();
+        for p in &peds {
+            self.scared.push((from, *p));
+        }
+        peds.len()
+    }
+    fn entering(&mut self, ped: GameRef) -> Option<(GameRef, i8)> {
+        if Some(ped) == self.player { self.local_entering } else { None }
+    }
+    fn seat_occupant(&mut self, vehicle: GameRef, seat: i8) -> Option<GameRef> {
+        self.entities.iter().find(|(_, e)| e.vehicle == Some((vehicle, seat))).map(|(r, _)| *r)
+    }
+    fn stop_tasks(&mut self, ped: GameRef) {
+        if Some(ped) == self.player {
+            self.local_entering = None;
+        }
+    }
     fn free_seat(&mut self, vehicle: GameRef) -> Option<i8> {
         let n = self.passenger_seats.get(&vehicle).copied().unwrap_or(3);
         let local = (self.local_vehicle == Some(vehicle)).then(|| self.local_seat.unwrap_or(-1));
@@ -670,6 +812,12 @@ impl Game for StubGame {
         if !heading.is_nan() {
             self.local.heading = heading;
         }
+    }
+    fn ground_loaded(&mut self) -> bool {
+        !self.ground_missing
+    }
+    fn hold_local(&mut self, on: bool) {
+        self.held = on;
     }
     fn show_menu(&mut self, text: Option<&str>) {
         self.menu = text.map(str::to_string);

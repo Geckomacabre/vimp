@@ -304,6 +304,30 @@ pub struct Lossy {
     pub seed: u64,
 }
 
+/// See [`Host::parting`].
+#[derive(Debug)]
+pub struct Parting {
+    socket: UdpSocket,
+    addr: SocketAddr,
+    packet: Vec<u8>,
+}
+
+impl Parting {
+    /// Sends the disconnect (twice, as [`Host::disconnect`] does). Never blocks.
+    pub fn send(&self) {
+        let _ = self.socket.send_to(&self.packet, self.addr);
+        let _ = self.socket.send_to(&self.packet, self.addr);
+    }
+}
+
+fn disconnect_packet(session: u64, reason: &str) -> Vec<u8> {
+    let mut p = MAGIC.to_vec();
+    p.push(K_DISCONNECT);
+    p.extend_from_slice(&session.to_le_bytes());
+    p.extend_from_slice(&reason.as_bytes()[..reason.len().min(200)]);
+    p
+}
+
 pub struct Host {
     socket: UdpSocket,
     server: Option<usize>,
@@ -371,6 +395,12 @@ impl Host {
 
     pub fn addr_of(&self, id: ConnId) -> Option<SocketAddr> {
         self.ids.get(&id).copied()
+    }
+
+    /// How long nothing has come from this connection (its heartbeats arrive every 250 ms).
+    pub fn quiet_for(&self, id: ConnId, now: Instant) -> Option<Duration> {
+        let c = self.conns.get(self.ids.get(&id)?)?;
+        Some(now.saturating_duration_since(c.last_recv))
     }
 
     pub fn stats(&self, id: ConnId) -> Option<Stats> {
@@ -442,16 +472,22 @@ impl Host {
         let Some(addr) = self.ids.get(&id).copied() else { return };
         if let Some(c) = self.conns.get(&addr) {
             if c.state == State::Connected {
-                let mut p = MAGIC.to_vec();
-                p.push(K_DISCONNECT);
-                p.extend_from_slice(&c.session().to_le_bytes());
-                p.extend_from_slice(&reason.as_bytes()[..reason.len().min(200)]);
+                let p = disconnect_packet(c.session(), reason);
                 // Twice: a lost disconnect only costs the peer a timeout.
                 self.raw_send(addr, &p);
                 self.raw_send(addr, &p);
             }
         }
         self.drop_conn(addr, reason, false);
+    }
+
+    /// A goodbye to `id` that can be said without this host, from a process that is exiting
+    /// (a DLL detach, where no frame runs again): a copy of the socket, the peer and the disconnect
+    /// packet. `None` unless connected. Taken again after a reconnect (the session changes).
+    pub fn parting(&self, id: ConnId, reason: &str) -> Option<Parting> {
+        let addr = *self.ids.get(&id)?;
+        let c = self.conns.get(&addr).filter(|c| c.state == State::Connected)?;
+        Some(Parting { socket: self.socket.try_clone().ok()?, addr, packet: disconnect_packet(c.session(), reason) })
     }
 
     fn drop_conn(&mut self, addr: SocketAddr, reason: &str, event: bool) {
@@ -893,6 +929,30 @@ mod tests {
         assert!(msgs.iter().all(|m| m.len() <= MAX_UNRELIABLE));
         assert_eq!(msgs.iter().map(|m| (m.len() - 2) / 60).sum::<usize>(), 100);
         assert_eq!((msgs[0].len() - 2) / 60, (MAX_UNRELIABLE - 2) / 60, "as many as fit");
+    }
+
+    #[test]
+    fn a_parting_says_goodbye_after_the_host_is_gone() {
+        let (mut s, mut c, sid, cid) = pair(0);
+        let parting = c.parting(cid, "game closed").expect("connected");
+        // The game's process ends: the client host is never run again, only the parting is sent.
+        std::mem::forget(c);
+        parting.send();
+        let mut reason = None;
+        for _ in 0..100 {
+            s.update(Instant::now());
+            while let Some(e) = s.poll() {
+                if let Event::Disconnected(id, r) = e {
+                    assert_eq!(id, sid);
+                    reason = Some(r);
+                }
+            }
+            if reason.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(reason.as_deref(), Some("game closed"));
     }
 
     #[test]

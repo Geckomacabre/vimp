@@ -1,9 +1,10 @@
 //! `vimp-launcher.ini` beside the launcher: the player's settings, favourite and recent servers.
-//! Passwords are not saved.
+//! Passwords of servers joined are not saved (the hosted server's own is, as server.cfg's is).
 
 use std::path::Path;
 
-use crate::launch::{Console, KEEP_RAM_MAX};
+use crate::launch::{Console, HostListing, KEEP_RAM_MAX};
+use crate::list::{Filters, SortBy};
 use crate::update::Token;
 
 pub const FILE: &str = "vimp-launcher.ini";
@@ -32,12 +33,26 @@ pub struct Settings {
     pub port: u16,
     /// Show the rendezvous service's public server list (off by default).
     pub show_public: bool,
-    /// Hosting: put this PC's server on that list (off by default).
+    /// Hosting: put this PC's server on the internet list (off by default).
     pub list_my_server: bool,
-    /// The list shown last (lan, favourites, recent).
+    /// The master list (`master_url`; empty: vimp's, `vimp_proto::master::DEFAULT_MASTER`).
+    pub master_url: String,
+    /// Hosting: the listing key for the master list (`host_license_key`) and the server's
+    /// password (`host_password`). Kept, never shown.
+    pub license_key: Token,
+    pub host_password: Token,
+    /// The launcher `vimp://` links were last registered for (registered again when it moves).
+    pub url_scheme: String,
+    /// Hosting: the server's name, description, tags... in the browser (empty: vimp.ini's).
+    pub host: HostListing,
+    /// The list shown last (all, public, lan, favourites, recent, home).
     pub tab: String,
+    /// The list's filters and sort (the search box is not saved).
+    pub filters: Filters,
     pub favourites: Vec<Saved>,
     pub recent: Vec<Saved>,
+    /// Streamer mode: no IP address, address code or room code on screen (off by default).
+    pub streamer: bool,
     /// `update_token`: overrides the update token built into the launcher. Kept as it is,
     /// never shown.
     pub update_token: Token,
@@ -56,9 +71,16 @@ impl Default for Settings {
             port: 30120,
             show_public: false,
             list_my_server: false,
-            tab: "lan".into(),
+            master_url: String::new(),
+            license_key: Token::default(),
+            host_password: Token::default(),
+            url_scheme: String::new(),
+            host: HostListing::default(),
+            tab: "all".into(),
+            filters: Filters::default(),
             favourites: Vec::new(),
             recent: Vec::new(),
+            streamer: false,
             update_token: Token::default(),
         }
     }
@@ -100,7 +122,22 @@ impl Settings {
                 "port" => s.port = v.parse().ok().filter(|p| *p != 0).unwrap_or(s.port),
                 "show_public" => s.show_public = v == "1",
                 "list_my_server" => s.list_my_server = v == "1",
+                "master_url" => s.master_url = v.to_string(),
+                "host_license_key" => s.license_key = Token::new(v),
+                "host_password" => s.host_password = Token::new(v),
+                "url_scheme" => s.url_scheme = v.to_string(),
+                "host_name" => s.host.name = v.to_string(),
+                "host_description" => s.host.description = v.to_string(),
+                "host_tags" => s.host.tags = v.to_string(),
+                "host_gametype" => s.host.gametype = v.to_string(),
+                "host_icon" => s.host.icon = v.to_string(),
+                "host_banner" => s.host.banner = v.to_string(),
+                "host_max_players" => s.host.max_players = v.parse().unwrap_or(0),
                 "tab" => s.tab = v.to_ascii_lowercase(),
+                "filters" => s.filters.set_flags(v),
+                "sort" => s.filters.sort = SortBy::parse(v),
+                "filter_tags" => s.filters.set_tags(v),
+                "streamer_mode" => s.streamer = v == "1",
                 "favourite" => s.favourites.extend(parse_saved(v)),
                 "recent" => s.recent.extend(parse_saved(v)),
                 "update_token" => s.update_token = Token::new(v),
@@ -124,7 +161,26 @@ impl Settings {
         t += &one("port", &self.port.to_string());
         t += &one("show_public", if self.show_public { "1" } else { "0" });
         t += &one("list_my_server", if self.list_my_server { "1" } else { "0" });
+        t += &one("master_url", &self.master_url);
+        if !self.license_key.is_empty() {
+            t += &one("host_license_key", self.license_key.expose());
+        }
+        if !self.host_password.is_empty() {
+            t += &one("host_password", self.host_password.expose());
+        }
+        t += &one("url_scheme", &self.url_scheme);
+        t += &one("host_name", &self.host.name);
+        t += &one("host_description", &self.host.description);
+        t += &one("host_tags", &self.host.tags);
+        t += &one("host_gametype", &self.host.gametype);
+        t += &one("host_icon", &self.host.icon);
+        t += &one("host_banner", &self.host.banner);
+        t += &one("host_max_players", &self.host.max_players.to_string());
         t += &one("tab", &self.tab);
+        t += &one("filters", &self.filters.flags());
+        t += &one("sort", self.filters.sort.key());
+        t += &one("filter_tags", &self.filters.tags_text());
+        t += &one("streamer_mode", if self.streamer { "1" } else { "0" });
         if !self.update_token.is_empty() {
             t += &one("update_token", self.update_token.expose());
         }
@@ -192,6 +248,10 @@ mod tests {
     #[test]
     fn round_trip() {
         let mut s = Settings { name: "Ann".into(), console: Console::SeriesS, keep_ram_gb: 0, run_world: true, port: 30121, rendezvous: "rv.example.net:30199".into(), ..Default::default() };
+        s.filters = Filters { hide_empty: true, same_protocol: true, sort: SortBy::Ping, ..Default::default() };
+        s.filters.set_tags("drift, eu");
+        s.streamer = true;
+        s.host = HostListing { name: "^5Ann's ^7server".into(), description: "Drift and chill".into(), tags: "drift, eu".into(), icon: "https://example.com/i.png".into(), max_players: 12, ..Default::default() };
         s.toggle_favourite("10.0.0.2:30120", "Bob's | box\n");
         s.add_recent("ABC123", "");
         s.add_recent("10.0.0.2:30120", "Bob");
@@ -199,6 +259,20 @@ mod tests {
         assert_eq!(back, s);
         assert_eq!(back.favourites[0].name, "Bob's  box");
         assert_eq!(back.recent[0].target, "10.0.0.2:30120");
+        // The search box is not saved.
+        let mut searched = s.clone();
+        searched.filters.search = "drift".into();
+        assert_eq!(Settings::parse(&searched.to_text()), s);
+        assert!(!Settings::default().streamer, "streamer mode is off by default");
+        assert!(!Settings::parse(&Settings::default().to_text()).streamer);
+        let mut m = s.clone();
+        m.master_url = "https://m.example.dev".into();
+        m.license_key = Token::new("vimp_SENTINEL");
+        m.host_password = Token::new("pw_SENTINEL");
+        m.url_scheme = r"D:\pack\vimp-launcher.exe".into();
+        let back = Settings::parse(&m.to_text());
+        assert_eq!(back, m);
+        assert!(!format!("{back:?}").contains("SENTINEL"), "the listing key is not shown");
     }
 
     #[test]

@@ -44,7 +44,7 @@ const PROLOGUES: [(usize, [u8; 16]); 7] = [
 ];
 
 /// The title image's base in this process, if this build's image is loaded.
-fn image_base() -> Option<usize> {
+pub(crate) fn image_base() -> Option<usize> {
     unsafe extern "system" {
         fn GetModuleHandleW(name: *const u16) -> *mut std::ffi::c_void;
     }
@@ -82,23 +82,86 @@ type Read = unsafe extern "C" fn(usize) -> f32;
 type Write = unsafe extern "C" fn(usize, u64, *const u64, u32, u32) -> u64;
 type ReadKey = unsafe extern "C" fn(usize, *mut u64, u64);
 
-/// Runs `f` with the vehicle's control store, under the script lock.
-fn with_store<R>(vehicle: [u64; 2], f: impl FnOnce(usize, usize) -> R) -> Option<R> {
+/// Runs `f` with the vehicle's object (image base, object), under the script lock; None when the
+/// reference is not a vehicle now.
+pub(crate) fn with_object<R>(vehicle: [u64; 2], f: impl FnOnce(usize, usize) -> R) -> Option<R> {
+    with_resolved(VEHICLE, vehicle, f)
+}
+
+/// The ped resolver: reference -> ped object or null (IsA ped), as the ped natives call it.
+const PED: usize = 0x526_E340;
+const PED_HEAD: [u8; 16] = *b"\x56\x48\x83\xec\x20\xe8\x86\x8f\x1c\xfb\x48\x85\xc0\x74\x1e\x48";
+
+/// As [`with_object`], for a ped.
+pub(crate) fn with_ped<R>(ped: [u64; 2], f: impl FnOnce(usize, usize) -> R) -> Option<R> {
+    static OK: OnceLock<bool> = OnceLock::new();
+    let base = base()?;
+    let mut b = [0u8; 16];
+    if !*OK.get_or_init(|| crate::look::guarded_read((base + PED) as u64, &mut b) && b == PED_HEAD) {
+        return None;
+    }
+    with_resolved(PED, ped, f)
+}
+
+/// Script-lock calls that took longer than [`SLOW_LOCK`] (2026-12-09: a car's fitted-list read under it
+/// froze the game 0.5-1 s every 3 s). After [`SLOW_LIMIT`] of them the lock is not taken again this
+/// session: callers get None, which they already read as "can't tell here, do as before".
+static SLOW_CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static LOCK_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const SLOW_LOCK: std::time::Duration = std::time::Duration::from_millis(50);
+const SLOW_LIMIT: u32 = 3;
+
+fn with_resolved<R>(resolver: usize, entity: [u64; 2], f: impl FnOnce(usize, usize) -> R) -> Option<R> {
+    use std::sync::atomic::Ordering;
+    if LOCK_OFF.load(Ordering::Relaxed) {
+        return None;
+    }
+    let started = std::time::Instant::now();
+    let r = with_resolved_locked(resolver, entity, f);
+    let took = started.elapsed();
+    if took > SLOW_LOCK {
+        let n = SLOW_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+        crate::ffi::log(&format!("vimp: a script-lock call took {} ms (resolver {resolver:#x}; {n} slow)", took.as_millis()));
+        if n >= SLOW_LIMIT && !LOCK_OFF.swap(true, Ordering::Relaxed) {
+            crate::ffi::log("vimp: script-lock calls turned off for this session: they froze the game");
+        }
+    }
+    r
+}
+
+fn with_resolved_locked<R>(resolver: usize, entity: [u64; 2], f: impl FnOnce(usize, usize) -> R) -> Option<R> {
     let base = base()?;
     // SAFETY: the title's functions at the addresses checked above, called as its vehicle natives
     // call them (Win64), from a plugin tick (a script thread); the lock is recursive.
     unsafe {
         let lock: Lock = std::mem::transmute(base + LOCK);
         let unlock: Lock = std::mem::transmute(base + UNLOCK);
-        let resolve: Vehicle = std::mem::transmute(base + VEHICLE);
-        let store_of: Store = std::mem::transmute(base + STORE);
+        let resolve: Vehicle = std::mem::transmute(base + resolver);
         lock(base + LOCK_OBJECT);
-        let object = resolve(&vehicle);
-        let store = if object == 0 { 0 } else { store_of(*((object + 0x9C) as *const u32)) };
-        let r = (store != 0).then(|| f(base, store));
+        let object = resolve(&entity);
+        let r = (object != 0).then(|| f(base, object));
         unlock(base + LOCK_OBJECT);
         r
     }
+}
+
+/// The object's id (what the title's per-object stores and sets are keyed by).
+/// # Safety
+/// `object` is a live vehicle object (from [`with_object`]).
+pub(crate) unsafe fn object_id(object: usize) -> u32 {
+    // SAFETY: as documented.
+    unsafe { *((object + 0x9C) as *const u32) }
+}
+
+/// Runs `f` with the vehicle's control store, under the script lock.
+fn with_store<R>(vehicle: [u64; 2], f: impl FnOnce(usize, usize) -> R) -> Option<R> {
+    with_object(vehicle, |base, object| {
+        // SAFETY: the store lookup checked above, as the vehicle natives call it.
+        let store_of: Store = unsafe { std::mem::transmute(base + STORE) };
+        let store = unsafe { store_of(object_id(object)) };
+        (store != 0).then(|| f(base, store))
+    })
+    .flatten()
 }
 
 /// The vehicle's steering, -1 (right) .. 1 (left) of full lock.

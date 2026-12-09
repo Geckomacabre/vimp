@@ -7,8 +7,11 @@
 pub mod codec;
 pub mod coop;
 pub mod joincode;
+pub mod master;
+pub mod session;
 pub mod model;
 pub mod msg;
+pub mod recording;
 pub mod status;
 pub mod value;
 pub mod vehicle;
@@ -17,11 +20,11 @@ pub mod weather;
 pub use codec::DecodeError;
 pub use coop::{CoopMsg, QUICK_CHAT};
 pub use msg::{
-    BagId, ClientMsg, EntityKind, EntityState, FileInfo, MAX_LOOK_ITEMS, PROTOCOL_TAG, PROTOCOL_VERSION, PlayerState, ResourceInfo, SERVER_ID, ServerMsg, Victim,
-    WorldState, entity_flags, file_hash, flags, manifest_hash,
+    BagId, ClientMsg, EntityCombat, EntityKind, EntityState, FileInfo, MAX_LOADOUT, MAX_LOOK_ITEMS, PROTOCOL_TAG, PROTOCOL_VERSION, PlayerState, ResourceInfo, SERVER_ID, ServerMsg, Victim,
+    WorldState, combat_flags, entity_flags, file_hash, flags, manifest_hash,
 };
 pub use value::Value;
-pub use vehicle::{MAX_LOOKS, MAX_MODS, MAX_PLATE, VehicleDetail, detail, vehicle_flags};
+pub use vehicle::{MAX_FITTED, MAX_LOOKS, MAX_MODS, MAX_PLATE, VehicleDetail, detail, vehicle_flags};
 
 #[cfg(test)]
 mod fuzz {
@@ -112,6 +115,7 @@ mod fuzz {
                 engine_health: self.f(),
                 petrol_health: self.f(),
                 looks: (0..self.below(MAX_LOOKS as u64 + 1)).map(|_| (self.next() as u32, self.next() as u32)).collect(),
+                fitted: (0..self.below(MAX_FITTED as u64 + 1)).map(|_| self.next() as u32).collect(),
             }
             .normalized()
         }
@@ -146,11 +150,17 @@ mod fuzz {
                 weather: self.next() as u32,
             }
         }
+        fn combat(&mut self) -> EntityCombat {
+            EntityCombat { entity: self.next() as u32, weapon: self.next() as u32, target: self.next() as u16, flags: self.next() as u8, shots: self.next() as u8 }
+        }
+        fn weapons(&mut self) -> Vec<u32> {
+            (0..self.below(MAX_LOADOUT as u64 + 1)).map(|_| self.next() as u32).collect()
+        }
         fn items(&mut self) -> Vec<u64> {
             (0..self.below(MAX_LOOK_ITEMS as u64 + 1)).map(|_| self.next()).collect()
         }
         fn client(&mut self) -> ClientMsg {
-            match self.below(18) {
+            match self.below(21) {
                 0 => ClientMsg::Hello { proto: self.next() as u16, name: self.s(), build: self.s(), password: self.s() },
                 1 => ClientMsg::ResourcesReady { manifest: [self.next() as u8; 16] },
                 2 => ClientMsg::RequestFile { resource: self.s(), path: self.s() },
@@ -168,11 +178,14 @@ mod fuzz {
                 14 => ClientMsg::World(self.world()),
                 15 => ClientMsg::Look { model: self.next(), items: self.items() },
                 16 => ClientMsg::VehicleDetails(self.details()),
+                17 => ClientMsg::Loadout { weapons: self.weapons() },
+                18 => ClientMsg::EntityCombat(self.combat()),
+                19 => ClientMsg::EntityOutfit { entity: self.next() as u32, outfit: [self.next() as u32, self.next() as u32, self.next() as u32] },
                 _ => ClientMsg::Bye,
             }
         }
         fn server(&mut self) -> ServerMsg {
-            match self.below(23) {
+            match self.below(26) {
                 0 => ServerMsg::Welcome {
                     proto: self.next() as u16,
                     player_id: self.next() as u16,
@@ -221,6 +234,9 @@ mod fuzz {
                 },
                 20 => ServerMsg::Look { player: self.next() as u16, model: self.next(), items: self.items() },
                 21 => ServerMsg::VehicleDetails(self.details()),
+                22 => ServerMsg::Loadout { player: self.next() as u16, weapons: self.weapons() },
+                23 => ServerMsg::EntityCombat(self.combat()),
+                24 => ServerMsg::EntityOutfit { entity: self.next() as u32, outfit: [self.next() as u32, self.next() as u32, self.next() as u32] },
                 _ => ServerMsg::Kick { reason: self.s() },
             }
         }
@@ -284,6 +300,21 @@ mod fuzz {
         assert!(ServerMsg::decode(&bytes).is_err());
         let empty = ServerMsg::Look { player: 1, model: 7, items: vec![] };
         assert_eq!(ServerMsg::decode(&empty.encode()).unwrap(), empty, "an empty look is a look");
+    }
+
+    #[test]
+    fn loadouts_are_capped() {
+        let weapons: Vec<u32> = (0..MAX_LOADOUT as u32 + 5).collect();
+        let ClientMsg::Loadout { weapons: back } = ClientMsg::decode(&ClientMsg::Loadout { weapons: weapons.clone() }.encode()).unwrap() else { panic!() };
+        assert_eq!(back, weapons[..MAX_LOADOUT], "sent capped");
+        // A hostile count (129) is refused, not read.
+        let mut bytes = ServerMsg::Loadout { player: 1, weapons: vec![1; MAX_LOADOUT] }.encode();
+        assert_eq!(bytes[3..5], [0x80, 0x01], "128 as a varint");
+        bytes[3] = 0x81;
+        bytes.extend_from_slice(&[0; 4]);
+        assert!(ServerMsg::decode(&bytes).is_err());
+        let empty = ServerMsg::Loadout { player: 1, weapons: vec![] };
+        assert_eq!(ServerMsg::decode(&empty.encode()).unwrap(), empty, "carrying nothing is a loadout");
     }
 
     #[test]

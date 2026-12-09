@@ -37,6 +37,69 @@ pub struct Player {
     pub look: Option<(u64, Vec<u64>)>,
     pub look_sent_ms: u64,
     pub look_pending: bool,
+    /// The weapons it carries as last sent (`ClientMsg::Loadout`), passed on as looks are.
+    pub loadout: Option<Vec<u32>>,
+    pub loadout_sent_ms: u64,
+    pub loadout_pending: bool,
+    /// Damage reports it may still send (see [`RateBudget`]), and armed-ped reports.
+    pub hits: RateBudget,
+    pub combat: RateBudget,
+    pub coop: RateBudget,
+    /// The last player whose damage report hurt it, and when (ms): its killer if it dies soon.
+    pub last_hit: Option<(u16, u64)>,
+    /// Its last state said it was dead.
+    pub dead: bool,
+}
+
+/// Reports of one kind a player may send: `per_s` a second, up to that many at once.
+///
+/// Damage ([`HIT_PER_S`]): clients sum their hits on one target over 200 ms, so a fair player
+/// sends 5 a second a target; this keeps a broken or cheating one from flooding everyone's games.
+/// Deaths do not go this way (they are in each player's own state), so a burst of hits never holds
+/// one back (ReVIved-MP's B123 kept the two on separate budgets for the same reason). Armed peds
+/// ([`COMBAT_PER_S`]): a population host reports each on change and every 3 s. Co-op messages
+/// ([`COOP_PER_S`]: wanted levels, quick chat, summons, mission status, skip votes): each goes on
+/// a change, so a fair game sends a few a second at most (ReVIved-MP rate-limits wanted too).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RateBudget {
+    tokens: f32,
+    at_ms: u64,
+    per_s: f32,
+}
+
+pub const HIT_PER_S: f32 = 48.0;
+pub const COMBAT_PER_S: f32 = 40.0;
+pub const COOP_PER_S: f32 = 10.0;
+
+impl RateBudget {
+    pub fn new(per_s: f32) -> Self {
+        Self { tokens: per_s, at_ms: 0, per_s }
+    }
+
+    pub fn hits() -> Self {
+        Self::new(HIT_PER_S)
+    }
+
+    pub fn combat() -> Self {
+        Self::new(COMBAT_PER_S)
+    }
+
+    pub fn coop() -> Self {
+        Self::new(COOP_PER_S)
+    }
+
+    /// One report at `now_ms`: true when there is room for it.
+    pub fn take(&mut self, now_ms: u64) -> bool {
+        let dt = now_ms.saturating_sub(self.at_ms) as f32 / 1000.0;
+        self.at_ms = self.at_ms.max(now_ms);
+        self.tokens = (self.tokens + dt * self.per_s).min(self.per_s);
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// A player's looks are passed on at most this often (ms); the last one always goes.
@@ -58,6 +121,8 @@ pub struct Entity {
     pub population: bool,
     /// A vehicle's detail as its owners last sent it (merged), for players who see it later.
     pub detail: Option<VehicleDetail>,
+    /// A shared NPC's outfit asset as its owner last sent it (`ClientMsg::EntityOutfit`).
+    pub outfit: Option<[u32; 3]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -201,7 +266,7 @@ impl World {
         let net_id = self.next_net_id;
         self.next_net_id = self.next_net_id.wrapping_add(1).max(1);
         let state = EntityState { time_ms: 0, pos, rot: [0.0, 0.0, heading], vel: [0.0; 3], ..Default::default() };
-        self.entities.insert(net_id, Entity { net_id, kind, model, owner, creator, state, heading, population: false, detail: None });
+        self.entities.insert(net_id, Entity { net_id, kind, model, owner, creator, state, heading, population: false, detail: None, outfit: None });
         net_id
     }
 
@@ -391,8 +456,43 @@ mod tests {
                 look: None,
                 look_sent_ms: 0,
                 look_pending: false,
+                loadout: None,
+                loadout_sent_ms: 0,
+                loadout_pending: false,
+                hits: RateBudget::hits(),
+                combat: RateBudget::combat(),
+                coop: RateBudget::coop(),
+                last_hit: None,
+                dead: false,
             },
         );
+    }
+
+    #[test]
+    fn coop_messages_have_a_budget_of_their_own() {
+        let mut w = World::new("t", 8);
+        player(&mut w, 1, [0.0; 3]);
+        let p = w.players.get_mut(&1).unwrap();
+        let sent = (0..50).filter(|_| p.coop.take(1000)).count();
+        assert_eq!(sent, COOP_PER_S as usize, "a flood of quick chat or wanted levels: ten go");
+        // The other budgets are untouched by it.
+        assert!(p.hits.take(1000) && p.combat.take(1000));
+        assert!(p.coop.take(1100), "a tenth of a second later: one more");
+    }
+
+    #[test]
+    fn hit_budget_refills_and_caps() {
+        let mut b = RateBudget::hits();
+        let sent = (0..100).filter(|_| b.take(1000)).count();
+        assert_eq!(sent, HIT_PER_S as usize, "a burst: the budget and no more");
+        assert!(!b.take(1000));
+        // Half a second later: half a budget.
+        let sent = (0..100).filter(|_| b.take(1500)).count();
+        assert_eq!(sent, (HIT_PER_S / 2.0) as usize);
+        // A long silence refills no further than the cap; a clock going back takes nothing.
+        let sent = (0..100).filter(|_| b.take(60_000)).count();
+        assert_eq!(sent, HIT_PER_S as usize);
+        assert!(!b.take(59_000));
     }
 
     fn roles(w: &World) -> Vec<(u16, u16, Vec<u16>)> {

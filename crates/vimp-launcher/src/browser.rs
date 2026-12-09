@@ -73,8 +73,13 @@ pub struct Entry {
     pub addr: Option<SocketAddr>,
     pub room: Option<String>,
     pub lan: bool,
-    /// On the rendezvous service's public list (joined by its room code).
+    /// On the internet list: the master list, or the rendezvous service's public list (joined by
+    /// its room code).
     pub public: bool,
+    /// The master list's join id, and what the master says about it (shown until the server
+    /// itself answers).
+    pub join_id: Option<String>,
+    pub listed: Option<ServerInfo>,
     pub status: Status,
     asked: Option<Instant>,
 }
@@ -85,7 +90,7 @@ impl Entry {
             JoinTarget::Addr(a) => (a.to_string(), Some(a), None),
             JoinTarget::Room(c) => (c.clone(), None, Some(c)),
         };
-        Some(Self { target, addr, room, lan: false, public: false, status: Status::NotAsked, asked: None })
+        Some(Self { target, addr, room, lan: false, public: false, join_id: None, listed: None, status: Status::NotAsked, asked: None })
     }
 
     pub fn info(&self) -> Option<&ServerInfo> {
@@ -103,6 +108,8 @@ pub fn key_of(target: &str, default_port: u16) -> Option<String> {
 
 pub struct Browser {
     pub entries: Vec<Entry>,
+    /// The master list as last read (re-added at every refresh, until read again).
+    master: Vec<vimp_proto::master::Listed>,
     prober: Option<Prober>,
     pub error: Option<String>,
     pub default_port: u16,
@@ -117,12 +124,17 @@ impl Browser {
             Ok(p) => (Some(p), None),
             Err(e) => (None, Some(format!("cannot open a UDP socket for the server list: {e}"))),
         };
-        Self { entries: Vec::new(), prober, error, default_port }
+        Self { entries: Vec::new(), master: Vec::new(), prober, error, default_port }
+    }
+
+    /// A browser that asks nobody (the demo).
+    pub fn offline(default_port: u16) -> Self {
+        Self { entries: Vec::new(), master: Vec::new(), prober: None, error: None, default_port }
     }
 
     #[cfg(test)]
     fn with_prober(p: Prober, default_port: u16) -> Self {
-        Self { entries: Vec::new(), prober: Some(p), error: None, default_port }
+        Self { entries: Vec::new(), master: Vec::new(), prober: Some(p), error: None, default_port }
     }
 
     pub fn get(&self, target: &str) -> Option<&Entry> {
@@ -163,6 +175,8 @@ impl Browser {
         for e in &mut self.entries {
             e.lan = false;
             e.public = false;
+            e.join_id = None;
+            e.listed = None;
             if e.room.is_some() {
                 e.addr = None; // looked up again: the host may have moved
             }
@@ -170,6 +184,7 @@ impl Browser {
         for k in keep {
             self.ensure(k);
         }
+        self.add_master();
         if let (true, Some(rv), Some(p)) = (public, rendezvous, self.prober.as_mut()) {
             p.list_public(rv, now);
         }
@@ -184,6 +199,45 @@ impl Browser {
         if let Some(p) = self.prober.as_mut() {
             p.search_lan(&ports, now);
         }
+    }
+
+    /// The master list just read: its servers are listed (on the Internet tab) and asked for their
+    /// status. An empty list takes them away at the next refresh.
+    pub fn set_master(&mut self, list: Vec<vimp_proto::master::Listed>, rendezvous: Option<SocketAddr>, now: Instant) {
+        self.master = list;
+        let fresh = self.add_master();
+        for t in fresh {
+            self.ask(&t, rendezvous, now);
+        }
+    }
+
+    /// Entries for the master list's servers (by address); returns the ones that are not being
+    /// asked yet.
+    fn add_master(&mut self) -> Vec<String> {
+        let mut fresh = Vec::new();
+        for l in &self.master {
+            let key = std::net::SocketAddr::V4(l.addr).to_string();
+            let e = match self.entries.iter_mut().find(|e| e.target == key) {
+                Some(e) => e,
+                None => {
+                    let Some(e) = Entry::new(&key, self.default_port) else { continue };
+                    self.entries.push(e);
+                    self.entries.last_mut().expect("just pushed")
+                }
+            };
+            e.public = true;
+            e.join_id = Some(l.id.clone());
+            e.listed = Some(l.info.clone());
+            if e.status != Status::Asking {
+                fresh.push(key);
+            }
+        }
+        fresh
+    }
+
+    /// The entry with this master join id.
+    pub fn by_join_id(&self, id: &str) -> Option<&Entry> {
+        self.entries.iter().find(|e| e.join_id.as_deref() == Some(id))
     }
 
     /// Takes answers in; returns (target, server name) for each answer (to rename saved ones).
@@ -209,7 +263,7 @@ impl Browser {
                                     e.lan = true;
                                     e.status = status;
                                 }
-                                None => self.entries.push(Entry { target: key, addr: Some(a.from), room: None, lan: true, public: false, status, asked: Some(now) }),
+                                None => self.entries.push(Entry { target: key, addr: Some(a.from), room: None, lan: true, public: false, join_id: None, listed: None, status, asked: Some(now) }),
                             }
                         }
                     }
@@ -235,6 +289,8 @@ impl Browser {
                                 room: Some(code),
                                 lan: false,
                                 public: true,
+                                join_id: None,
+                                listed: None,
                                 status: Status::Asking,
                                 asked: Some(now),
                             }),
@@ -324,7 +380,8 @@ mod tests {
         assert!(b.get(&key).is_some_and(|e| e.lan), "found by the LAN search as well");
         b.refresh(None, false, &keep, Instant::now());
         wait_up(&mut b, &mut server);
-        assert_eq!(b.entries.len(), 1, "one entry, not two");
+        // (Another server on this PC, on a LAN port, may answer the search too: not counted.)
+        assert_eq!(b.entries.iter().filter(|e| e.addr.is_some_and(|a| a.port() == addr.port())).count(), 1, "one entry, not two");
         drop(server);
         let t = Instant::now();
         b.refresh(None, false, &keep, t);
@@ -332,6 +389,54 @@ mod tests {
         let e = b.get(&key).expect("still listed after the server went away");
         assert_eq!(e.status, Status::NoAnswer("no answer".into()));
         assert!(!e.lan);
+    }
+
+    /// Master list servers are listed by address, asked, and keep the master's details until they
+    /// answer; a saved one that is also listed is one entry.
+    #[test]
+    fn master_list_servers_are_asked() {
+        use std::time::Duration;
+        let mut server = vimp_server::Server::new(
+            vimp_server::ServerConfig { endpoint: "127.0.0.1:0".parse().unwrap(), hostname: "from status".into(), ..Default::default() },
+            Box::new(vimp_server::NoScripts),
+        )
+        .unwrap();
+        let addr = match server.local_addr() {
+            SocketAddr::V4(a) => a,
+            a => panic!("{a}"),
+        };
+        let listed = |id: &str, a: std::net::SocketAddrV4, name: &str| vimp_proto::master::Listed {
+            id: id.into(),
+            addr: a,
+            info: ServerInfo { hostname: name.into(), clients: 3, max_clients: 8, ..Default::default() },
+            locale: String::new(),
+        };
+        let silent: std::net::SocketAddrV4 = "203.0.113.1:9".parse().unwrap();
+        let mut b = Browser::with_prober(Prober::bind("127.0.0.1:0".parse().unwrap()).unwrap(), 30120);
+        let key = addr.to_string();
+        let t0 = Instant::now();
+        b.refresh(None, false, std::slice::from_ref(&key), t0);
+        b.set_master(vec![listed("5ar4hhx", addr, "from master"), listed("6bs5jjy", silent, "silent")], None, t0);
+        assert_eq!(b.entries.iter().filter(|e| e.target == key).count(), 1, "saved and listed: one entry");
+        let e = b.by_join_id("6bs5jjy").unwrap();
+        assert!(e.public && e.status == Status::Asking);
+        assert_eq!(e.listed.as_ref().map(|i| i.hostname.as_str()), Some("silent"));
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(3) && !matches!(b.get(&key).unwrap().status, Status::Up { .. }) {
+            server.tick(Instant::now());
+            std::thread::sleep(Duration::from_millis(5));
+            b.poll(Instant::now());
+        }
+        let e = b.by_join_id("5ar4hhx").unwrap();
+        assert_eq!(e.info().map(|i| i.hostname.as_str()), Some("from status"), "the server's own answer counts");
+        b.poll(t0 + TIMEOUT);
+        assert_eq!(b.by_join_id("6bs5jjy").unwrap().status, Status::NoAnswer("no answer".into()), "listed but not answering");
+        // A refresh keeps the master's servers until the list is read again (empty: gone).
+        b.refresh(None, false, &[], Instant::now());
+        assert!(b.by_join_id("6bs5jjy").is_some());
+        b.set_master(Vec::new(), None, Instant::now());
+        b.refresh(None, false, &[], Instant::now());
+        assert!(b.by_join_id("6bs5jjy").is_none() && b.get("203.0.113.1:9").is_none());
     }
 
     #[test]
@@ -348,11 +453,15 @@ mod tests {
         let rv_addr = rv_host.local_addr().unwrap();
         let mut rv = vimp_net::punch::Rendezvous::new(5);
         let server = |name: &str, public: bool| {
-            let mut s = vimp_server::Server::new(
-                vimp_server::ServerConfig { endpoint: "127.0.0.1:0".parse().unwrap(), hostname: name.into(), ..Default::default() },
-                Box::new(vimp_server::NoScripts),
-            )
-            .unwrap();
+            let cfg = vimp_server::ServerConfig {
+                endpoint: "127.0.0.1:0".parse().unwrap(),
+                hostname: name.into(),
+                description: "Races every hour".into(),
+                tags: vec!["racing".into(), "eu".into()],
+                gametype: "Racing".into(),
+                ..Default::default()
+            };
+            let mut s = vimp_server::Server::new(cfg, Box::new(vimp_server::NoScripts)).unwrap();
             s.rendezvous = Some(rv_addr);
             s.public = public;
             s
@@ -388,6 +497,9 @@ mod tests {
         let e = b.get(&code).expect("the public server is listed by its room code");
         assert!(e.public && e.room.as_deref() == Some(code.as_str()));
         assert_eq!(e.info().map(|i| i.hostname.as_str()), Some("listed"));
+        // The browser's details come with the status answer.
+        let i = e.info().unwrap();
+        assert_eq!((i.description.as_str(), i.tags.clone(), i.gametype.as_str()), ("Races every hour", vec!["racing".to_string(), "eu".to_string()], "Racing"));
         assert_eq!(b.entries.iter().filter(|e| e.public).count(), 1, "the private server is not listed");
         // Off: the list is not read, and listed entries go at the next refresh.
         b.refresh(Some(rv_addr), false, &[], Instant::now());

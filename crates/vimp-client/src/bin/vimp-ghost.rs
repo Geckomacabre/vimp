@@ -11,7 +11,19 @@
 //! tried with one game.
 //!
 //!     vimp-ghost [--server 127.0.0.1:30120] [--name Ghost] [--follow NAME] [--delay 8]
-//!                [--password X]
+//!                [--password X] [--session FILE --token TOKEN]
+//!
+//! `--session` joins what a launcher session file names (as the game would, used once).
+//!
+//! As a test bot (after ReVIved-MP's bots, DerpyLeader):
+//!
+//!     --shoot NAME [--shoot-every 1.5] [--hit 25]   aim at NAME and fire a burst every 1.5 s; with
+//!                                                  --hit, each burst hurts NAME by 25 (a real hit)
+//!     --vanish-at 30 [--vanish-for 20]             at 30 s stop dead (no goodbye, as a crash), come
+//!                                                  back 20 s later under the same name
+//!     --replay FILE [--track NAME]                 play NAME's part of a server recording
+//!                                                  (`sv_record`) in a loop instead of following
+//!     --traffic 4                                  with --replay: 4 cars driving the recorded roads
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -19,6 +31,7 @@ use std::net::{SocketAddr, ToSocketAddrs};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use vimp_client::bot::{self, Bursts, Track};
 use vimp_client::interp::{lerp_angle, Sample};
 use vimp_client::stub::StubGame;
 use vimp_client::{Client, ClientConfig, NoClientScripts, Phase, PopulationConfig};
@@ -38,6 +51,14 @@ struct Args {
     circle: Option<[f32; 3]>,
     /// Everything printed is also written here.
     log: Option<std::path::PathBuf>,
+    shoot: Option<String>,
+    shoot_every: Duration,
+    hit: u16,
+    vanish_at: Option<Duration>,
+    vanish_for: Duration,
+    replay: Option<std::path::PathBuf>,
+    track: Option<String>,
+    traffic: usize,
 }
 
 fn args() -> Result<Args, String> {
@@ -51,7 +72,17 @@ fn args() -> Result<Args, String> {
         password: String::new(),
         circle: None,
         log: None,
+        shoot: None,
+        shoot_every: Duration::from_millis(1500),
+        hit: 0,
+        vanish_at: None,
+        vanish_for: Duration::from_secs(20),
+        replay: None,
+        track: None,
+        traffic: 0,
     };
+    let secs = |k: &str, v: String| v.parse::<f32>().map_err(|e| format!("{k}: {e}")).map(|x| Duration::from_secs_f32(x.clamp(0.0, 86400.0)));
+    let (mut session_file, mut session_token): (Option<String>, Option<String>) = (None, None);
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
         let mut v = || it.next().ok_or_else(|| format!("{k} needs a value"));
@@ -62,6 +93,8 @@ fn args() -> Result<Args, String> {
                 a.server = s.to_socket_addrs().map_err(|e| format!("--server {s}: {e}"))?.next().ok_or("--server: no address")?;
             }
             "--name" => a.name = v()?,
+            "--session" => session_file = Some(v()?),
+            "--token" => session_token = Some(v()?),
             "--follow" => a.follow = Some(v()?),
             "--delay" => a.delay = Duration::from_secs_f32(v()?.parse::<f32>().map_err(|e| format!("--delay: {e}"))?.clamp(0.0, 60.0)),
             "--password" => a.password = v()?,
@@ -76,9 +109,27 @@ fn args() -> Result<Args, String> {
                 a.circle = Some([n[0], n[1], n[2]]);
             }
             "--log" => a.log = Some(v()?.into()),
-            "-h" | "--help" => return Err("usage: vimp-ghost [--server 127.0.0.1:30120] [--name Ghost] [--follow NAME] [--delay 8] [--password X] [--gap 2] [--car-gap 12] [--circle x,y,z] [--log FILE]".into()),
+            "--shoot" => a.shoot = Some(v()?),
+            "--shoot-every" => a.shoot_every = secs(&k, v()?)?,
+            "--hit" => a.hit = v()?.parse::<u16>().map_err(|e| format!("--hit: {e}"))?.min(1000),
+            "--vanish-at" => a.vanish_at = Some(secs(&k, v()?)?),
+            "--vanish-for" => a.vanish_for = secs(&k, v()?)?,
+            "--replay" => a.replay = Some(v()?.into()),
+            "--track" => a.track = Some(v()?),
+            "--traffic" => a.traffic = v()?.parse::<usize>().map_err(|e| format!("--traffic: {e}"))?.min(32),
+            "-h" | "--help" => return Err("usage: vimp-ghost [--server 127.0.0.1:30120] [--name Ghost] [--follow NAME] [--delay 8] [--password X] [--session FILE --token TOKEN] [--gap 2] [--car-gap 12] [--circle x,y,z] [--log FILE] [--shoot NAME [--shoot-every S] [--hit N]] [--vanish-at S [--vanish-for S]] [--replay FILE [--track NAME] [--traffic N]]".into()),
             _ => return Err(format!("unknown option {k} (--help)")),
         }
+    }
+    if let Some(file) = session_file {
+        let token = session_token.ok_or("--session needs --token")?;
+        let s = vimp_client::session::take(&token, std::path::Path::new(&file), vimp_client::session::now_s())?;
+        let vimp_proto::session::SessionMode::Join { target, password } = s.mode else { return Err("--session: a host session (the ghost only joins)".into()) };
+        match vimp_proto::joincode::parse_join(&target, 30120) {
+            Some(vimp_proto::joincode::JoinTarget::Addr(addr)) => a.server = addr,
+            _ => return Err(format!("--session: not an address: {target}")),
+        }
+        a.password = password;
     }
     Ok(a)
 }
@@ -131,13 +182,40 @@ fn main() {
     if let Some(p) = &a.log {
         let _ = LOG.set(p.clone());
     }
-    let game = Rc::new(RefCell::new(StubGame::new(0, [0.0; 3])));
+    // A recording to play back (--replay): the player's track, and roads for --traffic.
+    let (track, roads) = match &a.replay {
+        Some(path) => {
+            let text = std::fs::read_to_string(path).unwrap_or_else(|e| {
+                say!("vimp-ghost: --replay {}: {e}", path.display());
+                std::process::exit(2);
+            });
+            let rows = vimp_proto::recording::parse(&text);
+            let Some(t) = Track::of(&rows, a.track.as_deref(), false) else {
+                say!("vimp-ghost: --replay: no track{} in {} rows", a.track.as_deref().map(|n| format!(" for {n}")).unwrap_or_default(), rows.len());
+                std::process::exit(2);
+            };
+            let roads = Track::of(&rows, Some(t.name()), true).unwrap_or_else(|| t.clone());
+            say!("vimp-ghost: replaying {} ({:.0} s, looped)", t.name(), t.len_ms() as f32 / 1000.0);
+            (Some(t), Some(roads))
+        }
+        None => (None, None),
+    };
+    if a.traffic > 0 && roads.is_none() {
+        say!("vimp-ghost: --traffic needs --replay (the cars drive its roads)");
+        std::process::exit(2);
+    }
+    let mut bursts = Bursts::new(a.shoot_every.as_millis() as u64);
+    let mut vanished = false;
+    let mut replay_car: Option<(u64, vimp_client::GameRef)> = None;
+    let mut traffic: Vec<(vimp_client::GameRef, bool)> = Vec::new();
+    let mut ready_at = Instant::now();
+    let mut game = Rc::new(RefCell::new(StubGame::new(0, [0.0; 3])));
     // Shares population when the real game does (shared_population = 1 there), always as the
     // follower: it has no game (a follower of it deleted its own NPCs and traffic and got none back,
     // 2026-12-08). The lowest priority, and the game hosting the server is player 1, first on ties.
     let population = PopulationConfig { enabled: true, priority: 1, ..Default::default() };
     let cfg = ClientConfig { name: a.name.clone(), password: a.password.clone(), population, ..Default::default() };
-    let mut c = Client::new(cfg, game.clone(), Box::new(NoClientScripts));
+    let mut c = Client::new(cfg.clone(), game.clone(), Box::new(NoClientScripts));
     c.connect(a.server);
     say!("vimp-ghost: joining {} as {} ({} s behind)", a.server, a.name, a.delay.as_secs_f32());
 
@@ -158,6 +236,14 @@ fn main() {
     let mut their_last_vehicle = 0u32;
     let mut last_frame = Instant::now();
     let mut holding = false;
+    // Parking sense (2026-12-09: its car drove into theirs where they had parked). Driving to where
+    // they parked, it parks its own car short of theirs, leaves it there (`left_car`) and walks over to
+    // their path: `walk_over` is how far it is off that path then, and over how long that shrinks to 0.
+    let mut left_car: Option<vimp_client::GameRef> = None;
+    let mut walk_over: Option<([f32; 2], Instant, f32)> = None;
+    // Its car was destroyed (shot or rammed: its health is taken here, as a game's would be): the
+    // wreck is left where it is and the ghost waits by it until then before taking a new one.
+    let mut wrecked_until: Option<Instant> = None;
     loop {
         let frame = Instant::now();
         let dt = frame.duration_since(last_frame);
@@ -167,6 +253,89 @@ fn main() {
         let logs = std::mem::take(&mut game.borrow_mut().logs);
         for l in logs {
             say!("{l}");
+        }
+        // --vanish-at: stop dead (no goodbye, no heartbeats, as a crashed game), then join again.
+        if let Some(at) = a.vanish_at.filter(|at| !vanished && started.elapsed() >= *at) {
+            vanished = true;
+            say!("vimp-ghost: vanishing for {:.0} s (no goodbye)", a.vanish_for.as_secs_f32());
+            std::thread::sleep(a.vanish_for);
+            let _ = at;
+            game = Rc::new(RefCell::new(StubGame::new(0, [0.0; 3])));
+            c = Client::new(cfg.clone(), game.clone(), Box::new(NoClientScripts));
+            c.connect(a.server);
+            ready_said = false;
+            car = None;
+            circle_car = None;
+            replay_car = None;
+            traffic.clear();
+            seen.clear();
+            target = None;
+            say!("vimp-ghost: back, joining {} as {}", a.server, a.name);
+            continue;
+        }
+        if let (Some(t), true) = (&track, ready_said) {
+            // --replay: the recorded player's part, looped; --traffic: cars along its roads.
+            let ms = ready_at.elapsed().as_millis() as u64;
+            let (s, car_model) = t.at(ms);
+            let mut g = game.borrow_mut();
+            g.local = PlayerState { time_ms: g.local.time_ms, vehicle: 0, seat: 0, flags: s.flags & !(vimp_proto::flags::SHOOTING), ..s };
+            if car_model != 0 {
+                let r = match replay_car {
+                    Some((m, r)) if m == car_model && g.entities.contains_key(&r) => r,
+                    _ => {
+                        if let Some((_, old)) = replay_car.take() {
+                            g.entities.remove(&old);
+                        }
+                        let r = g.make(EntityKind::Vehicle, car_model, s.pos, s.heading);
+                        replay_car = Some((car_model, r));
+                        r
+                    }
+                };
+                g.local_vehicle = Some(r);
+                if let Some(v) = g.entities.get_mut(&r) {
+                    v.rot = [0.0, 0.0, s.heading];
+                }
+            } else {
+                if let Some((_, old)) = replay_car.take() {
+                    g.entities.remove(&old);
+                }
+                g.local_vehicle = None;
+            }
+            g.walk(s.pos, s.heading, s.vel);
+            if let Some(roads) = &roads {
+                let model = roads.car_model().unwrap_or(1);
+                while traffic.len() < a.traffic {
+                    let (st, _) = roads.at(ms + bot::spread(roads.len_ms(), traffic.len(), a.traffic));
+                    traffic.push((g.make(EntityKind::Vehicle, model, st.pos, st.heading), false));
+                }
+                for (i, (r, _)) in traffic.iter().enumerate() {
+                    let (st, _) = roads.at(ms + bot::spread(roads.len_ms(), i, a.traffic));
+                    if let Some(v) = g.entities.get_mut(r) {
+                        v.pos = st.pos;
+                        v.heading = st.heading;
+                        v.rot = [0.0, 0.0, st.heading];
+                        v.vel = st.vel;
+                    }
+                }
+            }
+            drop(g);
+            let before = traffic.iter().filter(|t| t.1).count();
+            for (r, shared) in traffic.iter_mut() {
+                if !*shared {
+                    *shared = c.network_entity(*r, EntityKind::Vehicle);
+                }
+            }
+            let now_shared = traffic.iter().filter(|t| t.1).count();
+            if now_shared > before && now_shared == traffic.len() {
+                say!("vimp-ghost: {now_shared} traffic cars driving {}'s roads", roads.as_ref().map_or("", |r| r.name()));
+            }
+            aim_and_shoot(&a, &c, &game, &mut bursts, ms, &mut target);
+            if last_log.elapsed() > Duration::from_secs(10) {
+                last_log = Instant::now();
+                say!("vimp-ghost: replaying at {:.0} {:.0}{}", s.pos[0], s.pos[1], if car_model != 0 { ", driving" } else { "" });
+            }
+            sleep_frame(frame);
+            continue;
         }
         if let (Some(ctr), true) = (a.circle, ready_said) {
             // A car driving a 30 m circle at 15 m/s (model 1: whatever the other side makes of it).
@@ -185,6 +354,7 @@ fn main() {
                 last_log = Instant::now();
                 say!("vimp-ghost: circling at {:.0} {:.0}", pos[0], pos[1]);
             }
+            aim_and_shoot(&a, &c, &game, &mut bursts, started.elapsed().as_millis() as u64, &mut target);
             sleep_frame(frame);
             continue;
         }
@@ -196,10 +366,14 @@ fn main() {
             Phase::Ready if !ready_said => {
                 say!("vimp-ghost: in, as player {}", c.me());
                 ready_said = true;
+                ready_at = Instant::now();
             }
             _ => {}
         }
-        if ready_said {
+        if ready_said && a.shoot.is_some() && a.follow.is_none() {
+            // Only shooting: stand where it joined and fire at them.
+            aim_and_shoot(&a, &c, &game, &mut bursts, started.elapsed().as_millis() as u64, &mut target);
+        } else if ready_said && track.is_none() {
             let now = Instant::now();
             // Who to follow: the named player, else the first other one.
             {
@@ -304,6 +478,17 @@ fn main() {
                     e.look = items.to_vec();
                 }
             }
+            // And carries what they carry (their loadout, sent on as its own), so loadout sync can be
+            // tested with the ghost: it reported 0 weapons (2026-12-09).
+            if let Some(weapons) = target.and_then(|t| c.loadout_of(t)) {
+                let mut g = game.borrow_mut();
+                if let Some(me) = g.player
+                    && let Some(e) = g.entities.get_mut(&me)
+                    && e.carried != weapons
+                {
+                    e.carried = weapons.to_vec();
+                }
+            }
             // Too near where the followed player is now: wait there (the replay clock stands still)
             // until they move on, standing or braking.
             let live_now = seen.back().map(|x| (x.state.pos, x.state.vehicle != 0));
@@ -314,7 +499,10 @@ fn main() {
                     let flat = |p: [f32; 3]| ((p[0] - m.state.pos[0]).powi(2) + (p[1] - m.state.pos[1]).powi(2)).sqrt();
                     // The nearer of them and the vehicle they left, while they are still by it (a car they
                     // parked and walked away from must not keep the replay from parking there).
-                    let by_it = their_car_pos.filter(|v| (v[0] - live[0]).hypot(v[1] - live[1]) < 15.0);
+                    // Driving, their parked car counts however far they walked from it: the replay is
+                    // heading to park where it stands.
+                    let driving = ghost_has_car || m.car.is_some();
+                    let by_it = their_car_pos.filter(|v| !live_in_car && (driving || (v[0] - live[0]).hypot(v[1] - live[1]) < 15.0));
                     let d = by_it.map_or(flat(live), |v| flat(live).min(flat(v)));
                     // The car gap holds while the ghost still has its car (the replay stepping out of it
                     // near them dropped it to the 2 m walking gap and its boat drifted into theirs).
@@ -347,9 +535,73 @@ fn main() {
                 }
                 m
             });
+            // A destroyed car: leave the wreck, wait 10 s by it, then go on (a new car is made).
+            if let Some((_, r)) = car
+                && game.borrow().entities.get(&r).is_some_and(|e| e.health <= 0)
+            {
+                let mut g = game.borrow_mut();
+                car = None;
+                if let Some(old) = left_car.replace(r) {
+                    g.entities.remove(&old);
+                }
+                g.local_vehicle = None;
+                wrecked_until = Some(now + Duration::from_secs(10));
+                say!("vimp-ghost: its car was destroyed; waiting by the wreck");
+            }
+            if let Some(until) = wrecked_until {
+                if now < until {
+                    held_back += dt;
+                    sleep_frame(frame);
+                    continue;
+                }
+                wrecked_until = None;
+            }
+            // Held short of their parked car while the replay still drives: park here and skip to
+            // the moment they got out (once that is `delay` old), then walk over to their path.
+            if let (Some(cur), Some(p), Some((_, false))) = (blended.as_ref(), their_car_pos, live_now)
+                && cur.car.is_some()
+                && (p[0] - cur.state.pos[0]).hypot(p[1] - cur.state.pos[1]) < a.car_gap + 2.0
+                && let Some(exit) = seen.iter().find(|x| x.at > cur.at && x.car.is_none()).copied()
+                && let Some(hb) = now.checked_sub(a.delay).and_then(|t| t.checked_duration_since(exit.at))
+            {
+                let mut g = game.borrow_mut();
+                let here = g.local.pos;
+                let off = [here[0] - exit.state.pos[0], here[1] - exit.state.pos[1]];
+                let over = (off[0].hypot(off[1]) / 1.4).clamp(2.0, 12.0);
+                walk_over = Some((off, Instant::now(), over));
+                if let Some((_, r)) = car.take() {
+                    if let Some(v) = g.entities.get_mut(&r) {
+                        v.vel = [0.0; 3];
+                        v.pedals = Some([0.0, 1.0, 0.0]);
+                    }
+                    if let Some(old) = left_car.replace(r) {
+                        g.entities.remove(&old);
+                    }
+                }
+                g.local_vehicle = None;
+                held_back = hb;
+                holding = false;
+                say!("vimp-ghost: parked {:.0} m short of their car; walking over", off[0].hypot(off[1]));
+                drop(g);
+                sleep_frame(frame);
+                continue;
+            }
             if let Some(m) = blended {
                 let mut g = game.borrow_mut();
                 let mut s = m.state;
+                // Walking over from where it parked: off their path by `off`, shrinking to 0.
+                if let Some((off, t0, over)) = walk_over {
+                    let k = t0.elapsed().as_secs_f32() / over;
+                    if k >= 1.0 || m.car.is_some() {
+                        walk_over = None;
+                    } else {
+                        let f = 1.0 - k;
+                        s.pos[0] += off[0] * f;
+                        s.pos[1] += off[1] * f;
+                        s.vel[0] -= off[0] / over;
+                        s.vel[1] -= off[1] / over;
+                    }
+                }
                 s.vehicle = 0;
                 s.seat = 0;
                 g.local = PlayerState { time_ms: g.local.time_ms, ..s };
@@ -365,6 +617,9 @@ fn main() {
                             Some((cm, r)) if cm == model && g.entities.contains_key(&r) => r,
                             _ => {
                                 if let Some((_, old)) = car.take() {
+                                    g.entities.remove(&old);
+                                }
+                                if let Some(old) = left_car.take() {
                                     g.entities.remove(&old);
                                 }
                                 let r = g.make(EntityKind::Vehicle, model, s.pos, s.heading);
@@ -407,8 +662,52 @@ fn main() {
                     seen.len()
                 );
             }
+            aim_and_shoot(&a, &c, &game, &mut bursts, started.elapsed().as_millis() as u64, &mut None);
         }
         sleep_frame(frame);
+    }
+}
+
+/// `--shoot NAME`: aims at that player (chest high) and fires a burst every `--shoot-every`;
+/// with `--hit N` each burst also takes N off their copy here, which this client then reports as
+/// its hit (the shooter decides, as a real game would). `seen` remembers whom it last said it aims at.
+fn aim_and_shoot(a: &Args, c: &Client, game: &Rc<RefCell<StubGame>>, bursts: &mut Bursts, now_ms: u64, seen: &mut Option<u16>) {
+    const PISTOL: u32 = 0x1B06_D571;
+    let Some(name) = a.shoot.as_deref() else { return };
+    let found = {
+        let w = c.world.borrow();
+        let me = w.me;
+        w.players.iter().find(|(id, p)| **id != me && p.name.eq_ignore_ascii_case(name)).and_then(|(id, p)| p.state.map(|s| (*id, s.pos)))
+    };
+    let mut g = game.borrow_mut();
+    let Some((id, pos)) = found else {
+        g.local.flags &= !(vimp_proto::flags::AIMING | vimp_proto::flags::SHOOTING);
+        return;
+    };
+    if a.follow.is_none() && *seen != Some(id) {
+        *seen = Some(id);
+        say!("vimp-ghost: aiming at {name} [{id}]");
+    }
+    // Shooting only (not following, replaying or circling): it stands 6 m from them.
+    if a.follow.is_none() && a.replay.is_none() && a.circle.is_none() && g.local.pos == [0.0; 3] {
+        g.walk([pos[0] + 6.0, pos[1], pos[2]], 0.0, [0.0; 3]);
+    }
+    let (firing, start) = bursts.at(now_ms);
+    let aim = bot::chest(pos);
+    g.local.weapon = PISTOL;
+    g.local.aim = aim;
+    g.local.heading = vimp_client::combat::heading_to(g.local.pos, aim);
+    g.local.flags |= vimp_proto::flags::AIMING;
+    if firing {
+        g.local.flags |= vimp_proto::flags::SHOOTING;
+    } else {
+        g.local.flags &= !vimp_proto::flags::SHOOTING;
+    }
+    if start
+        && a.hit > 0
+        && let Some(copy) = c.remote_peds().into_iter().find(|(p, _)| *p == id).map(|p| p.1)
+    {
+        g.hurt(copy, i32::from(a.hit), [0, 0]);
     }
 }
 

@@ -22,7 +22,7 @@
 //! Replicas further than `cull_range` are not made (and are removed when they get that far), and
 //! only a few are made at once, nearest first: a slow PC is not flooded.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
 use vimp_proto::SERVER_ID;
@@ -48,6 +48,10 @@ pub struct PopulationConfig {
     pub cull_range: f32,
     /// Most replicas being made at once.
     pub max_spawning: usize,
+    /// Police across players with it (see [`crate::police`]).
+    pub police: bool,
+    /// Shared NPCs dressed from their original's outfit asset ([`OutfitReads`]).
+    pub npc_outfits: bool,
 }
 
 impl Default for PopulationConfig {
@@ -63,6 +67,8 @@ impl Default for PopulationConfig {
             priority: 1,
             cull_range: 400.0,
             max_spawning: 3,
+            police: true,
+            npc_outfits: true,
         }
     }
 }
@@ -160,6 +166,53 @@ pub fn choose<K: Copy + Eq + Hash>(mut c: Vec<(K, f32)>, live: &HashSet<K>, radi
     c.into_iter().take(max).map(|(k, _)| k).collect()
 }
 
+/// Outfit reads a population host makes in one pass, how often a pass runs, and how often each
+/// shared ped is read again (a ped the game has just made may still be dressing; ReVIved-MP read
+/// theirs every 6 s and sent a changed one again).
+pub const OUTFIT_READS_PER_PASS: usize = 2;
+pub const OUTFIT_PASS_MS: u64 = 250;
+pub const OUTFIT_RECHECK_MS: u64 = 6000;
+/// A ped whose outfit could not be read is tried again this soon.
+pub const OUTFIT_RETRY_MS: u64 = 2000;
+
+/// Which shared peds' outfits a population host reads, and what it last sent for each.
+#[derive(Debug, Default)]
+pub struct OutfitReads {
+    /// Net id -> (when it is next read, the outfit last sent).
+    seen: HashMap<u32, (u64, Option<[u32; 3]>)>,
+    next_pass_ms: u64,
+}
+
+impl OutfitReads {
+    /// The peds to read now, of those the host owns (`owned`): never-read ones first, then the
+    /// longest due; [`OUTFIT_READS_PER_PASS`] at most, once every [`OUTFIT_PASS_MS`].
+    pub fn due(&mut self, now_ms: u64, owned: &[u32]) -> Vec<u32> {
+        self.seen.retain(|id, _| owned.contains(id));
+        if now_ms < self.next_pass_ms {
+            return Vec::new();
+        }
+        self.next_pass_ms = now_ms + OUTFIT_PASS_MS;
+        let mut due: Vec<(u64, u32)> = owned.iter().filter_map(|id| match self.seen.get(id) {
+            None => Some((0, *id)),
+            Some((next, _)) if *next <= now_ms => Some((*next, *id)),
+            _ => None,
+        }).collect();
+        due.sort_unstable();
+        due.into_iter().take(OUTFIT_READS_PER_PASS).map(|(_, id)| id).collect()
+    }
+
+    /// What reading `id` gave: the outfit to send, when it is new or changed.
+    pub fn read(&mut self, id: u32, got: Option<[u32; 3]>, now_ms: u64) -> Option<[u32; 3]> {
+        let e = self.seen.entry(id).or_insert((0, None));
+        e.0 = now_ms + if got.is_some() { OUTFIT_RECHECK_MS } else { OUTFIT_RETRY_MS };
+        let send = got.filter(|g| e.1 != Some(*g));
+        if send.is_some() {
+            e.1 = send;
+        }
+        send
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -224,5 +277,26 @@ mod tests {
         let d = PopulationConfig::default();
         assert!(!d.enabled, "off until seen working");
         assert_eq!((d.radius, d.max_peds, d.max_vehicles, d.rate_ms), (85.0, 12, 12, 100));
+    }
+
+    #[test]
+    fn outfits_are_read_new_first_and_sent_on_change() {
+        let mut o = OutfitReads::default();
+        let owned = [1, 2, 3];
+        assert_eq!(o.due(0, &owned), vec![1, 2]);
+        assert_eq!(o.read(1, Some([7, 7, 7]), 0), Some([7, 7, 7]));
+        assert_eq!(o.read(2, None, 0), None, "unreadable: tried again soon");
+        assert!(o.due(100, &owned).is_empty(), "one pass every OUTFIT_PASS_MS");
+        assert_eq!(o.due(OUTFIT_PASS_MS, &owned), vec![3], "the unread one; 2 waits OUTFIT_RETRY_MS");
+        o.read(3, Some([8, 8, 8]), OUTFIT_PASS_MS);
+        assert_eq!(o.due(OUTFIT_RETRY_MS, &owned), vec![2]);
+        assert_eq!(o.read(2, Some([5, 5, 5]), OUTFIT_RETRY_MS), Some([5, 5, 5]));
+        // Read again later: unchanged is not sent, changed is.
+        assert_eq!(o.due(OUTFIT_RECHECK_MS, &owned), vec![1]);
+        assert_eq!(o.read(1, Some([7, 7, 7]), OUTFIT_RECHECK_MS), None);
+        assert_eq!(o.read(3, Some([9, 9, 9]), OUTFIT_RECHECK_MS), Some([9, 9, 9]));
+        // A ped no longer owned is forgotten.
+        o.due(10 * OUTFIT_RECHECK_MS, &[3]);
+        assert_eq!(o.seen.len(), 1);
     }
 }

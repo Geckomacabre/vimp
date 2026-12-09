@@ -79,10 +79,15 @@ pub struct ServerConfig {
     pub combat_range: f32,
     /// Damage between players (and to entities others own) is passed on (`sv_friendlyFire`).
     pub friendly_fire: bool,
+    /// A chat line when a player dies, naming who killed them (`sv_deathMessages`).
+    pub death_messages: bool,
     /// Population sync (`sv_population`): players this near share one game's ambient peds and
     /// traffic (`sv_populationRange`, m).
     pub population: bool,
     pub population_range: f32,
+    /// Every player's state is written to this file ten times a second (`sv_record <file>`; see
+    /// `vimp_proto::recording`), for `vimp-ghost --replay`.
+    pub record: Option<std::path::PathBuf>,
     /// Most population entities one client may share at once.
     pub max_population_per_player: u32,
     /// Time and weather sync (`sv_worldSync host|server|off`).
@@ -95,6 +100,16 @@ pub struct ServerConfig {
     /// `sv_clockMsPerMinute` (`server` mode) and `sv_weatherTransition` (s).
     pub clock_ms_per_minute: u32,
     pub weather_transition: f32,
+    /// What the server browser shows besides the name (`sv_projectDesc`, `sets tags`,
+    /// `sets gametype`, `sv_icon`, `sets banner_detail`); empty: not sent (a `sets` convar of
+    /// the same name set later is used then).
+    pub description: String,
+    pub tags: Vec<String>,
+    pub gametype: String,
+    pub icon: String,
+    pub banner: String,
+    /// The players' language for the master list (`sets locale "en-US"`), empty if not set.
+    pub locale: String,
 }
 
 impl Default for ServerConfig {
@@ -109,8 +124,10 @@ impl Default for ServerConfig {
             max_entities_per_player: 64,
             combat_range: 350.0,
             friendly_fire: true,
+            death_messages: true,
             population: true,
             population_range: 85.0,
+            record: None,
             max_population_per_player: 96,
             world_mode: crate::worldsync::WorldMode::Host,
             world_weather: 0,
@@ -118,6 +135,12 @@ impl Default for ServerConfig {
             world_freeze: false,
             clock_ms_per_minute: 2000,
             weather_transition: 15.0,
+            description: String::new(),
+            tags: Vec::new(),
+            gametype: String::new(),
+            icon: String::new(),
+            banner: String::new(),
+            locale: String::new(),
         }
     }
 }
@@ -147,6 +170,10 @@ pub struct Server {
     pub public: bool,
     rv_secret: String,
     rv_sent: Option<Instant>,
+    /// The master list this server is on (`sv_licenseKey`): its address and the heartbeat thread.
+    master: Option<(String, crate::master::Lister)>,
+    /// The open recording, when it started (server ms) and the last pass.
+    recording: Option<(std::io::BufWriter<std::fs::File>, u64, u64)>,
 }
 
 fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -189,6 +216,8 @@ impl Server {
                 format!("{:016x}", (t as u64) ^ (u64::from(std::process::id()) << 32) ^ 0x9E37_79B9_7F4A_7C15)
             },
             rv_sent: None,
+            recording: None,
+            master: None,
         };
         s.refresh_resources();
         Ok(s)
@@ -264,6 +293,19 @@ impl Server {
         for (player, model, items) in due {
             w.send(Target::AllExcept(player), ServerMsg::Look { player, model, items });
         }
+        let due: Vec<(u16, Vec<u32>)> = w
+            .players
+            .values_mut()
+            .filter(|p| p.loadout_pending && now_ms.saturating_sub(p.loadout_sent_ms) >= crate::world::LOOK_RELAY_MS)
+            .filter_map(|p| {
+                p.loadout_pending = false;
+                p.loadout_sent_ms = now_ms;
+                p.loadout.clone().map(|l| (p.id, l))
+            })
+            .collect();
+        for (player, weapons) in due {
+            w.send(Target::AllExcept(player), ServerMsg::Loadout { player, weapons });
+        }
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -329,6 +371,8 @@ impl Server {
             let msg = format!("rv register {}{}", self.rv_secret, if self.public { " public" } else { "" });
             self.net.send_oob(rv, msg.as_bytes());
         }
+        self.master_pass(now);
+        self.record_pass();
         let now_ms = self.now_ms();
         self.scripts.tick(&self.world, now_ms);
         for m in self.scripts.take_resource_changes() {
@@ -381,6 +425,9 @@ impl Server {
     }
 
     pub fn shutdown(&mut self, reason: &str) {
+        if let Some((_, l)) = self.master.as_mut() {
+            l.bye();
+        }
         let ids: Vec<u16> = self.world.borrow().players.keys().copied().collect();
         for id in ids {
             self.drop_player(id, reason);
@@ -435,25 +482,93 @@ impl Server {
         }
     }
 
+    /// Lists this server on `url` with `key` (a heartbeat now and every minute).
+    pub fn list_on(&mut self, url: &str, key: crate::master::LicenseKey) {
+        match crate::master::Lister::start(url, key) {
+            Ok(l) => {
+                self.print(format!("listing on the master list {url}"));
+                self.master = Some((url.to_string(), l));
+            }
+            Err(e) => self.print(format!("master list: cannot start ({e})")),
+        }
+    }
+
+    /// The join id the master list gave, once listed.
+    pub fn join_id(&self) -> Option<&str> {
+        self.master.as_ref().and_then(|(_, l)| l.id.as_deref())
+    }
+
+    /// What a heartbeat tells the master list (the same details as the status query).
+    pub fn heartbeat(&self) -> vimp_proto::master::Heartbeat {
+        let i = self.status_info("");
+        vimp_proto::master::Heartbeat {
+            port: self.local_addr().port(),
+            name: i.hostname,
+            description: i.description,
+            tags: i.tags,
+            gametype: i.gametype,
+            icon: i.icon,
+            banner: i.banner,
+            clients: i.clients,
+            max_clients: i.max_clients,
+            protocol: PROTOCOL_VERSION,
+            locale: if self.cfg.locale.is_empty() { self.world.borrow().convar("locale").unwrap_or("").to_string() } else { self.cfg.locale.clone() },
+            version: i.version,
+            password: !self.cfg.password.is_empty(),
+        }
+    }
+
+    fn master_pass(&mut self, now: Instant) {
+        let Some((_, l)) = self.master.as_ref() else { return };
+        if l.due(now) {
+            let hb = self.heartbeat();
+            if let Some((_, l)) = self.master.as_mut() {
+                l.send(hb, now);
+            }
+        }
+        let lines = match self.master.as_mut() {
+            Some((url, l)) => l.poll(url),
+            None => Vec::new(),
+        };
+        for line in lines {
+            self.print(line);
+        }
+    }
+
+    /// What the status query answers (`text`: the query, for its challenge).
+    pub fn status_info(&self, text: &str) -> vimp_proto::status::ServerInfo {
+        let w = self.world.borrow();
+        // A server.cfg value, else a `sets` convar of the FiveM name (set at any time).
+        let pick = |cfg: &str, convar: &str| if cfg.is_empty() { w.convar(convar).unwrap_or("").to_string() } else { cfg.to_string() };
+        vimp_proto::status::ServerInfo {
+            hostname: w.hostname.clone(),
+            clients: u16::try_from(w.active().count()).unwrap_or(u16::MAX),
+            max_clients: w.max_clients,
+            protocol: Some(PROTOCOL_VERSION),
+            challenge: vimp_proto::status::parse_query(text).unwrap_or_default(),
+            password: Some(!self.cfg.password.is_empty()),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            description: pick(&self.cfg.description, "sv_projectDesc"),
+            tags: if self.cfg.tags.is_empty() { vimp_proto::status::parse_tags(w.convar("tags").unwrap_or("")) } else { self.cfg.tags.clone() },
+            gametype: pick(&self.cfg.gametype, "gametype"),
+            icon: pick(&self.cfg.icon, "sv_icon"),
+            banner: pick(&self.cfg.banner, "banner_detail"),
+            players: w.active().map(|p| p.name.clone()).collect(),
+            mods: self.resources.iter().map(|r| r.name.clone()).collect(),
+        }
+    }
+
     fn on_oob(&mut self, from: SocketAddr, data: &[u8]) {
         let text = String::from_utf8_lossy(data).into_owned();
         let mut it = text.splitn(3, ' ');
         match it.next().unwrap_or("") {
             "getinfo" => {
                 // The status query (server browsers, the launcher's LAN search); see
-                // vimp_proto::status. Same answer from a dedicated and a listen server.
-                let w = self.world.borrow();
-                let info = vimp_proto::status::ServerInfo {
-                    hostname: w.hostname.clone(),
-                    clients: u16::try_from(w.active().count()).unwrap_or(u16::MAX),
-                    max_clients: w.max_clients,
-                    protocol: Some(PROTOCOL_VERSION),
-                    challenge: vimp_proto::status::parse_query(&text).unwrap_or_default(),
-                    password: Some(!self.cfg.password.is_empty()),
-                    version: env!("CARGO_PKG_VERSION").to_string(),
-                };
-                drop(w);
-                self.net.send_oob(from, info.encode().as_bytes());
+                // vimp_proto::status. Same answer from a dedicated and a listen server; the
+                // browser's details only as far as the question's size allows.
+                let info = self.status_info(&text);
+                let limit = data.len().min(vimp_proto::status::QUERY_PAD_FULL);
+                self.net.send_oob(from, info.encode_within(limit).as_bytes());
             }
             "rv" if Some(from) == self.rendezvous => match vimp_net::punch::parse_reply(&text) {
                 Some(vimp_net::punch::RvReply::Registered { code, public }) => {
@@ -519,9 +634,22 @@ impl Server {
             ClientMsg::State(s) => {
                 let mut w = self.world.borrow_mut();
                 let now_ms = w.now_ms;
+                let mut died = None;
                 if let Some(p) = w.players.get_mut(&id) {
+                    let dead = s.has(vimp_proto::flags::DEAD);
+                    if dead && !p.dead {
+                        died = Some((p.name.clone(), p.last_hit.filter(|h| now_ms.saturating_sub(h.1) <= KILL_CREDIT_MS).map(|h| h.0)));
+                        p.last_hit = None;
+                    }
+                    p.dead = dead;
                     p.state = Some(s);
                     p.last_state_ms = now_ms;
+                }
+                if let Some((victim, by)) = died.filter(|_| self.cfg.death_messages) {
+                    let killer = by.and_then(|k| w.players.get(&k)).map(|k| k.name.clone());
+                    let text = death_line(&victim, killer.as_deref());
+                    w.print(text.clone());
+                    w.send(Target::All, ServerMsg::ChatLine { author: String::new(), text, rgb: 0xFF9A9A });
                 }
             }
             ClientMsg::Event { name, payload } => {
@@ -681,6 +809,10 @@ impl Server {
                 // Passed on as it is (the receiving game decides; a summon is only a request):
                 // to one player that is here, or to everyone else.
                 let mut w = self.world.borrow_mut();
+                let now_ms = w.now_ms;
+                if !w.players.get_mut(&id).is_some_and(|p| p.coop.take(now_ms)) {
+                    return;
+                }
                 if to == SERVER_ID {
                     w.send(Target::AllExcept(id), ServerMsg::Coop { from: id, msg });
                 } else if to != id && w.players.contains_key(&to) {
@@ -707,6 +839,44 @@ impl Server {
                     p.look_pending = true;
                 }
             }
+            ClientMsg::Loadout { weapons } => {
+                // As looks: kept for late joiners, passed on at most every LOOK_RELAY_MS.
+                let mut w = self.world.borrow_mut();
+                let now_ms = w.now_ms;
+                let Some(p) = w.players.get_mut(&id) else { return };
+                if p.loadout.as_ref() == Some(&weapons) {
+                    return;
+                }
+                p.loadout = Some(weapons);
+                if now_ms.saturating_sub(p.loadout_sent_ms) >= crate::world::LOOK_RELAY_MS {
+                    p.loadout_sent_ms = now_ms;
+                    p.loadout_pending = false;
+                    let weapons = p.loadout.clone().unwrap_or_default();
+                    w.send(Target::AllExcept(id), ServerMsg::Loadout { player: id, weapons });
+                } else {
+                    p.loadout_pending = true;
+                }
+            }
+            ClientMsg::EntityOutfit { entity, outfit } => {
+                // Its owner's word only; kept for players who see it later.
+                let mut w = self.world.borrow_mut();
+                let Some(e) = w.entities.get_mut(&entity).filter(|e| e.owner == id && e.kind == EntityKind::Ped) else { return };
+                if e.outfit == Some(outfit) {
+                    return;
+                }
+                e.outfit = Some(outfit);
+                w.send(Target::AllExcept(id), ServerMsg::EntityOutfit { entity, outfit });
+            }
+            ClientMsg::EntityCombat(c) => {
+                // A population host's armed ped: only its owner speaks for it.
+                let mut w = self.world.borrow_mut();
+                let now_ms = w.now_ms;
+                let owns = w.entities.get(&c.entity).is_some_and(|e| e.owner == id);
+                if !owns || !w.players.get_mut(&id).is_some_and(|p| p.combat.take(now_ms)) {
+                    return;
+                }
+                w.send(Target::AllExcept(id), ServerMsg::EntityCombat(c));
+            }
             ClientMsg::Damage { victim, amount, weapon } => {
                 // FiveM's weapon damage event: the attacker's game saw the hit; the victim's owner
                 // applies it. Self-damage and damage to unowned entities go nowhere.
@@ -714,11 +884,20 @@ impl Server {
                     return;
                 }
                 let mut w = self.world.borrow_mut();
+                let now_ms = w.now_ms;
+                if !w.players.get_mut(&id).is_some_and(|p| p.hits.take(now_ms)) {
+                    return;
+                }
                 let owner = match victim {
                     Victim::Player(p) => w.is_active(p).then_some(p),
                     Victim::Entity(n) => w.entities.get(&n).map(|e| e.owner).filter(|o| *o != SERVER_ID),
                 };
                 if let Some(owner) = owner.filter(|o| *o != id) {
+                    if let Victim::Player(p) = victim
+                        && let Some(v) = w.players.get_mut(&p)
+                    {
+                        v.last_hit = Some((id, now_ms));
+                    }
                     w.send(Target::One(owner), ServerMsg::Damage { attacker: id, victim, amount, weapon });
                 }
             }
@@ -733,6 +912,23 @@ impl Server {
         if !self.cfg.password.is_empty() && password != self.cfg.password {
             self.reject(conn, "wrong password");
             return;
+        }
+        // A player of this name from the same address that has gone quiet (its game crashed or was
+        // restarted): the new connection takes its place now, not after the 10 s timeout, and no
+        // second body stands there meanwhile (ReVIved-MP's crash/rejoin).
+        let ip = self.net.addr_of(conn).map(|a| a.ip());
+        let stale: Vec<u16> = {
+            let w = self.world.borrow();
+            w.players
+                .values()
+                .filter(|p| p.name.eq_ignore_ascii_case(&clean_name(name)) && ip.is_some() && self.net.addr_of(p.conn).map(|a| a.ip()) == ip)
+                .filter(|p| self.net.quiet_for(p.conn, now).is_some_and(|q| q >= REJOIN_QUIET))
+                .map(|p| p.id)
+                .collect()
+        };
+        for old in stale {
+            self.print(format!("player {old} rejoined from the same address: the old connection is dropped"));
+            self.drop_player(old, "rejoined");
         }
         let count = self.world.borrow().players.len();
         if count >= usize::from(self.cfg.max_clients) {
@@ -775,6 +971,14 @@ impl Server {
                 look: None,
                 look_sent_ms: 0,
                 look_pending: false,
+                loadout: None,
+                loadout_sent_ms: 0,
+                loadout_pending: false,
+                hits: crate::world::RateBudget::hits(),
+                combat: crate::world::RateBudget::combat(),
+                coop: crate::world::RateBudget::coop(),
+                last_hit: None,
+                dead: false,
             },
         );
         self.conn_player.insert(conn, id);
@@ -855,6 +1059,9 @@ impl Server {
                 if let Some((model, items)) = &o.look {
                     msgs.push(ServerMsg::Look { player: o.id, model: *model, items: items.clone() });
                 }
+                if let Some(weapons) = &o.loadout {
+                    msgs.push(ServerMsg::Loadout { player: o.id, weapons: weapons.clone() });
+                }
             }
             for (bag, entries) in &w.bags {
                 for (k, e) in entries.iter().filter(|(_, e)| e.replicated) {
@@ -866,6 +1073,9 @@ impl Server {
                 if let Some(d) = &e.detail {
                     // Shown as it is now, not as it was made.
                     msgs.push(ServerMsg::VehicleDetails(vec![(e.net_id, d.clone())]));
+                }
+                if let Some(outfit) = e.outfit {
+                    msgs.push(ServerMsg::EntityOutfit { entity: e.net_id, outfit });
                 }
             }
             if w.sync.mode != crate::worldsync::WorldMode::Off {
@@ -908,6 +1118,42 @@ impl Server {
             // Its entities find new owners (or go) at once.
             w.migrate_ownership(self.cfg.owner_range);
         }
+    }
+
+    /// Writes the active players' states to the recording (`sv_record`), ten times a second.
+    fn record_pass(&mut self) {
+        use std::io::Write;
+        let Some(path) = self.cfg.record.clone() else { return };
+        let now_ms = self.now_ms();
+        if self.recording.is_none() {
+            let opened = std::fs::OpenOptions::new().create(true).append(true).open(&path);
+            match opened {
+                Ok(f) => {
+                    let mut w = std::io::BufWriter::new(f);
+                    let _ = writeln!(w, "{}", vimp_proto::recording::HEADER);
+                    self.print(format!("recording player states to {}", path.display()));
+                    self.recording = Some((w, now_ms, 0));
+                }
+                Err(e) => {
+                    self.print(format!("sv_record {}: {e}; not recording", path.display()));
+                    self.cfg.record = None;
+                    return;
+                }
+            }
+        }
+        let Some((out, start, last)) = self.recording.as_mut() else { return };
+        if now_ms.saturating_sub(*last) < 100 {
+            return;
+        }
+        *last = now_ms;
+        let w = self.world.borrow();
+        for p in w.players.values().filter(|p| p.phase == Phase::Active) {
+            let Some(state) = p.state else { continue };
+            let car_model = if state.vehicle == 0 { 0 } else { w.entities.get(&state.vehicle).map_or(0, |e| e.model) };
+            let row = vimp_proto::recording::Row { ms: now_ms - *start, id: p.id, name: p.name.clone(), state, car_model };
+            let _ = writeln!(out, "{}", vimp_proto::recording::format_row(&row));
+        }
+        let _ = out.flush();
     }
 
     /// Kicks a player (DropPlayer).
@@ -1037,6 +1283,21 @@ fn world_status(w: &World) -> String {
     }
 }
 
+
+/// A player silent this long is taken to be gone when its name joins again from its address.
+pub const REJOIN_QUIET: Duration = Duration::from_millis(1500);
+
+/// A death counts as a kill by the last player to hurt the victim this recently (ms).
+pub const KILL_CREDIT_MS: u64 = 10_000;
+
+/// The death announcer's line (ReVIved-MP's A89 kill feed): "Bob killed Ann" or "Ann died".
+pub fn death_line(victim: &str, killer: Option<&str>) -> String {
+    match killer {
+        Some(k) => format!("{k} killed {victim}"),
+        None => format!("{victim} died"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1054,5 +1315,22 @@ mod tests {
         assert_eq!(clean_name("  bob\u{7}  "), "bob");
         assert_eq!(clean_name(""), "player");
         assert_eq!(clean_name(&"x".repeat(50)).len(), 32);
+    }
+
+    #[test]
+    fn status_carries_the_browsers_details() {
+        let cfg = ServerConfig { endpoint: "127.0.0.1:0".parse().unwrap(), hostname: "Vice".into(), description: "Night races".into(), ..Default::default() };
+        let s = Server::new(cfg, Box::new(NoScripts)).unwrap();
+        // Not in server.cfg: the FiveM-style `sets` convars are used (set at any time).
+        s.world.borrow_mut().set_convar("tags", "racing, eu", true, false);
+        s.world.borrow_mut().set_convar("gametype", "Racing", true, false);
+        s.world.borrow_mut().set_convar("sv_projectDesc", "not this one", true, false);
+        let i = s.status_info(&vimp_proto::status::query_full("abc"));
+        assert_eq!(i.challenge, "abc");
+        assert_eq!((i.hostname.as_str(), i.description.as_str(), i.gametype.as_str()), ("Vice", "Night races", "Racing"));
+        assert_eq!(i.tags, ["racing", "eu"]);
+        assert!(i.players.is_empty());
+        // An old launcher's small question still gets a small answer.
+        assert!(i.encode_within(vimp_proto::status::QUERY_PAD).len() <= vimp_proto::status::QUERY_PAD);
     }
 }

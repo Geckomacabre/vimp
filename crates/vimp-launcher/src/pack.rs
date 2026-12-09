@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 pub const PLAY_PS1: &str = "play.ps1";
 pub const LARP_EXE: &str = "larp/larp.exe";
 pub const VIMP_ASI: &str = "shvi/scripts/vimp.asi";
+/// The plugin's settings, beside it.
+pub const VIMP_INI: &str = "shvi/scripts/vimp.ini";
 pub const GAME_EXE: &str = "game_scarlett_master.exe";
 /// Where play.ps1 remembers the game folder.
 pub const GAME_DIR_TXT: &str = "game-dir.txt";
@@ -23,6 +25,18 @@ pub struct PackReport {
     /// The game folder that will be used ("" if none is known).
     pub game_dir: PathBuf,
     pub game_exe: bool,
+    /// vimp.ini's `rendezvous` (used when the launcher's own setting is empty).
+    pub ini_rendezvous: String,
+}
+
+/// A key's value in an ini text (`key = value`, any section; `;` and `#` lines are comments).
+pub fn ini_value(text: &str, key: &str) -> Option<String> {
+    text.lines()
+        .map(|l| l.trim_start_matches('\u{feff}').trim())
+        .filter(|l| !l.starts_with(';') && !l.starts_with('#'))
+        .filter_map(|l| l.split_once('='))
+        .find(|(k, _)| k.trim().eq_ignore_ascii_case(key))
+        .map(|(_, v)| v.trim().to_string())
 }
 
 /// Cleans a folder typed or pasted by a user, or read from game-dir.txt (a UTF-8 BOM, quotes,
@@ -52,6 +66,7 @@ pub fn check(pack: &Path, game_dir_setting: &str) -> PackReport {
         protocol: asi.as_deref().and_then(vimp_proto::status::protocol_in),
         game_exe: !game_dir.as_os_str().is_empty() && game_dir.join(GAME_EXE).is_file(),
         game_dir,
+        ini_rendezvous: std::fs::read_to_string(pack.join(VIMP_INI)).ok().and_then(|t| ini_value(&t, "rendezvous")).unwrap_or_default(),
     }
 }
 
@@ -163,5 +178,18 @@ mod tests {
         assert_eq!(r.protocol(), vimp_proto::PROTOCOL_VERSION);
         assert_eq!(r.notes().len(), 1);
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn the_plugins_ini_gives_the_rendezvous() {
+        let t = "\u{feff}; comment\n[vimp]\nname = Ann\n; rendezvous = commented.example:1\nRendezvous =  rv.example.net:30199 \npublic = 1\n";
+        assert_eq!(ini_value(t, "rendezvous").as_deref(), Some("rv.example.net:30199"));
+        assert_eq!(ini_value(t, "missing"), None);
+        assert_eq!(ini_value("rendezvous =\n", "rendezvous").as_deref(), Some(""));
+        let d = temp("pack-vimp-ini");
+        touch(&d.join(VIMP_INI), t.as_bytes());
+        assert_eq!(check(&d, "").ini_rendezvous, "rv.example.net:30199");
+        std::fs::remove_dir_all(&d).unwrap();
+        assert_eq!(check(&d, "").ini_rendezvous, "");
     }
 }

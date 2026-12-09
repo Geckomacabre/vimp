@@ -55,6 +55,8 @@ pub enum VehicleOp {
     PetrolHealth(f32),
     /// GTA VI: wear `recipe` in look `category` (0: nothing there).
     Look { category: u32, recipe: u32 },
+    /// GTA VI: exactly these items fitted (sorted): the missing ones added, the others taken off.
+    Fitted(Vec<u32>),
 }
 
 /// A health counts as changed past 1% of its size (at least 0.01): the owner's car losing a
@@ -102,6 +104,9 @@ fn full_ops(d: &VehicleDetail) -> Vec<VehicleOp> {
     }
     if d.carries(detail::LOOKS) {
         ops.extend(d.looks.iter().map(|&(category, recipe)| VehicleOp::Look { category, recipe }));
+    }
+    if d.carries(detail::FITTED) {
+        ops.push(VehicleOp::Fitted(d.fitted.clone()));
     }
     ops
 }
@@ -176,6 +181,9 @@ pub fn detail_ops(last: Option<&VehicleDetail>, new: &VehicleDetail) -> (Vec<Veh
             merged.looks.sort_by_key(|l| l.0);
         }
     }
+    if new.carries(detail::FITTED) && (!had(detail::FITTED) || last.fitted != new.fitted) {
+        ops.push(VehicleOp::Fitted(new.fitted.clone()));
+    }
     // Healths: applied (and remembered) only when they moved enough.
     for (bit, before, now, op, slot) in [
         (detail::BODY_HEALTH, last.body_health, new.body_health, VehicleOp::BodyHealth as fn(f32) -> VehicleOp, 0),
@@ -234,6 +242,22 @@ pub fn pick_twin(model: u64, at: &[[f32; 3]], near: &[NearVehicle], taken: &Hash
         .filter(|(_, dd)| *dd <= radius)
         .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
         .map(|(e, _)| e)
+}
+
+/// A car of this game standing where another player's car is to be made, of another model, is
+/// removed first when it is this near (m) and nobody is at its wheel: else the copy is made inside
+/// it (ReVIved-MP's A95, DerpyLeader: a copy made inside a parked car stood 1 m up and knocked a
+/// bumper off the car beside it).
+pub const BLOCKER_RADIUS: f32 = 3.0;
+
+/// The cars of `near` to remove before a copy is made at `at`: within `radius`, nobody at the
+/// wheel, not `keep` (vimp's own replicas and shared cars, the cars the local player used).
+pub fn pick_blockers(at: [f32; 3], near: &[NearVehicle], keep: &HashSet<GameRef>, radius: f32) -> Vec<GameRef> {
+    near.iter()
+        .filter(|v| !v.driven && valid(v.entity) && !keep.contains(&v.entity))
+        .filter(|v| ((v.pos[0] - at[0]).powi(2) + (v.pos[1] - at[1]).powi(2) + (v.pos[2] - at[2]).powi(2)).sqrt() <= radius)
+        .map(|v| v.entity)
+        .collect()
 }
 
 /// A replica vehicle's side: the newest detail from its owner and what its replica shows.
@@ -474,5 +498,37 @@ mod tests {
         assert_eq!(v.take_ops(0, 0), vec![]);
         v.set_detail(looks(&[(1, 11), (2, 0)]));
         assert_eq!(v.take_ops(0, 0), vec![]);
+    }
+
+    #[test]
+    fn fitted_items_go_as_one_list_when_they_change() {
+        let mut v = RemoteVehicle::default();
+        let fitted = |l: &[u32]| VehicleDetail { has: detail::FITTED, fitted: l.to_vec(), ..Default::default() };
+        v.set_detail(fitted(&[1, 2, 3]));
+        assert_eq!(v.take_ops(0, 0), vec![Fitted(vec![1, 2, 3])], "all, on a new replica");
+        v.set_detail(fitted(&[1, 2, 3]));
+        assert_eq!(v.take_ops(0, 0), vec![]);
+        v.set_detail(fitted(&[1, 4]));
+        assert_eq!(v.take_ops(0, 0), vec![Fitted(vec![1, 4])]);
+        // A sample without the list (unreadable this time) leaves the car as it is.
+        v.set_detail(VehicleDetail { has: detail::LOCK, lock: 1, ..Default::default() });
+        assert_eq!(v.take_ops(0, 0), vec![Lock(1)]);
+        v.set_detail(fitted(&[1, 4]));
+        assert_eq!(v.take_ops(0, 0), vec![]);
+    }
+
+    #[test]
+    fn a_parked_car_of_another_model_on_the_spot_is_cleared() {
+        let at = [100.0, 200.0, 30.0];
+        let car = |n: u64, model: u64, pos: [f32; 3], driven: bool| NearVehicle { entity: [n, 1], model, pos, driven };
+        let near = [
+            car(1, 8, [101.0, 200.0, 30.0], false),
+            car(2, 9, [100.0, 202.0, 30.0], true),
+            car(3, 8, [104.0, 200.0, 30.0], false),
+            car(4, 8, [100.0, 199.0, 30.0], false),
+        ];
+        let keep: HashSet<GameRef> = [[4, 1]].into_iter().collect();
+        assert_eq!(pick_blockers(at, &near, &keep, BLOCKER_RADIUS), vec![[1, 1]], "not driven, not kept, within 3 m");
+        assert!(pick_blockers(at, &[], &keep, BLOCKER_RADIUS).is_empty());
     }
 }

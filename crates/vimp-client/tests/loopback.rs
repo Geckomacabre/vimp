@@ -240,6 +240,39 @@ fn a_car_both_games_have_is_used_not_copied() {
     assert_eq!(rig.c(b).entity_refs().len(), 1);
 }
 
+/// Ann gets into a car where Bob's game has another model parked: Bob's parked car is removed and
+/// a copy made, not one inside the other (ReVIved-MP's A95). The car Bob drove stays.
+#[test]
+fn a_parked_car_of_another_model_makes_room_for_a_copy() {
+    const OTHER: u64 = 0x1111_2222_3333_4444;
+    let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
+    let a = rig.add("Ann", [100.0, 200.0, 30.0], "");
+    let b = rig.add("Bob", [110.0, 200.0, 30.0], "");
+    rig.until("both joined", |r| r.c(a).phase == Phase::Ready && r.c(b).phase == Phase::Ready);
+    rig.until("Ann's ped at Bob's", |r| !r.c(b).remote_peds().is_empty());
+    let spot = [105.0, 205.0, 30.0];
+    let parked = rig.g(b).make_ambient(EntityKind::Vehicle, OTHER, [106.0, 205.0, 30.0]);
+    // A car Bob drove and left beside the spot: his, kept.
+    let bobs = rig.g(b).make_ambient(EntityKind::Vehicle, OTHER, [105.0, 206.5, 30.0]);
+    rig.g(b).local_vehicle = Some(bobs);
+    rig.run_for(100);
+    rig.g(b).local_vehicle = None;
+    let car = {
+        let mut g = rig.g(a);
+        let c = g.make(EntityKind::Vehicle, CAR, spot, 0.0);
+        g.local_vehicle = Some(c);
+        g.walk(spot, 0.0, [0.0; 3]);
+        c
+    };
+    rig.until("the car is networked", |r| r.c(a).entity_refs().iter().any(|(_, _, g)| *g == Some(car)));
+    let net = rig.c(a).entity_refs().iter().find(|(_, _, g)| *g == Some(car)).unwrap().0;
+    rig.until("Bob's game shows a copy", |r| r.c(b).entity_refs().iter().any(|(id, _, g)| *id == net && g.is_some()));
+    let g = rig.g(b);
+    assert!(!g.entities.contains_key(&parked), "the parked car of another model is gone");
+    assert!(g.entities.contains_key(&bobs), "the car Bob drove stays");
+    assert_eq!(g.of_kind(EntityKind::Vehicle).iter().filter(|(_, e)| e.model == CAR).count(), 1);
+}
+
 /// A car of Bob's game that stood for Ann's is the game's own: when the server drops Ann's record
 /// of it, and when Bob leaves, it stays in Bob's game and can be damaged again (it is not deleted
 /// as a copy would be).
@@ -261,7 +294,8 @@ fn a_car_that_stood_for_anothers_is_kept_when_let_go() {
     rig.until("the car is networked", |r| r.c(a).entity_refs().iter().any(|(_, _, g)| *g == Some(car)));
     let net = rig.c(a).entity_refs().iter().find(|(_, _, g)| *g == Some(car)).unwrap().0;
     rig.until("Bob's twin stands for it", |r| r.c(b).entity_refs().iter().any(|(id, _, g)| *id == net && *g == Some(twin)));
-    assert!(rig.g(b).guarded.contains(&twin), "guarded like a copy");
+    // Friendly fire is on by default: a copy stays damageable (its damage goes to its owner).
+    assert!(!rig.g(b).guarded.contains(&twin), "damageable like a copy with friendly fire on");
     // The server drops the record: Bob's car stays, damageable again.
     rig.server.world.borrow_mut().delete_entity(net);
     rig.until("Bob's record is gone", |r| !r.c(b).entity_refs().iter().any(|(id, _, _)| *id == net));
@@ -289,6 +323,10 @@ fn a_shared_ambient_car_can_stand_for_anothers() {
     rig.until("Ann joined", |r| r.c(a).phase == Phase::Ready);
     let idb = rig.c(b).me();
     rig.until("Bob hosts Ann", |r| r.c(a).role == vimp_client::Role::Follower(idb));
+    // Each is shown whose game runs the shared world (their "whose area" bar).
+    rig.until("both are told whose world it is", |r| {
+        r.c(a).ui.compass.first().map(String::as_str) == Some("shared world: Bob's") && r.c(b).ui.compass.first().map(String::as_str) == Some("shared world: yours")
+    });
     let spot = [105.0, 205.0, 30.0];
     let parked = rig.g(b).make_ambient(EntityKind::Vehicle, CAR, spot);
     let copy_at_anns = |r: &Rig| r.g(a).entities.iter().any(|(_, e)| e.model == CAR && !e.ambient);
@@ -312,7 +350,8 @@ fn a_shared_ambient_car_can_stand_for_anothers() {
 }
 
 /// Bob's game has a car of the model where Ann gets into hers, but someone of Bob's game sits at
-/// its wheel; another empty car there is of another model: neither stands for Ann's, a copy is made.
+/// its wheel; another empty car there is of another model: neither stands for Ann's, a copy is made
+/// (the empty one of another model is removed first, as on the spot; the driven one stays).
 #[test]
 fn a_driven_or_other_model_car_is_not_taken_for_anothers() {
     const OTHER: u64 = 0x5151;
@@ -342,7 +381,9 @@ fn a_driven_or_other_model_car_is_not_taken_for_anothers() {
     let copy = rig.c(b).entity_refs().iter().find(|(id, _, _)| *id == net).and_then(|e| e.2).unwrap();
     assert!(copy != driven && copy != other, "a copy, not one of Bob's cars");
     assert!(rig.g(b).adopted.is_empty());
-    assert_eq!(rig.g(b).of_kind(EntityKind::Vehicle).len(), 3);
+    assert!(rig.g(b).entities.contains_key(&driven), "a driven car is never removed");
+    assert!(!rig.g(b).entities.contains_key(&other));
+    assert_eq!(rig.g(b).of_kind(EntityKind::Vehicle).len(), 2);
 }
 
 /// Remote motion: tasks mode replays a jump detected from the sender's upward speed and stands
@@ -516,6 +557,39 @@ fn status_query_beside_a_normal_join() {
     assert_eq!(r.iter().filter_map(|r| ServerInfo::decode(r)).find(|i| i.challenge == "o").and_then(|i| i.password), Some(false));
 }
 
+/// The launcher's way in: a session file and token (as the launcher writes them) are taken once
+/// and the client joins the password server they name; without a session nothing is joined.
+#[test]
+fn join_through_a_launcher_session() {
+    use vimp_client::session::{self, Taken};
+    use vimp_proto::session::{ENV_FILE, ENV_TOKEN, Session, SessionMode};
+    let cfg = ServerConfig { password: "pw".into(), ..Default::default() };
+    let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), cfg);
+    let dir = std::env::temp_dir().join(format!("vimp-loopback-session-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("vimp-session.txt");
+    let s = Session::new(SessionMode::Join { target: rig.server.local_addr().to_string(), password: "pw".into() }, session::now_s());
+    std::fs::write(&file, s.encode()).unwrap();
+    let (token, path) = (s.token.clone(), file.display().to_string());
+    let env = move |k: &str| match k {
+        ENV_TOKEN => Some(token.clone()),
+        ENV_FILE => Some(path.clone()),
+        _ => None,
+    };
+    let game = Rc::new(RefCell::new(StubGame::new(PLAYER_MODEL, [0.0; 3])));
+    let mut c = Client::new(ClientConfig { name: "Eve".into(), ..Default::default() }, game.clone(), Box::new(NoClientScripts));
+    let Taken::Session(taken) = session::take_from_env(&env, session::now_s()) else { panic!("no session") };
+    assert!(session::join(&mut c, &taken));
+    rig.clients.push((c, game));
+    let i = rig.clients.len() - 1;
+    rig.until("joined through the session", |r| r.c(i).phase == Phase::Ready);
+    assert!(!file.exists(), "the session is used once");
+    assert!(matches!(session::take_from_env(&env, session::now_s()), Taken::Refused(_)));
+    // No session: story mode, nothing on the network.
+    assert_eq!(session::take_from_env(&|_| None, session::now_s()), Taken::None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn room_code_join_through_rendezvous() {
     // The rendezvous service, the server registering with it, a client joining by room code.
@@ -598,6 +672,98 @@ fn shared_spawn_is_networked_while_parked() {
     rig.g(a).entities.remove(&car);
     rig.until("Bob's copy is gone", |r| r.g(b).of_kind(EntityKind::Vehicle).is_empty() && !r.c(b).entity_refs().iter().any(|(id, _, _)| *id == net));
     assert!(rig.c(a).entity_refs().is_empty());
+}
+
+/// Bob drives a car into Ann's copy: the game here ties the damage to nobody, but Bob's car went
+/// by fast and close, so it is his to report (with no weapon), and Ann's game applies it. A copy
+/// hurt with nobody near and no shot fired is put back and nothing is sent.
+#[test]
+fn damage_from_a_car_reaches_its_victim() {
+    let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
+    let a = rig.add("Ann", [100.0, 200.0, 30.0], "");
+    let b = rig.add("Bob", [140.0, 200.0, 30.0], "");
+    rig.until("both joined", |r| r.c(a).phase == Phase::Ready && r.c(b).phase == Phase::Ready);
+    let ida = rig.c(a).me();
+    let ped_of = |r: &Rig| r.c(b).remote_peds().into_iter().find(|(p, _)| *p == ida).map(|p| p.1);
+    rig.until("Bob has Ann's copy", |r| ped_of(r).is_some());
+    let ped = ped_of(&rig).unwrap();
+    rig.run_for(100);
+    // Nobody near, nothing fired: a drop at Bob's is put back and not sent.
+    rig.g(b).hurt(ped, 30, [0, 0]);
+    rig.run_for(500);
+    assert_eq!(rig.g(a).local.health, 200);
+    assert_eq!(rig.g(b).entities[&ped].health, 200, "put back");
+    // Bob drives by at 15 m/s, 4 m from her copy; it loses 120 there.
+    {
+        let mut g = rig.g(b);
+        let car = g.make(EntityKind::Vehicle, 0xB0B, [104.0, 200.0, 30.0], 0.0);
+        g.local_vehicle = Some(car);
+        g.local.pos = [104.0, 200.0, 30.0];
+        g.local.speed = 15.0;
+    }
+    rig.run_for(100);
+    rig.g(b).hurt(ped, 120, [0, 0]);
+    rig.until("Ann took 120 from Bob's car", |r| r.g(a).local.health == 80);
+    let g = rig.g(a);
+    let me = g.player.unwrap();
+    assert_eq!(g.entities[&me].damage_taken.len(), 1, "once");
+    assert_eq!((g.entities[&me].damage_taken[0].0, g.entities[&me].damage_taken[0].2), (120, 0), "no weapon: a car");
+    drop(g);
+    // A second ram kills her: everyone is told who did it (the death announcer, their A89).
+    rig.run_for(300);
+    rig.g(b).hurt(ped, 100, [0, 0]);
+    rig.until("Ann is dead", |r| r.g(a).local.health <= 0);
+    let said = |r: &Rig, i: usize| r.c(i).ui.chat.iter().any(|l| l.text == "Bob killed Ann");
+    rig.until("both are told Bob killed Ann", |r| said(r, a) && said(r, b));
+}
+
+/// Ann's game stops dead (no goodbye) and she joins again under her name from the same address:
+/// the server lets the new connection take her place at once, so Bob never sees two of her (it
+/// waited for the 10 s timeout before). Another name is not affected.
+#[test]
+fn a_crashed_player_rejoining_takes_its_old_place() {
+    let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
+    let a = rig.add("Ann", [100.0, 200.0, 30.0], "");
+    let b = rig.add("Bob", [110.0, 200.0, 30.0], "");
+    rig.until("both joined", |r| r.c(a).phase == Phase::Ready && r.c(b).phase == Phase::Ready);
+    let old = rig.c(a).me();
+    // Ann's game vanishes: no more ticks, no goodbye.
+    let crashed = rig.clients.remove(a);
+    let b = b - 1;
+    rig.run_for(1800);
+    assert!(rig.c(b).world.borrow().players.contains_key(&old), "not timed out yet (10 s)");
+    let t = Instant::now();
+    let a2 = rig.add("ann", [100.0, 200.0, 30.0], "");
+    rig.until("Ann is back", |r| r.c(a2).phase == Phase::Ready);
+    rig.until("Bob sees one Ann", |r| {
+        let w = r.c(b).world.borrow();
+        // One of her, the new one (named "ann"; the id may be the same, the lowest free).
+        w.players.values().filter(|p| p.name.eq_ignore_ascii_case("ann")).count() == 1 && w.players.values().any(|p| p.name == "ann")
+    });
+    assert!(t.elapsed() < Duration::from_secs(5), "at once, not after the timeout");
+    drop(crashed);
+}
+
+/// A death with nobody to blame (or long after the last hit) is announced as "died"; with
+/// `sv_deathMessages 0` nothing is said.
+#[test]
+fn a_death_with_nobody_to_blame_is_just_a_death() {
+    for on in [true, false] {
+        let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig { death_messages: on, ..Default::default() });
+        let a = rig.add("Ann", [100.0, 200.0, 30.0], "");
+        let b = rig.add("Bob", [110.0, 200.0, 30.0], "");
+        rig.until("both joined", |r| r.c(a).phase == Phase::Ready && r.c(b).phase == Phase::Ready);
+        rig.run_for(100);
+        {
+            let mut g = rig.g(a);
+            g.local.health = 0;
+            g.local.flags |= vimp_proto::flags::DEAD;
+        }
+        rig.run_for(400);
+        let lines: Vec<String> = rig.c(b).ui.chat.iter().map(|l| l.text.clone()).collect();
+        assert_eq!(lines.iter().any(|t| t == "Ann died"), on, "{lines:?}");
+        assert!(!lines.iter().any(|t| t.contains("killed")));
+    }
 }
 
 /// Combat (FiveM's model): Ann's weapon and aim show on her copy at Bob's and her shots are
@@ -742,6 +908,129 @@ fn population_is_shared_by_the_nearest_host() {
         g.entities.remove(&driver);
     }
     rig.until("Bob's car and driver clones are gone", |r| clone_of(r, CAR).is_none() && clone_of(r, DRIVER).is_none());
+}
+
+/// Police across players with shared population: Ann hosts, Bob follows. While Ann is wanted
+/// Bob's game gives him no stars of his own; when Bob is wanted Ann's officer is sent after Bob's
+/// copy there, and the rounds it fires (counted by its ammo) are fired at Bob by its copy in his
+/// game, hurting him.
+#[test]
+fn police_chase_a_wanted_follower_in_both_games() {
+    const COP: u64 = 0xC0B;
+    const PISTOL: u32 = 0x1B06_D571;
+    let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
+    let a = rig.add_sharing("Ann", [100.0, 200.0, 30.0]);
+    rig.until("Ann joined", |r| r.c(a).phase == Phase::Ready);
+    let b = rig.add_sharing("Bob", [150.0, 200.0, 30.0]);
+    rig.until("Bob joined", |r| r.c(b).phase == Phase::Ready);
+    let (ida, idb) = (rig.c(a).me(), rig.c(b).me());
+    rig.g(a).wanted = Some(0);
+    rig.g(b).wanted = Some(0);
+    let cop = {
+        let mut g = rig.g(a);
+        let cop = g.make_ambient(EntityKind::Ped, COP, [140.0, 200.0, 30.0]);
+        let e = g.entities.get_mut(&cop).unwrap();
+        (e.police, e.weapon, e.ammo) = (true, PISTOL, Some(30));
+        cop
+    };
+    rig.until("roles: Ann hosts Bob", |r| r.c(a).role == vimp_client::Role::Host(vec![idb]) && r.c(b).role == vimp_client::Role::Follower(ida));
+    let clone = |r: &Rig| r.g(b).entities.iter().find(|(_, e)| e.model == COP && !e.ambient).map(|(k, _)| *k);
+    rig.until("Bob's copy of the officer holds its pistol", |r| clone(r).is_some_and(|c| r.g(b).entities[&c].weapon == PISTOL));
+
+    // Ann is wanted, Bob is not: no stars for Bob meanwhile; back to 5 when it is over.
+    rig.g(a).wanted = Some(2);
+    rig.until("Bob's maximum wanted level is 0", |r| r.g(b).max_wanted == Some(0));
+    rig.g(a).wanted = Some(0);
+    rig.until("Bob's maximum is back", |r| r.g(b).max_wanted == Some(5));
+    // Leaving while held at 0 gives it back too.
+    let c = rig.add_sharing("Cid", [150.0, 210.0, 30.0]);
+    rig.g(c).wanted = Some(0);
+    rig.until("Cid follows Ann", |r| r.c(c).role == vimp_client::Role::Follower(ida));
+    rig.g(a).wanted = Some(1);
+    rig.until("Cid's maximum wanted level is 0", |r| r.g(c).max_wanted == Some(0));
+    rig.clients[c].0.disconnect("left");
+    assert_eq!(rig.g(c).max_wanted, Some(5), "given back on leaving");
+    rig.g(a).wanted = Some(0);
+    rig.until("Bob's maximum is back again", |r| r.g(b).max_wanted == Some(5));
+
+    // Bob is wanted: Ann's officer goes after Bob's copy in Ann's game.
+    let bob_at_ann = rig.c(a).remote_peds().into_iter().find(|(p, _)| *p == idb).unwrap().1;
+    rig.g(b).wanted = Some(3);
+    rig.until("the officer is sent after Bob's copy", |r| r.g(a).entities[&cop].combat_target == Some(bob_at_ann));
+    assert_eq!(rig.g(a).entities[&cop].combat_tasks, 1, "once, not every pass");
+    rig.run_for(400);
+    // It fires three rounds at Ann's: three bullets at Bob in Bob's game, each hurting.
+    rig.g(a).entities.get_mut(&cop).unwrap().ammo = Some(27);
+    rig.until("three bullets at Bob", |r| clone(r).is_some_and(|c| r.g(b).entities[&c].bullets.len() == 3));
+    let bob = rig.g(b).player.unwrap();
+    let bob_pos = rig.g(b).entities[&bob].pos;
+    let c = clone(&rig).unwrap();
+    for (to, damage) in rig.g(b).entities[&c].bullets.clone() {
+        assert_eq!(damage, vimp_client::police::NPC_BULLET_DAMAGE);
+        assert!(dist(to, bob_pos) < 1.0, "at Bob: {to:?}");
+    }
+    assert!(rig.g(a).entities[&cop].bullets.is_empty(), "Ann's own officer fires for real; nothing replayed there");
+}
+
+/// NPC outfits (A115): Ann hosts; her ambient ped was dressed from an outfit asset, which her
+/// game reads and sends; Bob's copy is dressed from it, once. Cara, joining later, gets it from
+/// the server and dresses her copy too.
+#[test]
+fn npc_copies_wear_their_originals_outfit() {
+    const PED: u64 = 0x1111;
+    const OUTFIT: [u32; 3] = [0x38c6_b1c7, 0x44e2_1c90, 0xff07_0404];
+    let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
+    let a = rig.add_sharing("Ann", [100.0, 200.0, 30.0]);
+    rig.until("Ann joined", |r| r.c(a).phase == Phase::Ready);
+    let b = rig.add_sharing("Bob", [150.0, 200.0, 30.0]);
+    rig.until("Bob joined", |r| r.c(b).phase == Phase::Ready);
+    let ped = rig.g(a).make_ambient(EntityKind::Ped, PED, [140.0, 200.0, 30.0]);
+    rig.g(a).entities.get_mut(&ped).unwrap().outfit = Some(OUTFIT);
+    let clone = |r: &Rig, i: usize| {
+        let found = r.g(i).entities.iter().find(|(_, e)| e.model == PED && !e.ambient).map(|(k, _)| *k);
+        found
+    };
+    rig.until("Bob's copy is dressed from Ann's ped's outfit", |r| clone(r, b).is_some_and(|c| r.g(b).entities[&c].dressed_from == vec![OUTFIT]));
+    rig.run_for(300);
+    let copy = clone(&rig, b).unwrap();
+    assert_eq!(rig.g(b).entities[&copy].dressed_from.len(), 1, "once");
+    assert!(rig.g(a).entities[&ped].dressed_from.is_empty(), "the original is left as it is");
+    let c = rig.add_sharing("Cara", [145.0, 205.0, 30.0]);
+    rig.until("Cara's copy is dressed too", |r| r.c(c).phase == Phase::Ready && clone(r, c).is_some_and(|x| r.g(c).entities[&x].dressed_from == vec![OUTFIT]));
+}
+
+/// The capture key (F9) writes a capture: both players (sent and as shown here) and the nearest entities, in the
+/// capture folder; a second press within a second makes none.
+#[test]
+fn the_capture_key_saves_both_players_and_the_nearest_npcs() {
+    const PED: u64 = 0x1111;
+    let dir = std::env::temp_dir().join(format!("vimp-capture-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
+    let population = vimp_client::PopulationConfig { enabled: true, ..Default::default() };
+    let a = rig.add_with(ClientConfig { name: "Ann".into(), population, capture_dir: Some(dir.clone()), ..Default::default() }, [100.0, 200.0, 30.0]);
+    assert!(rig.clients[a].0.capture().is_err(), "not in a session yet: nothing written");
+    assert!(!dir.exists());
+    rig.until("Ann joined", |r| r.c(a).phase == Phase::Ready);
+    let b = rig.add_sharing("Bob", [150.0, 200.0, 30.0]);
+    rig.until("Bob joined", |r| r.c(b).phase == Phase::Ready);
+    rig.g(a).make_ambient(EntityKind::Ped, PED, [140.0, 200.0, 30.0]);
+    rig.until("Ann has Bob's ped and shares her NPC", |r| !r.c(a).remote_peds().is_empty() && r.g(b).entities.values().any(|e| e.model == PED && !e.ambient));
+    rig.run_for(200);
+    assert_eq!(rig.clients[a].0.key(0x78, true, false), None, "the key is taken");
+    rig.clients[a].0.key(0x78, true, false);
+    let files: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).collect();
+    assert_eq!(files.len(), 1, "one a second: {files:?}");
+    let name = files[0].file_name().unwrap().to_string_lossy().to_string();
+    assert!(name.starts_with("vimp-capture-") && name.ends_with(".txt"), "{name}");
+    let text = std::fs::read_to_string(&files[0]).unwrap();
+    assert!(!text.contains("127.0.0.1"), "no addresses");
+    assert!(text.contains(&format!("me: player {}, ready,", rig.c(a).me())), "{text}");
+    for want in ["\"Ann\" (me)", "\"Bob\"", "here:  live pos (150.", "model 0x1111", "(ours) live", "== nearest entities (1) =="] {
+        assert!(text.contains(want), "{want:?} in:\n{text}");
+    }
+    assert!(rig.g(a).hud.as_deref().is_some_and(|h| h.contains("capture saved")) || rig.g(a).logs.iter().any(|l| l.contains("capture saved")));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Shared population is off by default, and takes both: Ann has it on, Bob does not. Ann's game
@@ -1025,6 +1314,38 @@ fn looks_reach_replicas() {
 /// Detailed vehicle sync (RageCoop's design): a VI Menu spawn's lock, damage, health and
 /// switches show on Bob's copy; nothing is re-applied while nothing changes; a change is applied
 /// once; a player who joins later sees the car as it is now, from the server's copy of its detail.
+/// GTA VI cars' whole fitted lists (160 items each, every detail carrying them) reach another
+/// player's copies and a late joiner's, several cars at once: the detail still fits a packet.
+#[test]
+fn fitted_item_lists_reach_every_copy() {
+    use vimp_proto::{VehicleDetail, detail};
+    let mut rig = Rig::new(Box::new(OneResource { data: b"print('hi')".to_vec(), lie: false }), ServerConfig::default());
+    let a = rig.add("Ann", [100.0, 200.0, 30.0], "");
+    let b = rig.add("Bob", [110.0, 200.0, 30.0], "");
+    let mut cars = Vec::new();
+    for i in 0..5u32 {
+        let car = rig.g(a).make(EntityKind::Vehicle, CAR, [100.0 + 4.0 * i as f32, 205.0, 30.0], 0.0);
+        let mut fitted: Vec<u32> = (0..160u32).map(|k| (k + 1000 * i).wrapping_mul(0x9E37_79B9) | 0x8000_0000).collect();
+        fitted.sort_unstable();
+        let d = VehicleDetail { has: detail::FITTED | detail::LOCK | detail::BODY_HEALTH, fitted, lock: 1, body_health: 0.9, ..Default::default() };
+        rig.g(a).entities.get_mut(&car).unwrap().detail = Some(d.clone());
+        cars.push((car, d));
+    }
+    rig.until("both joined", |r| r.c(a).phase == Phase::Ready && r.c(b).phase == Phase::Ready);
+    for (car, _) in &cars {
+        assert!(rig.clients[a].0.network_entity(*car, EntityKind::Vehicle));
+    }
+    let shows_all = |r: &Rig, i: usize| {
+        cars.iter().all(|(car, d)| {
+            let Some(net) = r.c(a).entity_refs().into_iter().find(|(_, _, g)| *g == Some(*car)).map(|e| e.0) else { return false };
+            r.c(i).entity_refs().into_iter().find(|(id, _, _)| *id == net).and_then(|e| e.2).is_some_and(|c| r.g(i).entities.get(&c).is_some_and(|e| e.detail.as_ref() == Some(d)))
+        })
+    };
+    rig.until("Bob's copies have every car's list", |r| shows_all(r, b));
+    let c = rig.add("Cat", [104.0, 210.0, 30.0], "");
+    rig.until("Cat's copies too", |r| r.c(c).phase == Phase::Ready && shows_all(r, c));
+}
+
 #[test]
 fn vehicle_details_reach_replicas_and_late_joiners() {
     use vimp_client::VehicleOp;
@@ -1099,7 +1420,7 @@ fn vehicle_details_reach_replicas_and_late_joiners() {
 fn old_protocol_is_refused_clearly() {
     use vimp_net::{Channel, Event};
     use vimp_proto::{ClientMsg, PROTOCOL_VERSION, ServerMsg};
-    assert_eq!(PROTOCOL_VERSION, 10);
+    assert_eq!(PROTOCOL_VERSION, 14);
     let mut rig = Rig::new(Box::new(OneResource { data: Vec::new(), lie: false }), ServerConfig::default());
     let mut old = vimp_net::Host::client("127.0.0.1:0".parse().unwrap()).unwrap();
     let conn = old.connect(rig.server.local_addr(), Instant::now());
@@ -1125,7 +1446,7 @@ fn old_protocol_is_refused_clearly() {
     }
     assert!(said, "connected");
     match answers.first() {
-        Some(Ok(ServerMsg::Reject { reason })) => assert!(reason.contains("protocol 8") && reason.contains("(10)"), "{reason}"),
+        Some(Ok(ServerMsg::Reject { reason })) => assert!(reason.contains("protocol 8") && reason.contains("(14)"), "{reason}"),
         other => panic!("expected a Reject, got {other:?}"),
     }
     assert!(rig.server.take_log().iter().all(|l| !l.contains("joined: Old")));
@@ -1219,6 +1540,56 @@ fn a_friend_gets_in_as_a_passenger() {
     assert!(rig.c(a).entity_refs().iter().any(|(id, o, _)| *id == net && *o == rig.c(a).me()), "still Ann's car");
 }
 
+/// Three players, two of them in one car (ReVIved-MP's A125: a car per rider showed up in a
+/// three-PC session): Bob rides in Ann's car; Cid's game shows one car with both in it, and no
+/// game makes a second car for Bob, also after a while of driving.
+#[test]
+fn two_riders_in_one_car_are_one_car_for_a_third() {
+    let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
+    let a = rig.add("Ann", [100.0, 200.0, 30.0], "");
+    let b = rig.add("Bob", [106.0, 200.0, 30.0], "");
+    let c = rig.add("Cid", [112.0, 200.0, 30.0], "");
+    rig.until("all joined", |r| [a, b, c].iter().all(|i| r.c(*i).phase == Phase::Ready));
+    let (ida, idb) = (rig.c(a).me(), rig.c(b).me());
+    rig.until("everyone has the others' peds", |r| [a, b, c].iter().all(|i| r.c(*i).remote_peds().len() == 2));
+    let car = {
+        let mut g = rig.g(a);
+        let car = g.make(EntityKind::Vehicle, CAR, [103.0, 200.0, 30.0], 0.0);
+        g.local_vehicle = Some(car);
+        car
+    };
+    rig.until("the car is networked", |r| r.c(a).entity_refs().iter().any(|(_, _, g)| *g == Some(car)));
+    let net = rig.c(a).entity_refs().iter().find(|(_, _, g)| *g == Some(car)).unwrap().0;
+    let copy_at = |r: &Rig, i: usize| r.c(i).entity_refs().iter().find(|(id, _, _)| *id == net).and_then(|e| e.2);
+    rig.until("Bob's game has the car", |r| copy_at(r, b).is_some());
+    let copy = copy_at(&rig, b).unwrap();
+    {
+        let mut g = rig.g(b);
+        g.local_vehicle = Some(copy);
+        g.local_seat = Some(0);
+    }
+    let seat_of = |r: &Rig, i: usize, who: u16| {
+        let peds = r.c(i).remote_peds();
+        let p = peds.iter().find(|(id, _)| *id == who)?.1;
+        r.g(i).entities[&p].vehicle
+    };
+    rig.until("Cid sees Ann driving and Bob beside her in one car", |r| {
+        let Some(cc) = copy_at(r, c) else { return false };
+        seat_of(r, c, ida) == Some((cc, -1)) && seat_of(r, c, idb) == Some((cc, 0))
+    });
+    for i in 0..40 {
+        let p = [103.0 + i as f32 * 0.5, 200.0, 30.0];
+        rig.g(a).walk(p, 0.0, [10.0, 0.0, 0.0]);
+        rig.g(b).local.pos = p;
+        rig.run_for(10);
+    }
+    rig.run_for(300);
+    for i in [a, b, c] {
+        assert_eq!(rig.c(i).entity_refs().len(), 1, "one networked car in game {i}: {:?}", rig.c(i).entity_refs());
+        assert_eq!(rig.g(i).of_kind(EntityKind::Vehicle).len(), 1, "one car in game {i}");
+    }
+}
+
 /// `stance_sync = 1` on both: Ann falls (ragdoll) and her copy at Bob's goes down and is not
 /// walked meanwhile; she gets up and it gets up where she is. She crouches and it crouches.
 /// With it off (the default) her falls are not sent.
@@ -1304,12 +1675,27 @@ fn coop_quick_chat_teleport_and_summon() {
     rig.clients[a].0.chat("/summon");
     rig.until("Bob is asked", |r| hud_has(r, b, "wants to bring you"));
     assert!(rig.g(b).teleports.is_empty(), "nothing happens without consent");
+    // Ann's place is 450 m off and not loaded in Bob's game yet: he is held there until it is.
+    rig.g(b).ground_missing = true;
     rig.clients[b].0.chat("/accept");
     let to = rig.g(b).teleports.last().unwrap().0;
     assert!(dist(to, [104.0, 300.0, 30.0]) < 0.1, "beside Ann: {to:?}");
+    rig.run_for(300);
+    assert!(rig.g(b).held, "held while the ground loads");
+    rig.g(b).ground_missing = false;
+    rig.until("let go once the ground is there", |r| !r.g(b).held);
     rig.until("Ann hears Bob accepted", |r| hud_has(r, a, "Bob accepted"));
     rig.clients[b].0.chat("/accept");
     assert_eq!(rig.g(b).teleports.len(), 1, "a summon is used once");
+    // Held for the ground and the session ends: let go, never left frozen in story mode.
+    rig.g(a).walk([900.0, 900.0, 30.0], 0.0, [0.0; 3]);
+    rig.run_for(300);
+    rig.g(b).ground_missing = true;
+    rig.clients[b].0.chat("/tp ann");
+    rig.run_for(100);
+    assert!(rig.g(b).held, "held after a long /tp");
+    rig.clients[b].0.disconnect("bye");
+    assert!(!rig.g(b).held, "let go on leaving");
 }
 
 /// `share_props`: a prop Ann has (a trainer's spawn) is found among the game's objects and
@@ -1355,4 +1741,290 @@ fn coop_story_status_and_skip_vote() {
     assert_eq!((rig.g(a).skips, rig.g(b).skips), (0, 0), "one of two is not more than half");
     rig.clients[b].0.chat("/skip");
     rig.until("both skip", |r| r.g(a).skips == 1 && r.g(b).skips == 1);
+}
+
+/// Loadout sync: the weapons Ann carries reach Bob's copy of her, none put in its hand; a new
+/// one is given once; a late joiner gets them with her; `share_loadout = 0` gives nothing. Ann
+/// putting her pistol away puts the copy's away too.
+#[test]
+fn loadouts_reach_copies_and_weapons_are_put_away() {
+    const PISTOL: u32 = 0x5875_B5DC;
+    const KNIFE: u32 = 0x6B99_2EEE;
+    const ROD: u32 = 0xCCCA_787D;
+    let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
+    let a = rig.add("Ann", [100.0, 200.0, 30.0], "");
+    {
+        let mut g = rig.g(a);
+        let me = g.player.unwrap();
+        g.entities.get_mut(&me).unwrap().carried = vec![KNIFE, PISTOL];
+    }
+    rig.until("Ann joined", |r| r.c(a).phase == Phase::Ready);
+    let ida = rig.c(a).me();
+    let b = rig.add("Bob", [110.0, 200.0, 30.0], "");
+    let copy_of_ann = |r: &Rig, i: usize| r.c(i).remote_peds().into_iter().find(|(id, _)| *id == ida).map(|p| p.1);
+    let carries = |r: &Rig, i: usize, want: &[u32]| {
+        copy_of_ann(r, i).is_some_and(|p| {
+            let g = r.g(i);
+            let mut have = g.entities.get(&p).map(|e| e.carried.clone()).unwrap_or_default();
+            have.sort_unstable();
+            let mut want = want.to_vec();
+            want.sort_unstable();
+            have == want
+        })
+    };
+    rig.until("Bob's copy of Ann carries her weapons", |r| carries(r, b, &[KNIFE, PISTOL]));
+    let ped = copy_of_ann(&rig, b).unwrap();
+    assert_eq!(rig.g(b).entities[&ped].weapon, 0, "none put in its hand");
+
+    // Ann draws her pistol, then puts it away: the copy follows both ways.
+    rig.g(a).local.weapon = PISTOL;
+    rig.until("the copy holds the pistol", |r| r.g(b).entities[&ped].weapon == PISTOL);
+    rig.g(a).local.weapon = 0;
+    rig.until("the copy puts it away", |r| r.g(b).entities[&ped].weapon == 0);
+
+    // Ann picks up a fishing rod: only it is given.
+    {
+        let mut g = rig.g(a);
+        let me = g.player.unwrap();
+        g.entities.get_mut(&me).unwrap().carried.push(ROD);
+    }
+    rig.until("the copy carries the rod too", |r| carries(r, b, &[KNIFE, PISTOL, ROD]));
+    assert_eq!(rig.g(b).entities[&ped].carried.len(), 3, "nothing given twice");
+
+    // A late joiner gets Ann's loadout with her.
+    let c = rig.add("Cat", [120.0, 200.0, 30.0], "");
+    rig.until("Cat's copy of Ann carries her weapons", |r| carries(r, c, &[KNIFE, PISTOL, ROD]));
+
+    // Dan has share_loadout = 0: his copy of Ann carries nothing.
+    let loadout = vimp_client::LoadoutConfig { enabled: false, ..Default::default() };
+    let d = rig.add_with(ClientConfig { name: "Dan".into(), loadout, ..Default::default() }, [130.0, 200.0, 30.0]);
+    rig.until("Dan sees Ann", |r| copy_of_ann(r, d).is_some());
+    rig.run_for(500);
+    assert!(carries(&rig, d, &[]));
+}
+
+/// The point key (B): held on foot, Ann points and Bob's copy of her too; let go, both stop.
+/// Not while chat is open (a typed B), another plugin's menu is open or she is in a vehicle.
+#[test]
+fn pointing_shows_on_copies() {
+    const B: u32 = 0x42;
+    let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
+    let a = rig.add("Ann", [100.0, 200.0, 30.0], "");
+    let b = rig.add("Bob", [110.0, 200.0, 30.0], "");
+    rig.until("both joined", |r| r.c(a).phase == Phase::Ready && r.c(b).phase == Phase::Ready);
+    let ida = rig.c(a).me();
+    rig.until("Bob has Ann's copy", |r| r.c(b).remote_peds().iter().any(|(id, _)| *id == ida));
+    let ped = rig.c(b).remote_peds().into_iter().find(|(id, _)| *id == ida).unwrap().1;
+    let me = rig.g(a).player.unwrap();
+    let ann_points = |r: &Rig| r.g(a).entities[&me].pointing.is_some();
+    let copy_points = |r: &Rig| r.g(b).entities[&ped].pointing.is_some();
+
+    // Ann's camera looks north-east: she and her copy point there (not where Bob's camera looks).
+    rig.g(a).camera_target = Some([800.0, 900.0, 40.0]);
+    rig.g(b).camera_target = Some([-500.0, 0.0, 0.0]);
+    rig.clients[a].0.key(B, true, false);
+    rig.until("Ann and her copy point where she looks", |r| {
+        r.g(a).entities[&me].pointing == Some([800.0, 900.0, 40.0]) && r.g(b).entities[&ped].pointing == Some([800.0, 900.0, 40.0])
+    });
+    rig.g(a).camera_target = Some([-800.0, 900.0, 40.0]);
+    rig.until("the arms follow her camera", |r| r.g(b).entities[&ped].pointing == Some([-800.0, 900.0, 40.0]));
+    rig.clients[a].0.key(B, false, false);
+    rig.until("both stop", |r| !ann_points(r) && !copy_points(r));
+
+    // Chat open: B is a letter.
+    rig.clients[a].0.key(0x54, true, false);
+    assert!(rig.c(a).ui.chat_open());
+    rig.clients[a].0.key(B, true, false);
+    rig.run_for(300);
+    assert!(!ann_points(&rig) && !copy_points(&rig), "typing a b does not point");
+    rig.clients[a].0.key(B, false, false);
+    rig.clients[a].0.key(0x1B, true, false);
+    assert!(!rig.c(a).ui.chat_open());
+
+    // Another plugin's menu open: nothing; closed while B is still held: she points.
+    rig.g(a).other_menu = true;
+    rig.clients[a].0.key(B, true, false);
+    rig.run_for(300);
+    assert!(!ann_points(&rig), "not under another menu");
+    rig.g(a).other_menu = false;
+    rig.until("points once the menu is closed", |r| ann_points(r) && copy_points(r));
+    rig.clients[a].0.key(B, false, false);
+    rig.until("both stop", |r| !ann_points(r) && !copy_points(r));
+
+    // In a vehicle: nothing.
+    let car = rig.g(a).make(EntityKind::Vehicle, CAR, [100.0, 202.0, 30.0], 0.0);
+    rig.g(a).local_vehicle = Some(car);
+    rig.clients[a].0.key(B, true, false);
+    rig.run_for(300);
+    assert!(!ann_points(&rig) && !copy_points(&rig), "not in a vehicle");
+    let points = rig.g(a).entities[&me].points;
+    assert_eq!(points, 2, "told to point twice in all");
+}
+
+/// Soak (after ReVIved-MP's B106 bot soak): eight players walking, driving and shooting for
+/// `VIMP_SOAK_S` seconds (30 by default); every few seconds one vanishes without a goodbye and
+/// joins again. At the end everyone is in, sees everyone else once, and the server is still
+/// answering. Slow, so not part of the normal run: `cargo test -p vimp-client --test loopback
+/// soak -- --ignored`.
+#[test]
+#[ignore]
+fn soak_eight_players_coming_and_going() {
+    use vimp_proto::flags;
+    let secs: u64 = std::env::var("VIMP_SOAK_S").ok().and_then(|s| s.parse().ok()).unwrap_or(30);
+    let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
+    let names: Vec<String> = (0..8).map(|i| format!("Bot{i}")).collect();
+    for (i, n) in names.iter().enumerate() {
+        rig.add(n, [100.0 + i as f32 * 5.0, 200.0, 30.0], "");
+    }
+    rig.until("all in", |r| r.clients.iter().all(|c| c.0.phase == Phase::Ready));
+    let t0 = Instant::now();
+    let mut round = 0u64;
+    let mut rejoins = 0;
+    while t0.elapsed() < Duration::from_secs(secs) {
+        let t = t0.elapsed().as_secs_f32();
+        for (i, (_, g)) in rig.clients.iter().enumerate() {
+            let mut g = g.borrow_mut();
+            let a = t * 0.3 + i as f32;
+            let pos = [100.0 + 30.0 * a.cos(), 200.0 + 30.0 * a.sin(), 30.0];
+            g.walk(pos, a, [-9.0 * a.sin(), 9.0 * a.cos(), 0.0]);
+            if i % 3 == 0 {
+                g.local.weapon = 0x1B06_D571;
+                g.local.aim = [100.0, 200.0, 30.4];
+                g.local.flags |= flags::AIMING;
+                if (t * 4.0) as u64 % 3 == 0 {
+                    g.local.flags |= flags::SHOOTING;
+                } else {
+                    g.local.flags &= !flags::SHOOTING;
+                }
+            }
+        }
+        rig.run_for(50);
+        if t0.elapsed() > Duration::from_secs(3 * (round + 1)) {
+            round += 1;
+            // One vanishes (no goodbye) and comes back under its name 2 s later.
+            let i = (round as usize * 3) % rig.clients.len();
+            let gone = rig.clients.remove(i);
+            let name = gone.0.cfg.name.clone();
+            rig.run_for(2000);
+            drop(gone);
+            rig.add(&name, [100.0, 200.0, 30.0], "");
+            rejoins += 1;
+        }
+    }
+    rig.until("all in again", |r| r.clients.iter().all(|c| c.0.phase == Phase::Ready));
+    rig.until("everyone sees the seven others once", |r| {
+        r.clients.iter().all(|c| {
+            let w = c.0.world.borrow();
+            let mut seen: Vec<String> = w.players.values().map(|p| p.name.clone()).collect();
+            seen.sort();
+            seen.dedup();
+            w.players.len() == 8 && seen.len() == 8
+        })
+    });
+    assert!(rejoins >= 1);
+    println!("soak: {secs} s, {rejoins} rejoins, all eight in");
+}
+
+/// Bob goes for the driver's seat of Ann's car while her copy sits in it: he is sent to a free
+/// seat instead of pulling her copy out (their A111 jack guard). A seat with nobody in it, or an
+/// NPC, is left alone.
+#[test]
+fn getting_into_a_players_seat_takes_a_free_one() {
+    let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
+    let a = rig.add("Ann", [100.0, 200.0, 30.0], "");
+    let b = rig.add("Bob", [106.0, 200.0, 30.0], "");
+    rig.until("both joined", |r| [a, b].iter().all(|i| r.c(*i).phase == Phase::Ready));
+    let ida = rig.c(a).me();
+    rig.until("each has the other's ped", |r| [a, b].iter().all(|i| r.c(*i).remote_peds().len() == 1));
+    let car = {
+        let mut g = rig.g(a);
+        let car = g.make(EntityKind::Vehicle, CAR, [103.0, 200.0, 30.0], 0.0);
+        g.local_vehicle = Some(car);
+        car
+    };
+    rig.until("the car is networked", |r| r.c(a).entity_refs().iter().any(|(_, _, g)| *g == Some(car)));
+    let net = rig.c(a).entity_refs().iter().find(|(_, _, g)| *g == Some(car)).unwrap().0;
+    let copy = |r: &Rig| r.c(b).entity_refs().iter().find(|(id, _, _)| *id == net).and_then(|e| e.2);
+    let ann_at_bobs = |r: &Rig| r.c(b).remote_peds().iter().find(|(id, _)| *id == ida).map(|p| p.1);
+    rig.until("Bob sees Ann at the wheel", |r| {
+        let (Some(cc), Some(p)) = (copy(r), ann_at_bobs(r)) else { return false };
+        r.g(b).entities[&p].vehicle == Some((cc, -1))
+    });
+    let cc = copy(&rig).unwrap();
+    rig.g(b).board_tasks = true;
+    rig.g(b).local_entering = Some((cc, -1));
+    rig.run_for(400);
+    let me = rig.g(b).player.unwrap();
+    assert_eq!(rig.g(b).local_entering, None, "the getting-in was stopped");
+    assert!(rig.g(b).boardings.contains(&(me, Some((cc, 0)))), "sent to the free seat: {:?}", rig.g(b).boardings);
+    // A free seat: left alone.
+    rig.g(b).boardings.clear();
+    rig.g(b).local_entering = Some((cc, 1));
+    rig.run_for(400);
+    assert_eq!(rig.g(b).local_entering, Some((cc, 1)));
+    assert!(rig.g(b).boardings.iter().all(|(p, _)| *p != me), "{:?}", rig.g(b).boardings);
+}
+
+/// Ann fires: the pedestrians of Bob's own game near her copy are sent running from it, once a
+/// second at most (their A116 NPC scare); one far off and one in a car are left alone.
+#[test]
+fn another_players_gunfire_sends_pedestrians_running() {
+    let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
+    let a = rig.add("Ann", [100.0, 200.0, 30.0], "");
+    let b = rig.add("Bob", [110.0, 200.0, 30.0], "");
+    rig.until("both joined", |r| [a, b].iter().all(|i| r.c(*i).phase == Phase::Ready));
+    let ida = rig.c(a).me();
+    let copy = |r: &Rig| r.c(b).remote_peds().iter().find(|(id, _)| *id == ida).map(|p| p.1);
+    rig.until("Bob has Ann's copy", |r| copy(r).is_some());
+    let (near, far, driver) = {
+        let mut g = rig.g(b);
+        let near = g.make_ambient(EntityKind::Ped, 0x1234, [95.0, 205.0, 30.0]);
+        let far = g.make_ambient(EntityKind::Ped, 0x1234, [180.0, 200.0, 30.0]);
+        let car = g.make_ambient(EntityKind::Vehicle, CAR, [98.0, 195.0, 30.0]);
+        let driver = g.make_ambient(EntityKind::Ped, 0x1234, [98.0, 195.0, 30.0]);
+        g.entities.get_mut(&driver).unwrap().vehicle = Some((car, -1));
+        (near, far, driver)
+    };
+    {
+        let mut g = rig.g(a);
+        g.local.weapon = 0x1B06_D571;
+        g.local.flags |= vimp_proto::flags::AIMING;
+        g.local.aim = [100.0, 260.0, 30.5];
+        g.local.flags |= vimp_proto::flags::SHOOTING;
+    }
+    rig.run_for(300);
+    rig.g(a).local.flags &= !vimp_proto::flags::SHOOTING;
+    rig.until("the shots arrived", |r| copy(r).is_some_and(|p| !r.g(b).entities[&p].shots.is_empty()));
+    rig.run_for(100);
+    let c = copy(&rig).unwrap();
+    let scared = rig.g(b).scared.clone();
+    assert!(scared.contains(&(c, near)), "the one near runs from Ann's copy: {scared:?}");
+    assert!(!scared.iter().any(|(_, p)| *p == far || *p == driver), "{scared:?}");
+    assert_eq!(scared.len(), 1, "once for a burst, not a shot: {scared:?}");
+}
+
+/// Ann's shared pedestrian is knocked down: Bob's copy goes down too and is not walked meanwhile;
+/// it gets up when the original does (their A112 "down", "shot down stays down").
+#[test]
+fn a_knocked_down_npc_is_down_on_every_screen() {
+    const PED: u64 = 0x1112;
+    let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
+    let a = rig.add_sharing("Ann", [100.0, 200.0, 30.0]);
+    rig.until("Ann joined", |r| r.c(a).phase == Phase::Ready);
+    let b = rig.add_sharing("Bob", [150.0, 200.0, 30.0]);
+    rig.until("Bob joined", |r| r.c(b).phase == Phase::Ready);
+    let ped = rig.g(a).make_ambient(EntityKind::Ped, PED, [140.0, 200.0, 30.0]);
+    let clone = |r: &Rig| r.g(b).entities.iter().find(|(_, e)| e.model == PED && !e.ambient).map(|(k, _)| *k);
+    rig.until("Bob has the copy", |r| clone(r).is_some());
+    let c = clone(&rig).unwrap();
+    assert!(!rig.g(b).entities[&c].down);
+    rig.g(a).entities.get_mut(&ped).unwrap().down = true;
+    rig.until("the copy goes down", |r| r.g(b).entities[&c].down);
+    let lying = rig.g(b).entities[&c].pos;
+    rig.g(a).entities.get_mut(&ped).unwrap().pos = [141.0, 200.0, 30.0];
+    rig.run_for(300);
+    assert_eq!(rig.g(b).entities[&c].pos, lying, "not walked while down");
+    assert_eq!(rig.g(b).entities[&c].downs, 1, "knocked down once");
+    rig.g(a).entities.get_mut(&ped).unwrap().down = false;
+    rig.until("up again with the original", |r| !r.g(b).entities[&c].down);
 }

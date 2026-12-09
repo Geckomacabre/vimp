@@ -3,12 +3,13 @@
 
 pub mod acl;
 pub mod config;
+pub mod master;
 pub mod scripted;
 pub mod server;
 pub mod world;
 pub mod worldsync;
 
-pub use config::Boot;
+pub use config::{Boot, Listing};
 pub use scripted::ResourceScripts;
 pub use server::{NoScripts, Scripts, Server, ServerConfig, Shared, Verdict};
 pub use world::{Phase, Target, World};
@@ -28,6 +29,16 @@ pub fn boot(b: &Boot, extra_roots: &[std::path::PathBuf]) -> std::io::Result<Ser
     }
     for w in &b.warnings {
         server.world.borrow_mut().print(format!("server.cfg: {w}"));
+    }
+    match b.master.active() {
+        Some(url) => server.list_on(&url, b.master.key.clone()),
+        None if !b.master.key.is_empty() && b.master.listed != Some(false) => {
+            server.world.borrow_mut().print(format!("server.cfg: sv_master: not an https address: {:?} (quote it: // starts a comment)", b.master.master));
+        }
+        None if b.master.listed == Some(true) => {
+            server.world.borrow_mut().print("server.cfg: sv_listed 1 needs a listing key: sv_licenseKey \"...\" (see the README's \"Host a public server\")".to_string());
+        }
+        None => {}
     }
     scripted::set_convar(&server.world, "sv_maxclients", &b.cfg.max_clients.to_string(), true, false);
     scripted::set_convar(&server.world, "sv_hostname", &b.cfg.hostname, true, false);

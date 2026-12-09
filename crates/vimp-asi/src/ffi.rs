@@ -160,3 +160,23 @@ pub fn wait(ms: u32) {
         unsafe { (a.script_wait)(ms) };
     }
 }
+
+/// VI Menu's `vimenu_menu_open() -> int` (non-zero while its menu is open), if VI Menu is loaded
+/// and exports it: the point key does nothing while it is open.
+pub fn vimenu_menu_open() -> Option<unsafe extern "C" fn() -> i32> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
+    }
+    let name: Vec<u16> = "vimenu.asi".encode_utf16().chain(Some(0)).collect();
+    // SAFETY: a NUL-terminated module name; no reference count is taken.
+    let m = unsafe { GetModuleHandleW(name.as_ptr()) };
+    if m.is_null() {
+        return None;
+    }
+    // SAFETY: a loaded module and a NUL-terminated export name.
+    let f = unsafe { GetProcAddress(m, c"vimenu_menu_open".as_ptr()) };
+    // SAFETY: the export's documented signature.
+    (!f.is_null()).then(|| unsafe { std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> i32>(f) })
+}

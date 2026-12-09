@@ -78,10 +78,24 @@ pub trait Game {
     }
     /// Makes a remote ped jump.
     fn ped_jump(&mut self, _ped: GameRef) {}
+    /// Makes a remote ped climb or vault what is in front of it.
+    fn ped_climb(&mut self, _ped: GameRef) {}
     /// Knocks a remote ped down (its player fell: ragdoll) or lets it get up again.
     fn ped_down(&mut self, _ped: GameRef, _down: bool) {}
     /// Makes a remote ped crouch, or stand again.
     fn ped_crouch(&mut self, _ped: GameRef, _on: bool) {}
+    /// A ped (the local player's or a copy) points at `at` (world coordinates; said every frame
+    /// while it points: the arm follows), or stops (`None`).
+    fn ped_point(&mut self, _ped: GameRef, _at: Option<[f32; 3]>) {}
+    /// Where the local player points: far along the gameplay camera's view. None: unknown.
+    fn point_target(&mut self) -> Option<[f32; 3]> {
+        None
+    }
+    /// A menu that is not vimp's is open (another plugin's, the game's pause menu): the point key
+    /// does nothing meanwhile.
+    fn other_menu_open(&mut self) -> bool {
+        false
+    }
     /// Turns a standing remote ped to `heading` (radians).
     fn ped_face(&mut self, _ped: GameRef, _heading: f32) {}
     /// Teleports a remote ped (tasks mode's snap): position and heading, no velocity.
@@ -148,8 +162,17 @@ pub trait Game {
     fn clear_damage(&mut self, _victim: GameRef) {}
     /// Applies damage someone did to an entity we own (our ped or an owned entity).
     fn apply_damage(&mut self, _entity: GameRef, _kind: EntityKind, _amount: i32, _attacker: GameRef, _weapon: u32) {}
-    /// Puts a weapon (32-bit hash; 0 unarmed) in a replica ped's hand.
+    /// Puts a weapon (32-bit hash; 0 unarmed: the weapon is put away) in a replica ped's hand.
     fn ped_weapon(&mut self, _ped: GameRef, _weapon: u32) {}
+    /// The weapons a ped carries (32-bit hashes, unarmed left out). None: not readable now.
+    fn carried_weapons(&mut self, _ped: GameRef) -> Option<Vec<u32>> {
+        None
+    }
+    /// Gives a copy these weapons to carry, none put in its hand (the one its player holds stays
+    /// there). Asynchronous: what was started.
+    fn stow_weapons(&mut self, _ped: GameRef, _weapons: &[u32]) -> crate::loadout::Stowed {
+        crate::loadout::Stowed::default()
+    }
     /// Replays a remote player's shot from its replica (a visual bullet: no damage).
     fn fire_shot(&mut self, _shooter: GameRef, _from: [f32; 3], _to: [f32; 3], _weapon: u32) {}
     /// A replica ped aims at a point (or stops, `None`).
@@ -227,6 +250,23 @@ pub trait Game {
     fn free_seat(&mut self, _vehicle: GameRef) -> Option<i8> {
         None
     }
+    /// The vehicle a ped is getting into and the seat it is going for (-1 the driver's), while it
+    /// gets in.
+    fn entering(&mut self, _ped: GameRef) -> Option<(GameRef, i8)> {
+        None
+    }
+    /// Who sits in a seat of a vehicle (-1 the driver's).
+    fn seat_occupant(&mut self, vehicle: GameRef, seat: i8) -> Option<GameRef> {
+        if seat == -1 { self.vehicle_driver(vehicle) } else { None }
+    }
+    /// The ped stops what it is doing (getting in, here).
+    fn stop_tasks(&mut self, _ped: GameRef) {}
+    /// Another player's copy `from` fired at `at`: this game's own pedestrians on foot within
+    /// `radius` m run from it, as they would from the local player's gunfire (a scripted shot
+    /// raises nothing for the game's people). How many were told.
+    fn scare_peds(&mut self, _from: GameRef, _at: [f32; 3], _radius: f32) -> usize {
+        0
+    }
     // ---- time and weather (`world_sync = 1`). The defaults know nothing and do nothing.
 
     /// The game clock: hours, minutes, seconds.
@@ -266,6 +306,31 @@ pub trait Game {
     }
     /// Clears the local player's wanted level.
     fn clear_wanted(&mut self) {}
+
+    // ---- police across players (`crate::police`). The defaults know nothing and do nothing.
+
+    /// A ped's gun, combat target, whether it is police, and its rounds (None: not readable).
+    fn ped_combat(&mut self, _ped: GameRef) -> Option<crate::police::PedCombat> {
+        None
+    }
+    /// Sends `ped` to fight `target` (the game's combat task).
+    fn task_combat(&mut self, _ped: GameRef, _target: GameRef) {}
+    /// The game's maximum wanted level, and setting it.
+    fn max_wanted(&mut self) -> Option<u8> {
+        None
+    }
+    fn set_max_wanted(&mut self, _level: u8) {}
+    /// The outfit asset the game dressed an NPC from (a 12-byte reference), if readable.
+    fn npc_outfit(&mut self, _ped: GameRef) -> Option<[u32; 3]> {
+        None
+    }
+    /// Dresses an NPC copy from its original's outfit asset (asynchronous).
+    fn dress_npc(&mut self, _ped: GameRef, _outfit: [u32; 3]) {}
+    /// A bullet from `shooter` that hurts what it hits by `damage` (0: as [`Game::fire_shot`]).
+    fn fire_bullet(&mut self, shooter: GameRef, from: [f32; 3], to: [f32; 3], weapon: u32, damage: i32) {
+        let _ = damage;
+        self.fire_shot(shooter, from, to, weapon);
+    }
     /// Puts a map blip on an entity (another player's copy); the blip, if made.
     fn blip_entity(&mut self, _entity: GameRef) -> Option<GameRef> {
         None
@@ -294,6 +359,12 @@ pub trait Game {
 
     /// Moves the local player (radians; a NaN heading keeps the current one).
     fn teleport_local(&mut self, pos: [f32; 3], heading: f32);
+    /// The world's collision is loaded around the local player (after a long teleport).
+    fn ground_loaded(&mut self) -> bool {
+        true
+    }
+    /// Holds the local player where it is (a long teleport waiting for the ground), or lets go.
+    fn hold_local(&mut self, _on: bool) {}
     /// The side panel (overlay text format) or none.
     fn show_menu(&mut self, text: Option<&str>);
     /// The small bottom-right panel or none.

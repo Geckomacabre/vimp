@@ -259,9 +259,17 @@ pub struct Dresser {
     pub off: bool,
     told_left: bool,
     told_unchecked: bool,
+    /// When each ped was last given a look (an apply replaces everything the ped wore, so what is
+    /// put on over it afterwards, such as a carried bag, must go on again).
+    pub dressed_at: std::collections::HashMap<GameRef, Instant>,
 }
 
 impl Dresser {
+    /// Whether this ped has a dressing running or waiting (its check included).
+    pub fn working_on(&self, ped: GameRef) -> bool {
+        self.job.as_ref().is_some_and(|j| j.ped == ped) || self.queue.iter().any(|q| q.ped == ped)
+    }
+
     pub fn push(&mut self, ped: GameRef, items: &[u64]) {
         if self.off {
             return;
@@ -388,6 +396,7 @@ impl Dresser {
                     Step::ApplyWait { task, pin, since }
                 } else {
                     g.unpin(pin);
+                    self.dressed_at.insert(ped, Instant::now());
                     let (items, wanted, pass, missing) = (job.items.clone(), job.wanted.clone(), job.pass, job.missing);
                     self.finish(g, job);
                     if !self.queue.iter().any(|q| q.ped == ped) {

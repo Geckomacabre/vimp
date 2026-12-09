@@ -32,10 +32,13 @@ What was **seen in a real two-player game** is kept apart from what is only writ
 | ✅ | Collision with another player's parked bike | Seen working |
 | ✅ | Clothes on other players | Seen working: a copy wears its player's outfit (each item read back and put on again until it's on) |
 | ✅ | Weapons in other players' hands | Seen working |
+| 🔧 | Putting a weapon away | The copy kept the gun in its hand; it now hides it when its player holsters (not yet seen) |
+| 🔧 | Others' copies carry every weapon their player carries (`share_loadout = 1`) | Only the first of four was given; now given one at a time (not yet seen) |
 | 🐞 | The fishing rod, binoculars and the flashlight in other players' hands | Given to the copy, but don't show in its hands (seen 2026-12-08) |
 | 🔧 | Jumping | Each jump is sent and the copy is told to jump; not yet seen on screen |
-| 🔧 | Running copies | Stopped for a moment and ran on; a copy now keeps its gait through short changes (next release) |
-| 🐞 | Backpacks and satchels on other players | Only the strap shows, and a dropped bag leaves the copy too (seen 2026-12-08) |
+| 🔧 | Running copies | Stopped for a moment and ran on; a copy now keeps its gait through short changes |
+| 🔧 | Backpacks and satchels on other players | Only the strap showed; the whole bag is now synced (`bag_sync = 1`, from [ReVIved-MP](https://github.com/DerpyLeader/ReVIved-MP)), not yet seen |
+| 📝 | Point: hold B on foot and your character points (as FiveM's B); the others see it | New (`point_key = B`), not yet seen |
 | ❌ | Fishing | Casting and reeling aren't synced yet |
 | 🔧 | Standing on another player's moving boat | Knocked you over; fix in release w, the boat can still jerk |
 | 🔧 | Another player's car showing twice | Fix in release y (your game uses the car it already has), not yet seen |
@@ -47,13 +50,18 @@ What was **seen in a real two-player game** is kept apart from what is only writ
 | ❌ | Story co-op: the host's mission, stage and objective marker shown to the others, a cutscene skip vote (more than half skips it in every game) | The sync, the objective blip and the vote are in the code, **off by default** (`story_coop = 1`), but this build has no way yet to read the active mission, the objective or a playing cutscene, or to skip one: they need new larp support. Damage to mission enemies is not shared (the guest's game has no mission enemies) |
 | 🧪 | Falls and crouch: a copy falls when its player falls, gets up when they do, crouches with them | New, **off by default** (`stance_sync = 1` on both PCs); crouch is read with a native not yet seen working; no prone |
 | 🧪 | Shared NPCs and traffic | Didn't work; reworked in release y, **off by default** (`shared_population = 1` on both PCs) |
+| 📝 | Shared NPCs look as in the host's game: each is dressed from the outfit the host's game dressed it from | New (protocol 14, `npc_outfits = 1`), not yet seen; from [ReVIved-MP](https://github.com/DerpyLeader/ReVIved-MP) |
+| 📝 | Police with shared NPCs: the host's police chase a wanted friend too, officers' shots show in both games, a friend standing near a wanted host gets no stars | New (protocol 13+, `police_sync = 1` with `shared_population`), not yet seen; from [ReVIved-MP](https://github.com/DerpyLeader/ReVIved-MP) |
 | 📝 | Damage and deaths beyond explosions, aiming poses | In the code, not yet confirmed |
 | 📝 | Time and weather following the host | In the code, not yet confirmed |
-| 🐞 | Damage from cars | Doesn't show on the others' copies (seen 2026-12-08) |
+| 🔧 | Damage from cars | Didn't show on the others' copies (seen 2026-12-08); running a friend over or ramming them now counts as your hit, not yet seen |
+| 🔧 | Destroying another player's car | Others' cars were invincible on your screen; with friendly fire on (default) your hits now go to the owner and the car can be wrecked (not yet seen) |
 | 📝 | Car lock, doors, windows, tyres, health, looks and switches | In the code, not yet confirmed |
 | 📝 | Entering and leaving cars with the game's animations | In the code, not yet confirmed |
 | 📝 | Riding as a passenger: others' copies sit in the seat they sit in; F7 > Co-op > "Get in a friend's car" (`/board`) puts you in a free seat of the nearest friend's car | In the code, not yet confirmed |
-| ❌ | Car colour indices, mods, plate text, livery, indicators | No way found yet on this build |
+| 🧪 | Car paint, parts and styling: a GTA VI car's look is its list of fitted items (130-160), copied whole | **Off by default** (`car_fitted = 1`): reading the list froze the game 0.5-1 s every 3 s while driving; found by [ReVIved-MP](https://github.com/DerpyLeader/ReVIved-MP) |
+| 📝 | Bug reports: F9 saves what your game knows about every player and the nearest NPCs and cars to `home\logs`; `tools\send-logs.ps1` zips your logs with addresses, codes, passwords and paths taken out | New, not yet used in a session |
+| ❌ | Plate text, indicators | No way found yet on this build |
 | ❌ | Custom streamed assets; HTML NUI | Not possible yet (see NUI-lite) |
 | 📝 | Streamer mode (`streamer_mode = 1`): IP addresses, address codes and room codes hidden in chat and menus | Used on a live stream; not every screen checked |
 
@@ -65,10 +73,15 @@ What was **seen in a real two-player game** is kept apart from what is only writ
 2. Set your name and game folder in the launcher's settings.
 3. **Host**, or pick a server and **Connect**. LAN servers show up by themselves.
 
+Online play starts from the launcher only, as on FiveM: Connect and Host a server hand the game a
+one-time session (it expires after 10 minutes and is deleted once read). Started any other way,
+or with **Story mode**, the game stays offline.
+
 | Key | In game |
 |---|---|
-| **F7** | vimp menu |
-| **T** | Chat (`/command` runs a command) |
+| **F7** | The online menu (only while online): Players, Co-op, Disconnect (or Stop hosting) |
+| **T** | Chat (`/command` runs a command; only while online) |
+| `/menu`, `/disconnect` | Open the online menu; leave the server (or stop hosting) and go back to story mode |
 | `/board` | Get in a free seat of the nearest friend's car (within 15 m) |
 | `/tp [name]`, `/summon [name]` | Teleport next to a player, or ask them to come to you (nearest when no name) |
 | `/accept`, `/deny` | Answer a summon (30 s) |
@@ -77,9 +90,23 @@ What was **seen in a real two-player game** is kept apart from what is only writ
 | `/q 1`..`/q 8` | Quick chat: Follow me, Wait here, Get in, Need help!, On my way, Go go go, Nice!, Thanks |
 | **F5** | VI Menu |
 
-> 🌍 **Over the internet:** forward the host's UDP port **30120**, or have both sides use a rendezvous service, which punches through most home routers. The host's menu shows an address code (e.g. `7ZQ3M-0FV8K`) you can type instead of `ip:port`.
+> 🌍 **Over the internet:** forward the host's UDP port **30120**, or have both sides use a rendezvous service, which punches through most home routers. Others connect to your public `ip:port` (or its address code, e.g. `7ZQ3M-0FV8K`). Nothing in the game shows an address or code; a listed server's join link is on its page in the launcher (**Copy link**) and in the log.
 
 Both players need the same protocol. The launcher shows it and updates everything by itself.
+
+### 📡 Host a public server
+
+Public servers are on the launcher's **Internet** tab, as on FiveM:
+
+1. Get a listing key: open the master list's page (`https://vimp-master.<...>.workers.dev`) and
+   press **Get a listing key**, or `curl -X POST <master>/keys`. Keep it secret.
+2. Put it in `server.cfg`: `sv_licenseKey "vimp_..."` (a game that hosts: the launcher's
+   **Settings > Your server > Listing key** with **Internet list** on).
+3. Open **UDP 30120** on your router (port forwarding) to the PC that hosts.
+
+The server logs its join link (`https://<master>/join/<id>` and `vimp://join/<id>`; the
+launcher's page of a listed server has **Copy link**); anyone can open it to join. `sv_listed 0` keeps a keyed server off the list. Listing makes the server's IP
+public, as on FiveM; the launcher's streamer mode still hides it on screen.
 
 ## 🛠️ Building
 
@@ -133,8 +160,11 @@ In game, with one PC:
 - larp's log has vimp's lines (`vimp:` and `vimp server:`), with sync numbers every 15 s
   (`vimp: net:`, `vimp: tick:`).
 
-Two larp instances on one PC also work: start one with `VIMP_HOST=1`, the other with
-`VIMP_JOIN=127.0.0.1:30120` and another `VIMP_NAME`.
+Two larp instances on one PC also work: host from the launcher, then start a second launcher
+with another name (or `vimp-ghost`) and connect to `127.0.0.1:30120`. Tests and tools start a
+session without the launcher the same way it does: write a session file
+(`vimp_proto::session::encode`) and set `VIMP_SESSION` (its token) and `VIMP_SESSION_FILE`
+(its path); `vimp-ghost --session FILE --token TOKEN` reads one too.
 
 </details>
 
@@ -203,12 +233,49 @@ Two larp instances on one PC also work: start one with `VIMP_HOST=1`, the other 
 `vimp-launcher.exe` sits in the pack folder beside `play.bat`. It keeps its settings,
 favourites and recent servers in `vimp-launcher.ini`; passwords are not saved.
 
-- **Servers:** LAN (found by a status broadcast on UDP 30120-30123), favourites, recent, direct
-  connect (`ip:port`, an address code or a room code) and, with a rendezvous service, a public
-  list. Each shows name, players, ping, lock and protocol; another protocol can't be joined.
-- **Connect / Host** checks the pack, then starts `play.ps1` with the launcher's settings.
+- **Home:** over a darkened GTA VI scene: Play (the server list), the last server joined, Favourites,
+  History and Direct connect, the top servers (a big card and a strip to pick one), a featured
+  server, Host a server, Story mode (the game without joining or hosting), Saves, Settings and a
+  news column (the newest release's notes).
+- **Servers:** a dense list (name, description, tags, players) with Favourites and History tabs,
+  featured servers beside it, a search box (type `>` and an address or code, then Enter, to
+  connect) and a Filter menu: hide empty, full or locked servers, same protocol only, all /
+  internet / LAN, and the tags with how many servers have each (click to filter); a sort by
+  players, ping or name. Servers come from the master list (read once a minute; each server is
+  then asked for its status by the launcher itself, so a listed server that does not answer
+  shows as not answering), optionally a rendezvous service's public list, the LAN (a status
+  broadcast on UDP 30120-30123), favourites, history and direct connect (`ip:port`, an address
+  code, a room code or a join link). Names keep their `^0`-`^9` colours. A server's page
+  has Connect, its join code, its details, resources and players. Another protocol can't be
+  joined.
+- **Streamer mode** (Settings): no IP address, address code or room code is shown anywhere in the
+  launcher ("hidden" instead, typed addresses masked).
+- **Connect / Host** checks the pack, then starts `play.ps1` with the launcher's settings and a
+  one-time session (`%TEMP%imp-sessions`, passed as `VIMP_SESSION` and `VIMP_SESSION_FILE`:
+  a random token, an expiry and the server to join or the server to host). The game reads it
+  once and deletes it; without one it stays in story mode. **Story mode** starts the game with
+  no session. A connecting screen follows the steps (server, pack, game start, join) and can be
+  cancelled while the server is asked.
+- **Join links:** `vimp://join/<id>` opens the launcher and connects (the scheme is registered
+  for the current user at the first start); a pasted `https://<master>/join/<id>` works in the
+  search box (`>`) and Direct connect. A listed server's page has **Copy link**.
+- **Master list** (Settings): `master_url` in `vimp-launcher.ini`, empty for vimp's.
+- **Rendezvous service:** the launcher's own setting, or else the pack's `vimp.ini`
+  `rendezvous`. With **Settings > Internet list** on, its public list is read too; with **when I
+  host, put my server on the internet list** on, your hosted game is listed (master list with a
+  listing key, rendezvous list with a service).
+- **Settings > Your server:** the name, description, tags, game mode, icon, banner and most
+  players the browser shows when you host, a password, **Internet list** (listed or unlisted)
+  and the master list's listing key, with a preview row. They reach the game in the host session
+  and override vimp.ini's `server_*` keys and the listen server's server.cfg.
 - **Status query:** Quake/FiveM style `getinfo` on the server's port, answered with hostname,
-  players, protocol and whether a password is needed.
+  players, protocol and whether a password is needed. The launcher pads its question to 1200
+  bytes; newer servers then add the browser's details (`desc`, `tags`, `gametype`, `icon`,
+  `banner`, `players`, `mods`) as far as they fit. An answer is never larger than its question,
+  so older launchers (240 bytes) get the short answer and older servers still answer.
+- `vimp-launcher.exe --demo` shows invented servers (no pack needed; nothing is started, asked
+  or saved); `--shot <file.png>` draws the demo off-screen, saves it and closes (`--page`,
+  `--select`, `--filter`, `--streamer`, `--connect <step>` pick what is shown).
 
 #### Pack updates
 
@@ -237,19 +304,24 @@ The launcher updates the pack from this repository's latest release, at start an
 <details>
 <summary><b>📄 vimp.ini reference</b></summary>
 
-Every key can also be set by an environment variable `VIMP_<KEY>` (`VIMP_NAME`, `VIMP_HOST`,
-`VIMP_JOIN`...), which wins over the file; `VIMP_INI` points at another file.
+Every key can also be set by an environment variable `VIMP_<KEY>` (`VIMP_NAME`, `VIMP_PORT`...),
+which wins over the file; `VIMP_INI` points at another file. Joining and hosting are not keys:
+they come only from the launcher's session. An old `join` or `host` (or `VIMP_JOIN`,
+`VIMP_HOST`) is ignored, with a line in the log saying to use the launcher.
 
 | Key | Default | What |
 |---|---|---|
 | `name` | player | Your name |
 | `password` | | The password of the server you join |
-| `port` | 30120 | The UDP port you host on |
-| `join` | | Join this on load (`ip:port`, address code or room code) |
-| `host` | 0 | Host on load |
+| `port` | 30120 | The UDP port you host on (when the launcher's session has none) |
 | `rendezvous` | | `host:port` of a rendezvous service (room codes, hole punching) |
-| `public` | 0 | When hosting, list your server on the rendezvous service |
-| `menu_key`, `chat_key` | F7, T | |
+| `license_key` | | When hosting: your master list listing key, used when the launcher has none (empty: the listen server.cfg's `sv_licenseKey`) |
+| `master` | | Another master list (https; empty: vimp's) |
+| `server_name`, `server_description`, `server_tags`, `server_gametype` | | When hosting: what the server browser shows when the launcher's Your server leaves it empty (empty: the listen server's server.cfg's) |
+| `server_icon`, `server_banner` | | When hosting: https addresses of PNG images for the browser |
+| `server_max_players` | 0 | When hosting: most players (0: server.cfg's `sv_maxclients`) |
+| `menu_key`, `chat_key` | F7, T | The online menu and chat (only while online) |
+| `point_key` | B | Hold on foot to point (not while a menu or chat is open, or in a vehicle); others see it. Empty: off |
 | `server_cfg` | `vimp-server\server.cfg` | The listen server's config |
 | `natives`, `natives_json` | the Script Hook VI folder's `native-names.txt` | Native names (and optional signatures) for scripts |
 | `interp_delay_ms`, `send_rate` | 100, 20 | How far in the past others are shown (ms); updates you send a second |
@@ -268,6 +340,7 @@ Every key can also be set by an environment variable `VIMP_<KEY>` (`VIMP_NAME`, 
 | `population_cleanup` | 1 | Remove your own ambient peds and cars in the shared area while showing someone else's |
 | `cull_range` | 400 | Others' entities further than this (m) aren't made in your game (0: all) |
 | `appearance`, `appearance_interval_ms` | 1, 1000 | Sync clothes and hair; how often yours are read |
+| `share_loadout` | 1 | Others' copies carry every weapon their player carries, not only the one in hand |
 | `world_sync` | 1 | Follow the server's time and weather |
 | `compass`, `friend_blips` | 1, 0 | Show the others' distance, direction and wanted stars; put a map blip on them (testing) |
 | `shared_wanted` | 0 | Lose the police when a friend does (testing) |
@@ -286,7 +359,14 @@ FiveM's console syntax. vimp understands:
 - Time and weather: `sv_worldSync host|server|off` (host), `sv_weather <type>`,
   `sv_time <h>[:<m>]`, `sv_freezeTime 0|1`, `sv_clockMsPerMinute <ms>` (2000),
   `sv_weatherTransition <s>` (15)
+- The master list: `sv_licenseKey "<key>"` (listed while set), `sv_listed 0|1`, `sv_master
+  "<https address>"` (empty: vimp's), `sets locale "en-US"`; see [master/README.md](master/README.md)
 - `sv_rendezvous <host:port>`, `sv_public 0|1`
+- The server browser's details: `sv_projectDesc "<text>"` (or `sv_description`), `sets tags "a,
+  b"` (or `sv_tags`), `sets gametype <mode>` (or `sv_gametype`), `sv_icon "<https PNG address>"`,
+  `sets banner_detail "<https PNG address>"` (or `sv_banner`; quote addresses, as `//` starts a
+  comment), with `sv_hostname` (`^1`-`^9`
+  colour codes work) and `sv_maxclients`. `sets` convars set later at the console count too.
 - `set`/`sets`/`setr` (convars; `setr` ones reach clients), `ensure`/`start`/`stop`/`restart`,
   `exec`, `add_ace`/`remove_ace`/`add_principal`/`remove_principal`
 
@@ -296,9 +376,17 @@ console (and rcon) also has `status`, `say`, `kick <id> [reason]`, `refresh`, `r
 HURRICANE, or a hash), `world_time <h> [m] [s]`, `world_freeze [0|1]`, and every command scripts
 register. The dedicated server reads commands on standard input; `quit` stops it.
 
-**Rendezvous service:** `vimp-server --rendezvous 0.0.0.0:30199` on any machine with a public
-IP hands out six-letter room codes, punches through NATs and keeps the opt-in public list. None
-is run for you.
+**Rendezvous service (the internet list):** `vimp-server --rendezvous 0.0.0.0:30199` on any
+machine with a public IP (UDP 30199 open) hands out six-letter room codes, punches through NATs
+and keeps the opt-in public list. None is run for you.
+
+- Hosts register with `rv register <secret>` (`... public` to be listed) and say it again every
+  20 s as a heartbeat; a room not heard from for 60 s is dropped, so a closed server leaves the
+  list within a minute. At most three listed rooms per IP address.
+- Browsers ask for `rv list <page>` (padded, 20 rooms a page) and then ask each host for its
+  status directly, so the list itself holds only room codes and addresses.
+- Point hosts and players at it with `sv_rendezvous` / `sv_public 1` (dedicated server),
+  `rendezvous` in `vimp.ini`, or the launcher's Settings (Internet list lists a hosted game).
 
 </details>
 

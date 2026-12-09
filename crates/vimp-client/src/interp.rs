@@ -21,6 +21,16 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
 fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)]
 }
+fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+}
+
+/// A move this long between two samples is a teleport, not travel (a plane at full speed covers
+/// about 60 m between the sparsest samples): shown as a step at the newer sample, never slid
+/// through the world in between.
+pub const JUMP_M: f32 = 150.0;
+/// Between a dead and a living sample (a respawn), a move this long is a step too.
+pub const RESPAWN_JUMP_M: f32 = 10.0;
 
 /// Angle lerp the short way round (radians).
 pub fn lerp_angle(a: f32, b: f32, t: f32) -> f32 {
@@ -47,6 +57,11 @@ impl Sample for PlayerState {
         self.time_ms
     }
     fn lerp(a: &Self, b: &Self, t: f32) -> Self {
+        let d = dist(a.pos, b.pos);
+        let respawn = (a.flags ^ b.flags) & vimp_proto::msg::flags::DEAD != 0;
+        if d > JUMP_M || (respawn && d > RESPAWN_JUMP_M) {
+            return if t < 1.0 { *a } else { *b };
+        }
         let mut s = if t < 0.5 { *a } else { *b };
         s.pos = lerp3(a.pos, b.pos, t);
         s.vel = lerp3(a.vel, b.vel, t);
@@ -71,6 +86,9 @@ impl Sample for EntityState {
         self.time_ms
     }
     fn lerp(a: &Self, b: &Self, t: f32) -> Self {
+        if dist(a.pos, b.pos) > JUMP_M {
+            return if t < 1.0 { *a } else { *b };
+        }
         EntityState {
             time_ms: a.time_ms.wrapping_add(((b.time_ms.wrapping_sub(a.time_ms)) as f32 * t) as u32),
             pos: lerp3(a.pos, b.pos, t),
@@ -224,6 +242,23 @@ mod tests {
         // Halfway between samples 2 and 3.
         let s = b.sample(1245).unwrap();
         assert!((s.pos[0] - 1.25).abs() < 1e-4, "{:?}", s.pos);
+    }
+
+    #[test]
+    fn a_respawn_or_teleport_is_a_step_not_a_slide() {
+        // Dead at x = 0, alive again 1 km away: never shown halfway (500 m off, in the ground).
+        let dead = PlayerState { flags: vimp_proto::msg::flags::DEAD, ..st(0, 0.0) };
+        let alive = st(100, 1000.0);
+        assert_eq!(PlayerState::lerp(&dead, &alive, 0.5).pos[0], 0.0);
+        assert_eq!(PlayerState::lerp(&dead, &alive, 1.0).pos[0], 1000.0);
+        // A short respawn (revived on the spot) still blends.
+        let near = st(100, 4.0);
+        assert!((PlayerState::lerp(&dead, &near, 0.5).pos[0] - 2.0).abs() < 1e-4);
+        // A living teleport (the tp command, a menu) and a car's: steps too.
+        assert_eq!(PlayerState::lerp(&st(0, 0.0), &alive, 0.5).pos[0], 0.0);
+        let car = |x: f32| EntityState { pos: [x, 0.0, 0.0], ..Default::default() };
+        assert_eq!(EntityState::lerp(&car(0.0), &car(800.0), 0.5).pos[0], 0.0);
+        assert!((EntityState::lerp(&car(0.0), &car(20.0), 0.5).pos[0] - 10.0).abs() < 1e-4);
     }
 
     #[test]

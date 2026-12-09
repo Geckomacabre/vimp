@@ -99,6 +99,11 @@ pub struct Asset {
 pub struct Release {
     pub tag: String,
     pub assets: Vec<Asset>,
+    /// The release's title (its tag if it has none), date (`YYYY-MM-DD`) and notes, for the
+    /// launcher's news column.
+    pub title: String,
+    pub date: String,
+    pub notes: String,
 }
 
 impl Release {
@@ -123,7 +128,10 @@ impl Release {
                     .collect()
             })
             .unwrap_or_default();
-        Ok(Self { tag, assets })
+        let title = v["name"].as_str().map(str::trim).filter(|n| !n.is_empty()).unwrap_or(&tag).to_string();
+        let date = v["published_at"].as_str().unwrap_or("").chars().take(10).collect();
+        let notes = v["body"].as_str().unwrap_or("").replace("\r\n", "\n").trim().to_string();
+        Ok(Self { tag, assets, title, date, notes })
     }
 
     pub fn asset(&self, name: &str) -> Result<&Asset, String> {
@@ -628,6 +636,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(r.tag, "v2026.12.07-j");
+        assert_eq!((r.title.as_str(), r.date.as_str(), r.notes.as_str()), ("v2026.12.07-j", "", ""), "no title: the tag");
+        let n = Release::parse(r#"{"tag_name":"v1","name":" Beach week ","published_at":"2026-12-07T20:01:02Z","body":"New:\r\n- jet skis\r\n","assets":[]}"#).unwrap();
+        assert_eq!((n.title.as_str(), n.date.as_str(), n.notes.as_str()), ("Beach week", "2026-12-07", "New:\n- jet skis"));
         assert_eq!(r.asset("manifest.json").unwrap().sha256.as_deref(), Some("abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"));
         assert_eq!(r.asset("PACK-LARP.zip").unwrap().size, 99);
         assert!(r.asset("pack-vimp.zip").is_err());

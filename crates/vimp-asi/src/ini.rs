@@ -1,5 +1,5 @@
 //! `vimp.ini` (next to vimp.asi, or `VIMP_INI`), every key overridable by an environment
-//! variable `VIMP_<KEY>` (`VIMP_NAME=Bob`, `VIMP_JOIN=127.0.0.1:30121`): two Larp instances on
+//! variable `VIMP_<KEY>` (`VIMP_NAME=Bob`, `VIMP_PORT=30121`): two Larp instances on
 //! one PC can then differ without two ini files.
 
 use std::collections::BTreeMap;
@@ -11,22 +11,68 @@ pub const TEMPLATE: &str = "; vimp settings. Every key can be overridden with an
 name = player
 ; The password of the server you join (if it has one).
 password =
-; The UDP port your game hosts on (F7 > Host).
+; The UDP port your game hosts on when the launcher's Host a server has none.
 port = 30120
-; Join on load: ip:port, an address code (XXXXX-XXXXX) or a room code. Empty: use the menu.
-join =
-; Host on load (1) instead of waiting for the menu.
-host = 0
+; Online play (joining or hosting) starts from the vimp launcher only: it hands the game a
+; one-time session. join= and host= are no longer read; without a session the game is story mode.
 ; A rendezvous service (host:port) for room codes and hole punching. Empty: none.
 rendezvous =
-; Hosting: also put your server on the rendezvous service's public list (1). Off by default.
-public = 0
-; Streamer mode (1): no IP address, address code or room code is shown on screen (the F7 menu,
-; the status line, what you type into Join, chat). Share your code some other way.
+; Whether a hosted server is on the internet list is the launcher's choice (Settings > Your
+; server > Internet list); it needs license_key for the master list or rendezvous for the
+; rendezvous service's list.
+; Hosting: your listing key for the master list (as FiveM's sv_licenseKey; see the README's
+; Host a public server), used when the launcher has none. Keep it secret. Empty: the listen
+; server.cfg's.
+license_key =
+; Another master list (https). Empty: vimp's.
+master =
+; Hosting: what the server browser shows about your server when the launcher's Your server
+; leaves it empty. Empty: the listen server's
+; server.cfg's (sv_hostname, sv_projectDesc, sets tags, sets gametype, sv_icon, sets
+; banner_detail, sv_maxclients). Tags are comma separated; icon and banner are https addresses of
+; PNG images; server_max_players 0 keeps server.cfg's.
+server_name =
+server_description =
+server_tags =
+server_gametype =
+server_icon =
+server_banner =
+server_max_players = 0
+; Streamer mode (1): IP addresses in chat are hidden too (the online menu never shows one).
 streamer_mode = 0
 ; Keys (VK names: F1..F12, or a letter).
 menu_key = F7
 chat_key = T
+; Point (as FiveM's B): hold it on foot and your character points; the others see it too.
+; Empty: off.
+point_key = B
+; Bug-report capture: saves what your game knows about every player and the nearest NPCs and
+; cars to a file in the logs folder (send it with Send-Logs). Empty: off.
+capture_key = F9
+; Others' copies aiming take the game's aiming stance, not only face where they aim (1; not yet
+; seen working, off by default).
+aim_pose = 0
+; Send your car's full list of fitted items (1). Off by default: reading it takes the game's
+; script lock and froze the game for 0.5-1 s every 3 s while driving (2026-12-09).
+car_fitted = 0
+; Getting into a seat another player's copy sits in sends you to a free seat instead of pulling
+; the copy out (0: off; not yet seen working here).
+jack_guard = 1
+; Pedestrians near another player's gunfire run from it, as from yours (0: off; not yet seen
+; working here).
+npc_scare = 1
+; A far ped's health is left alone when the game has no health part for it (a crash otherwise; 0:
+; off; not yet seen working here: if hits on people stop landing, set 0 and say so).
+health_guard = 1
+; /tp and /summon across the map hold you where you land until the ground has loaded (0: off;
+; not yet seen working here).
+teleport_wait = 1
+; Shared people knocked over or lying wounded go down on the other screens too (0: off; not yet
+; seen working here).
+npc_down = 1
+; Two games on one PC (tools\two-games.ps1 sets it): the controllers this game reads. Empty or
+; all: every pad; none: mouse and keyboard only; 1..4: only that controller.
+pad =
 ; The listen server's server.cfg (its resources are in the folder beside it, resources/).
 ; Empty: vimp-server\\server.cfg beside vimp.asi.
 server_cfg =
@@ -86,6 +132,12 @@ shared_population_peds = 12
 ; Showing another player's population: remove your game's own ambient peds and cars in the
 ; shared area (1).
 population_cleanup = 1
+; Police with shared NPCs (1): the host's police go after a wanted friend too, officers' shots
+; show in both games, and a friend standing near a wanted host isn't given stars of their own.
+police_sync = 1
+; Shared NPCs look as in the host's game (1): each is dressed from the outfit the host's game
+; dressed it from.
+npc_outfits = 1
 ; Others' cars, peds and objects further than this are not made in your game (m; 0: all).
 cull_range = 400
 ; Time and weather sync: your game shows the server's clock and weather (1), and may be the one
@@ -95,6 +147,12 @@ world_sync = 1
 ; model's default look (0). Your worn items are read this often (ms).
 appearance = 1
 appearance_interval_ms = 1000
+; Bags: a bag another player carries (the stash bag) is put on their ped here too, not only its
+; strap (1), or not (0).
+bag_sync = 1
+; Loadout sync: others' copies of you carry every weapon you carry, and yours theirs (1), or
+; only the weapon in hand (0).
+share_loadout = 1
 ; Vehicle details: others' cars show their looks (paint, neon, tint, styling), lock, broken
 ; windows, open and broken doors, burst tyres and body/engine health as their owner's game does
 ; (1), or as made (0).
@@ -174,6 +232,22 @@ impl Ini {
     }
 }
 
+/// The point key: `point_key` (empty or unknown: off); an older vimp.ini without the key gets B.
+pub fn point_key(ini: &Ini) -> u32 {
+    match ini.values.get("point_key") {
+        None => 0x42,
+        Some(v) => vk_of(v).unwrap_or(0),
+    }
+}
+
+/// The bug-report capture key (F9 when not set; empty: off).
+pub fn capture_key(ini: &Ini) -> u32 {
+    match ini.values.get("capture_key") {
+        None => vimp_client::capture::DEFAULT_KEY,
+        Some(v) => vk_of(v).unwrap_or(0),
+    }
+}
+
 /// A key name (`F7`, `T`, `0x76`) as a VK code.
 pub fn vk_of(name: &str) -> Option<u32> {
     let n = name.trim().to_ascii_uppercase();
@@ -207,9 +281,15 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("vimp.ini");
         std::fs::write(&p, "[vimp]\nname = Ann ; me\nport=30121\n").unwrap();
-        let ini = Ini::load(&p, &|k| (k == "VIMP_PORT").then(|| "30199".to_string()));
+        let ini = Ini::load(&p, &|k| match k {
+            "VIMP_PORT" => Some("30199".to_string()),
+            "VIMP_JOIN" => Some("203.0.113.5:30120".to_string()),
+            "VIMP_HOST" => Some("1".to_string()),
+            _ => None,
+        });
         assert_eq!(ini.get("name"), "Ann");
         assert_eq!(ini.num("port", 0u16), 30199, "the environment wins");
+        assert_eq!((ini.get("join"), ini.get("host")), ("", ""), "VIMP_JOIN / VIMP_HOST no longer start a session");
         std::fs::remove_file(&p).unwrap();
         let made = Ini::load(&p, &|_| None);
         assert_eq!(made.get("menu_key"), "F7");
@@ -219,5 +299,21 @@ mod tests {
         assert_eq!(vk_of("t"), Some(0x54));
         assert_eq!(vk_of("0x77"), Some(0x77));
         assert_eq!(vk_of("F99"), None);
+    }
+
+    #[test]
+    fn point_key_and_loadout() {
+        let t = Ini::parse(TEMPLATE);
+        assert_eq!(point_key(&t), 0x42, "B");
+        assert_eq!(capture_key(&t), 0x78, "F9");
+        assert_eq!(capture_key(&Ini::parse("name = Ann\n")), 0x78, "not set: F9");
+        assert_eq!(capture_key(&Ini::parse("capture_key =\n")), 0, "empty: off");
+        assert!(t.flag("share_loadout"));
+        assert_eq!(point_key(&Ini::parse("point_key =
+")), 0, "empty: off");
+        assert_eq!(point_key(&Ini::parse("point_key = G
+")), 0x47);
+        assert_eq!(point_key(&Ini::parse("name = Ann
+")), 0x42, "an older vimp.ini points with B");
     }
 }

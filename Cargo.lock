@@ -2224,6 +2224,7 @@ name = "vimp-launcher"
 version = "0.1.0"
 dependencies = [
  "eframe",
+ "image",
  "rustls",
  "serde",
  "serde_json",
@@ -2243,6 +2244,7 @@ version = "0.1.0"
 name = "vimp-proto"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
  "sha2",
 ]
 
@@ -2259,6 +2261,9 @@ dependencies = [
 name = "vimp-server"
 version = "0.1.0"
 dependencies = [
+ "rustls",
+ "serde_json",
+ "ureq",
  "vimp-net",
  "vimp-proto",
  "vimp-script",

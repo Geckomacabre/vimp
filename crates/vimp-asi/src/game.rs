@@ -18,7 +18,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::CString;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use vimp_client::{Game, GameRef, LocalPlayer, LocalVehicle, SpawnStatus, Ticket, VehicleOp};
 use vimp_client::combat;
@@ -28,6 +28,7 @@ use vimp_script::natives::{c2f, f2c, pack_xy, sdk_hash, vec_of};
 
 use crate::carlook::{self, CarLooks};
 use crate::ffi;
+use crate::{bag, hitcheck, pedguard, pending};
 use crate::look::{Dresser, LookNatives, Worn, guarded_read, parse_worn};
 
 /// The title's "native" script program and its creation wrappers (build b99f876b74d4a77f).
@@ -69,7 +70,105 @@ const FLAG_FULLBEAM: u32 = 0xE3A0_BAC9;
 /// Larp's give wrapper (re-aimed at VI_GIVE_ITEM_TO_PED_ASYNC, larp 2026-12-07).
 const GIVE_WRAPPER: u32 = 0xFFFF_FF08;
 const GIVE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// The story players' models: Lucia (female rig) and Jason (male rig).
+const LUCIA: u64 = 0x6B13_B6B4_3F95_9856; // player_story000_00
+const JASON: u64 = 0xFBF1_DAE4_1545_B75D; // player_story000_01
+/// The unarmed weapon the scripts use (a copy whose player put the weapon away holds it), when
+/// _GET_DEFAULT_UNARMED_WEAPON_HASH(ped) cannot say.
+const UNARMED: u32 = 0x5595_784F;
+/// The cop relationship group's hash (GET_PED_RELATIONSHIP_GROUP_HASH): police (ReVIved-MP A116).
+const REL_GROUP_COP: u32 = 0xA49E_591C;
+/// NPC outfit reads made with a crash marker file kept (`npc_outfit`).
+const NPC_OUTFIT_MARKED: u32 = 50;
+/// _GET_DEFAULT_UNARMED_WEAPON_HASH(ped) -> hash (unnamed in this build's table).
+const DEFAULT_UNARMED: u64 = 0x12D1_91DE_F700_EF66;
+/// SET_IK_TARGET's part for the right arm (1 the head's look-at, 3 the left arm).
+const IK_ARM_R: u64 = 4;
+/// Where a pointing arm aims: this far along the camera (m).
+const POINT_RANGE: f32 = 1000.0;
+
+/// The give wrapper's cells: the ped (2), the 48-byte give request by value (weapon +0x10, ammo
+/// mode 1 at +0x18, ammo +0x1C, slot 0xE4DF46D5 at +0x24, equip +0x28: 1 in hand, 0 stowed),
+/// token 0, the task type.
+fn give_args(ped: GameRef, weapon: u32, equip: bool) -> [u64; 13] {
+    let mut b = [0u8; 48];
+    b[0x10..0x14].copy_from_slice(&weapon.to_le_bytes());
+    b[0x18..0x1C].copy_from_slice(&1u32.to_le_bytes());
+    b[0x1C..0x20].copy_from_slice(&9999u32.to_le_bytes());
+    b[0x24..0x28].copy_from_slice(&0xE4DF_46D5u32.to_le_bytes());
+    b[0x28..0x2C].copy_from_slice(&u32::from(equip).to_le_bytes());
+    let mut a = [0u64; 13];
+    a[0] = ped[0];
+    a[1] = ped[1];
+    for i in 0..6 {
+        a[2 + i] = u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
+    }
+    a[9] = 0xF80;
+    a
+}
+
+/// PLAY_ENTITY_SCRIPTED_ANIM's parameter block for the held point (0x90 bytes as the scripts
+/// fill it, room to spare): dictionary +0x08, clip +0x0C, start phase +0x10, rate +0x14 (0 holds
+/// the pose), weight +0x18, filter +0x1C, blend in/out +0x20/+0x24 (s), duration +0x28 (-1),
+/// anim flags +0x38 (no loop), task flags +0x40 (1: secondary, so the legs keep walking), +0x48
+/// 1 << 15 (with a secondary task on a walking ped), +0x50 -1.0, +0x89 1 (a held pose).
+fn point_params(dict: u32, clip: u32) -> [u8; 0xA0] {
+    let mut b = [0u8; 0xA0];
+    let mut put = |off: usize, v: &[u8]| b[off..off + v.len()].copy_from_slice(v);
+    put(0x08, &dict.to_le_bytes());
+    put(0x0C, &clip.to_le_bytes());
+    put(0x10, &POINT_HOLD_PHASE.to_le_bytes());
+    put(0x14, &0.0f32.to_le_bytes());
+    put(0x18, &1.0f32.to_le_bytes());
+    put(0x1C, &UPPERBODY_FILTER.to_le_bytes());
+    put(0x20, &POINT_BLEND_IN.to_le_bytes());
+    put(0x24, &POINT_BLEND_OUT.to_le_bytes());
+    put(0x28, &(-1i32).to_le_bytes());
+    put(0x38, &0u64.to_le_bytes());
+    put(0x40, &1u64.to_le_bytes());
+    put(0x48, &(1u64 << 15).to_le_bytes());
+    put(0x50, &(-1.0f32).to_le_bytes());
+    put(0x89, &[1]);
+    b
+}
+
+/// The game's own pointing gesture for a ped (dictionary, clip): Jason's and Lucia's own, else
+/// the common male or female one.
+fn point_clip(model: u64, male: bool) -> (&'static str, &'static str) {
+    match model {
+        JASON => ("gameplay@gestures@amb@jason@standing", "j_neutr_point_frontmid_r_001"),
+        LUCIA => ("gameplay@gestures@amb@lucia@standing", "lu_neutr_point_frontmid_r_001"),
+        _ if male => ("gameplay@gestures@amb@male@common@silent@standing", "m_pos_point_frontmid_r_001"),
+        _ => ("gameplay@gestures@amb@female@common@silent@standing", "f_cheer_point_fronthigh_r_001"),
+    }
+}
+/// The gesture as the scripts play a player's own: a secondary task (the legs keep walking)
+/// through the upper body filter, blended in and out in seconds.
+const UPPERBODY_FILTER: u32 = 0x35B1_D869; // joaat("upperbody_filter")
+const POINT_BLEND_IN: f32 = 0.15;
+const POINT_BLEND_OUT: f32 = 0.125;
+/// Where in the one-shot gesture the arm is out (0..1): held there (rate 0) while the key is.
+const POINT_HOLD_PHASE: f32 = 0.4;
+const POINT_CHECK: std::time::Duration = std::time::Duration::from_millis(250);
+const POINT_LOAD_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
+/// Most weapon gives running at once (each pins a task; Larp holds few pins).
+const GIVES_AT_ONCE: usize = 1; // 4 at once: only the first of a loadout stuck, every time (2026-12-09)
+
+/// What asking for a weapon give did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Give {
+    /// Asked: it ends in `pump_gives`.
+    Started,
+    /// Given before (or being given).
+    Had,
+    /// Not now: tried again later.
+    Later,
+    /// This larp cannot give.
+    Off,
+}
 const HORN_MS: u64 = 1500;
+/// A car's unchanged fitted list goes in its detail again this often.
+const FITTED_RESEND: Duration = Duration::from_secs(5);
 const HORN_AGAIN: std::time::Duration = std::time::Duration::from_millis(1000);
 
 const DAMAGE_READERS: [&str; 4] = ["IS_VEHICLE_WINDOW_INTACT", "_IS_VEHICLE_DOOR_BROKEN", "IS_VEHICLE_DOOR_FULLY_OPEN", "IS_VEHICLE_TYRE_BURST"];
@@ -134,6 +233,24 @@ struct Spawn {
     tries: u32,
 }
 
+/// A copy's loadout being given (`stow_weapons`).
+struct Stowing {
+    left: std::collections::HashSet<u32>,
+    asked: usize,
+    failed: Vec<u32>,
+}
+
+/// A ped's pointing gesture (`ped_point`).
+struct Point {
+    dict: u32,
+    clip: u32,
+    started: bool,
+    since: Instant,
+    checked: Instant,
+    /// Where the arm points (world).
+    at: [f32; 3],
+}
+
 pub struct LarpGame {
     n: Natives,
     next_ticket: Ticket,
@@ -174,6 +291,44 @@ pub struct LarpGame {
     pub look_marker: Option<std::path::PathBuf>,
     /// GTA VI car looks (paint, neon, tint, styling) read from owned cars and put on replicas.
     car_looks: CarLooks,
+    /// Fitted item lists: owned cars' as last read (read again after a few seconds), and replicas
+    /// being fitted with their owner's.
+    fitted_read: HashMap<GameRef, (Instant, Option<Vec<u32>>)>,
+    /// The list last put in a car's detail, and when: sent again only when it changed or every
+    /// [`FITTED_RESEND`] (it is ~650 bytes; a lost one is made good by the next).
+    fitted_sent: HashMap<GameRef, (Instant, Vec<u32>)>,
+    fits: carlook::Fits,
+    /// Hits others reported on peds we own, looked at once their bullet had time to land.
+    hits: hitcheck::Checks,
+    /// NPC copies dressed from their original's outfit asset; whether NPC outfits are shared
+    /// (`npc_outfits`), whether reading one was found to have stopped the game (its marker file
+    /// left), and how many were read.
+    outfits: bag::Bags,
+    pub npc_outfits: bool,
+    /// `aim_pose`: an aiming copy is given the game's aiming task, not only turned (unconfirmed).
+    pub aim_pose: bool,
+    /// `car_fitted`: send the local car's fitted list (under the script lock: froze the game up to 1 s, so off).
+    pub car_fitted: bool,
+    /// `jack_guard` (on unless 0): [`Game::entering`] answers; off, it never does.
+    pub jack_guard: bool,
+    /// Health changes left out on peds without a health part (logged at 1, 2, 4, ...).
+    no_health_part: u64,
+    /// `health_guard` (on unless 0): the health part is looked up before a ped's health changes.
+    pub health_guard: bool,
+    /// `npc_down` (on unless 0): a ped of ours that is down is sent as down (IS_PED_RAGDOLL).
+    pub npc_down: bool,
+    /// `teleport_wait` (on unless 0): a long `/tp` holds the player until the ground is loaded.
+    pub teleport_wait: bool,
+    /// `npc_scare` (on unless 0): [`Game::scare_peds`] tells peds to run; off, it does nothing.
+    pub npc_scare: bool,
+    /// Peds told to run lately, and when (each at most once in 15 s).
+    scared: HashMap<GameRef, Instant>,
+    /// Copies holding the aiming task: where they aim and when it was given.
+    aims: HashMap<GameRef, ([f32; 3], Instant)>,
+    npc_outfit_off: bool,
+    npc_outfit_reads: u32,
+    /// The bag reading was found to have stopped the game last time (its marker file was left).
+    bag_off: bool,
     /// Replicas whose owner holds the horn: when it was last sounded.
     horns: HashMap<GameRef, Instant>,
     /// Weapons given to replica peds (a ped must own a weapon before it can hold it), and the
@@ -185,11 +340,43 @@ pub struct LarpGame {
     /// Gives the script thread was not ready for: ped, weapon, tries.
     give_retry: Vec<(GameRef, u32, u32)>,
     give_off: bool,
+    /// The weapon each copy is to hold (its player's; UNARMED put away): a give ending for it
+    /// puts it in the hand, any other give leaves the hand as it is.
+    held: HashMap<GameRef, u32>,
+    /// Loadout gives waiting for a free slot (at most GIVES_AT_ONCE run), and per copy the
+    /// loadout being given: weapons still to end, how many asked, the ones that failed.
+    stow_queue: VecDeque<(GameRef, u32)>,
+    stowing: HashMap<GameRef, Stowing>,
+    /// Peds pointing (`ped_point`): the gesture to play, whether it was started, when it was last
+    /// checked to still play.
+    pointing: HashMap<GameRef, Point>,
+    /// Copies told to jump: when, the height then, and which task (0 TASK_JUMP, 1 TASK_CLIMB), to see
+    /// whether they left the ground (TASK_JUMP was called but the copy stayed standing, 2026-12-09).
+    jumps: Vec<(GameRef, Instant, f32, u8)>,
+    /// VI Menu's `vimenu_menu_open` export, looked up once (None: not loaded or too old).
+    vimenu_open: Option<Option<unsafe extern "C" fn() -> i32>>,
+    point_replay_told: bool,
     /// The local ped standing on another player's vehicle (a boat's deck): ragdoll off meanwhile.
     steadied: bool,
     steady_told: bool,
     /// The density natives found or not, logged once (`suppress_population`).
     density_told: bool,
+    /// Cars vimp made and when they appeared: checked once [`pending::SETTLE`] later to have left
+    /// the title's table of new vehicles (see `pending`).
+    fresh_cars: Vec<(GameRef, Instant)>,
+    /// The table: most entries seen, when last read, a vehicle request waiting for room (logged
+    /// once a wait), cars of ours taken off it.
+    pending_max: u32,
+    pending_read: Option<Instant>,
+    pending_waiting: bool,
+    pending_drops: u32,
+    /// An object listing skipped for the reference pool (logged once).
+    refs_told: bool,
+    /// `bag_sync = 1`: a carried bag is read from the local player and put on others' copies.
+    pub bag_sync: bool,
+    bags: bag::Bags,
+    /// The local player's bag as last read, and when.
+    bag_read: Option<(Instant, Option<bag::AssetRef>)>,
 }
 
 /// Natives for the dresser (a borrow of LarpGame's table); `check`: a replica's worn list may be
@@ -265,15 +452,50 @@ impl LarpGame {
             worn_tried: false,
             look_marker: None,
             car_looks: CarLooks::default(),
+            fitted_read: HashMap::new(),
+            fitted_sent: HashMap::new(),
+            bag_off: false,
+            fits: carlook::Fits::default(),
+            hits: hitcheck::Checks::default(),
+            outfits: bag::Bags::outfits(),
+            npc_outfits: false,
+            aim_pose: false,
+            car_fitted: false,
+            jack_guard: true,
+            no_health_part: 0,
+            npc_scare: true,
+            health_guard: true,
+            teleport_wait: true,
+            npc_down: true,
+            scared: HashMap::new(),
+            aims: HashMap::new(),
+            npc_outfit_off: false,
+            npc_outfit_reads: 0,
             horns: HashMap::new(),
             given: std::collections::HashSet::new(),
             giving: Vec::new(),
             held_logged: 0,
             give_retry: Vec::new(),
             give_off: false,
+            held: HashMap::new(),
+            stow_queue: VecDeque::new(),
+            stowing: HashMap::new(),
+            pointing: HashMap::new(),
+            jumps: Vec::new(),
+            vimenu_open: None,
+            point_replay_told: false,
             steadied: false,
             steady_told: false,
             density_told: false,
+            fresh_cars: Vec::new(),
+            pending_max: 0,
+            pending_read: None,
+            pending_waiting: false,
+            pending_drops: 0,
+            refs_told: false,
+            bag_sync: false,
+            bags: bag::Bags::default(),
+            bag_read: None,
         }
     }
 
@@ -311,14 +533,21 @@ impl LarpGame {
     }
 
     /// GET_CURRENT_PED_WEAPON(ped, &hash, 0, 0) -> bool; the hash is 32 bits (compared as i32
-    /// right after): the game's scripts.
-    fn current_weapon(&mut self, ped: GameRef) -> u32 {
+    /// right after): the game's scripts. Unarmed: 0.
+    /// The weapon in a ped's hand, 0 unarmed.
+    fn weapon_in_hand(&mut self, ped: GameRef) -> u32 {
         let mut out = [0u64; 4];
         let p = out.as_mut_ptr() as u64;
         let w = match self.n.call("GET_CURRENT_PED_WEAPON", &[ped[0], ped[1], p, 0, 0]) {
             Some(_) => out[0] as u32,
             None => 0,
         };
+        // Unarmed reads as the unarmed weapon's hash: sent as 0 (the copies put theirs away).
+        if w == UNARMED || w == self.unarmed(ped) { 0 } else { w }
+    }
+
+    fn current_weapon(&mut self, ped: GameRef) -> u32 {
+        let w = self.weapon_in_hand(ped);
         if w != self.held_logged {
             // Which hash a held tool (binoculars, flashlight) reads as, for the copies.
             self.held_logged = w;
@@ -353,6 +582,12 @@ impl LarpGame {
                 return Some([c[0], c[1], c[2] + 0.3]);
             }
         }
+        self.camera_ray(heading, 60.0)
+    }
+
+    /// `dist` m along the gameplay camera (GET_GAMEPLAY_CAM_COORD / GET_GAMEPLAY_CAM_ROT(2), as
+    /// `aim_point`); `heading` (the player's) settles the rotation's unit.
+    fn camera_ray(&mut self, heading: f32, dist: f32) -> Option<[f32; 3]> {
         let cam = vec_of(&self.n.call("GET_GAMEPLAY_CAM_COORD", &[])?);
         let rot = vec_of(&self.n.call("GET_GAMEPLAY_CAM_ROT", &[2])?);
         if cam == [0.0; 3] {
@@ -378,7 +613,7 @@ impl LarpGame {
         };
         let (pitch, yaw) = if degrees { (rot[0].to_radians(), rot[2].to_radians()) } else { (rot[0], rot[2]) };
         let d = combat::direction(pitch, yaw);
-        Some([cam[0] + d[0] * 60.0, cam[1] + d[1] * 60.0, cam[2] + d[2] * 60.0])
+        Some([cam[0] + d[0] * dist, cam[1] + d[1] * dist, cam[2] + d[2] * dist])
     }
 
     /// The local player's weapon, aim and shooting flags.
@@ -601,7 +836,191 @@ impl LarpGame {
             let check = self.worn_checked.is_some() && !self.worn_off;
             self.dresser.pump(&mut LookCtx(&mut self.n, check), may_start);
         }
+        if self.bag_sync {
+            let Self { bags, dresser, n, .. } = self;
+            let mut exists = |p: GameRef| n.call("DOES_ENTITY_EXIST", &[p[0], p[1]]).is_some_and(|r| r[0] & 0xFF != 0);
+            bags.pump(&mut exists, &|p| dresser.working_on(p), &|p| dresser.dressed_at.get(&p).copied());
+        }
         self.pump_gives();
+        self.pump_points();
+        self.pump_jumps();
+        self.pump_pending();
+        self.pump_hits();
+        if self.npc_outfits {
+            let Self { outfits, n, .. } = self;
+            let mut exists = |p: GameRef| n.call("DOES_ENTITY_EXIST", &[p[0], p[1]]).is_some_and(|r| r[0] & 0xFF != 0);
+            outfits.pump(&mut exists, &|_| false, &|_| None);
+        }
+    }
+
+    /// Reported hits whose [`hitcheck::CHECK_AFTER`] has passed: a ped the bullet (or the damage
+    /// command) did not hurt by at least half is set to its health less the damage, or killed.
+    fn pump_hits(&mut self) {
+        if self.hits.is_empty() {
+            return;
+        }
+        for c in self.hits.due(Instant::now()) {
+            if !self.flag("DOES_ENTITY_EXIST", c.ped) {
+                continue;
+            }
+            let dead = self.flag("IS_ENTITY_DEAD", c.ped);
+            let Some(now) = self.health(c.ped) else { continue };
+            match hitcheck::verdict(c.before, now, c.amount, dead) {
+                hitcheck::Verdict::Landed => self.hits.landed += 1,
+                v => {
+                    self.hits.forced += 1;
+                    let to = if let hitcheck::Verdict::Set(h) = v { h } else { 0 };
+                    self.set_health(c.ped, to, c.killer);
+                    if self.hits.forced.is_power_of_two() {
+                        ffi::log(&format!(
+                            "vimp: a reported hit of {} did not take ({} -> {now}): health set to {to}; {} landed by themselves, {} set",
+                            c.amount, c.before, self.hits.landed, self.hits.forced
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Cars vimp made that the title has not finished (see `pending`): each is looked at once,
+    /// [`pending::SETTLE`] after it appeared, and taken off the table if it is still there. The
+    /// table's size is read every few seconds and a new high logged.
+    fn pump_pending(&mut self) {
+        if self.pending_read.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(5)) {
+            self.pending_read = Some(Instant::now());
+            if let Some(p) = pending::vehicles() {
+                let n = p.ids.len() as u32;
+                if n > self.pending_max && n >= 10 {
+                    ffi::log(&format!("vimp: {n} new vehicles unfinished in the game's table (of {})", p.capacity));
+                }
+                self.pending_max = self.pending_max.max(n);
+            }
+        }
+        if self.fresh_cars.is_empty() {
+            return;
+        }
+        let due: Vec<GameRef> = self.fresh_cars.iter().filter(|c| c.1.elapsed() >= pending::SETTLE).map(|c| c.0).collect();
+        self.fresh_cars.retain(|c| c.1.elapsed() < pending::SETTLE);
+        for car in due {
+            if pending::check(car, true) == Some(true) {
+                self.pending_drops += 1;
+                if self.pending_drops <= 20 {
+                    ffi::log(&format!(
+                        "vimp: a car vimp made was still in the game's table of unfinished vehicles {} s on; taken off ({} so far)",
+                        pending::SETTLE.as_secs(),
+                        self.pending_drops
+                    ));
+                }
+            }
+        }
+    }
+
+    /// 350 ms after a copy is told to jump: did it rise? If TASK_JUMP left it on the ground,
+    /// TASK_CLIMB (the game's jump-or-vault) is tried once; each outcome is logged.
+    fn pump_jumps(&mut self) {
+        if self.jumps.is_empty() {
+            return;
+        }
+        let due: Vec<_> = self.jumps.iter().copied().filter(|j| j.1.elapsed() >= std::time::Duration::from_millis(350)).collect();
+        self.jumps.retain(|j| j.1.elapsed() < std::time::Duration::from_millis(350));
+        for (ped, _, z0, task) in due {
+            let Some(z) = self.entity_pos(ped).map(|p| p[2]) else { continue };
+            let rose = z - z0;
+            let name = if task == 0 { "TASK_JUMP" } else { "TASK_CLIMB" };
+            if rose > 0.25 {
+                ffi::log(&format!("vimp: a player's copy jumped with {name} (rose {rose:.2} m)"));
+            } else if task == 0 {
+                ffi::log(&format!("vimp: a player's copy stayed down after TASK_JUMP (rose {rose:.2} m); trying TASK_CLIMB"));
+                let r = self.n.call("TASK_CLIMB", &[ped[0], ped[1], 0]);
+                if r.is_some() {
+                    self.jumps.push((ped, Instant::now(), z, 1));
+                }
+            } else {
+                ffi::log(&format!("vimp: a player's copy stayed down after TASK_CLIMB too (rose {rose:.2} m)"));
+            }
+        }
+    }
+
+    /// HAS_PED_GOT_WEAPON(ped, weapon, -1, 0) -> bool, as the scripts check one weapon of their
+    /// own table (None: this build lacks it).
+    fn has_weapon(&mut self, ped: GameRef, weapon: u32) -> Option<bool> {
+        self.n.call("HAS_PED_GOT_WEAPON", &[ped[0], ped[1], u64::from(weapon), (-1i64) as u64, 0]).map(|r| r[0] & 0xFF != 0)
+    }
+
+    /// A ped's unarmed weapon: _GET_DEFAULT_UNARMED_WEAPON_HASH(ped), else the scripts' UNARMED.
+    fn unarmed(&mut self, ped: GameRef) -> u32 {
+        self.n.call_hash(DEFAULT_UNARMED, &[ped[0], ped[1]]).map(|r| r[0] as u32).filter(|&w| w != 0).unwrap_or(UNARMED)
+    }
+
+    /// Pointing peds: the gesture is played once its dictionary is in, and again whenever it has
+    /// stopped (a walk task, a weapon change) while the ped is still to point.
+    fn pump_points(&mut self) {
+        if self.pointing.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let peds: Vec<GameRef> = self.pointing.keys().copied().collect();
+        for ped in peds {
+            let Some(p) = self.pointing.get(&ped) else { continue };
+            let (dict, clip, started, since, checked) = (p.dict, p.clip, p.started, p.since, p.checked);
+            if now.duration_since(checked) < POINT_CHECK {
+                continue;
+            }
+            if !self.flag("DOES_ENTITY_EXIST", ped) {
+                self.pointing.remove(&ped);
+                continue;
+            }
+            if let Some(p) = self.pointing.get_mut(&ped) {
+                p.checked = now;
+            }
+            if !started {
+                let loaded = self.n.call("HAS_ANIM_DICT_LOADED", &[u64::from(dict)]).is_some_and(|r| r[0] & 0xFF != 0);
+                if loaded {
+                    self.play_point(ped, dict, clip);
+                    if let Some(p) = self.pointing.get_mut(&ped) {
+                        p.started = true;
+                    }
+                } else if now.duration_since(since) > POINT_LOAD_WAIT {
+                    self.pointing.remove(&ped);
+                    ffi::log(&format!("vimp: point: gesture {dict:#010x}/{clip:#010x} did not load"));
+                }
+            } else if !self.playing_anim(ped, dict, clip) {
+                if !self.point_replay_told {
+                    // Once: a held gesture that reads as not playing is played again (every 250 ms).
+                    self.point_replay_told = true;
+                    ffi::log(&format!("vimp: point: gesture {dict:#010x}/{clip:#010x} stopped playing; played again"));
+                }
+                self.play_point(ped, dict, clip);
+            }
+        }
+    }
+
+    /// PLAY_ENTITY_SCRIPTED_ANIM(ped, &params), the 0x90-byte block as the scripts fill it:
+    /// dictionary +0x08, clip +0x0C, start phase +0x10, rate +0x14 (0 holds the pose), weight
+    /// +0x18, filter +0x1C, blend in/out +0x20/+0x24 (s), duration +0x28 (-1), anim flags +0x38,
+    /// task flags +0x40 (1: secondary), +0x48 1 << 15 (with a secondary task on a walking ped),
+    /// +0x50 -1.0, +0x89 1 (a held pose). The gesture is held with the arm out.
+    fn play_point(&mut self, ped: GameRef, dict: u32, clip: u32) {
+        let b = point_params(dict, clip);
+        self.n.call("PLAY_ENTITY_SCRIPTED_ANIM", &[ped[0], ped[1], b.as_ptr() as u64]);
+    }
+
+    /// SET_IK_TARGET(ped, IK_ARM_R, no entity (the position is the world's), bone -1, at (xy
+    /// packed, z), 0, blend in -1, blend out -1 (the game's)): the pointing arm reaches toward
+    /// `at`, for this frame.
+    fn aim_arm(&mut self, ped: GameRef, at: [f32; 3]) {
+        let def = (-1i64) as u64;
+        self.n.call("SET_IK_TARGET", &[ped[0], ped[1], IK_ARM_R, 0, 0, def, pack_xy(at[0], at[1]), f2c(at[2]), 0, def, def]);
+    }
+
+    /// IS_ENTITY_PLAYING_ANIM(ped, dict, clip, 1) (unknown: taken as playing).
+    fn playing_anim(&mut self, ped: GameRef, dict: u32, clip: u32) -> bool {
+        self.n.call("IS_ENTITY_PLAYING_ANIM", &[ped[0], ped[1], u64::from(dict), u64::from(clip), 1]).is_none_or(|r| r[0] & 0xFF != 0)
+    }
+
+    /// STOP_ANIM_TASK(ped, dict, clip, blend out s): the secondary task first, as the gesture is.
+    fn stop_point(&mut self, ped: GameRef, dict: u32, clip: u32) {
+        self.n.call("STOP_ANIM_TASK", &[ped[0], ped[1], u64::from(dict), u64::from(clip), f2c(POINT_BLEND_OUT)]);
     }
 
     /// Standing on another player's vehicle (a boat's deck, a truck bed): that vehicle is moved to
@@ -626,19 +1045,42 @@ impl LarpGame {
         }
     }
 
-    /// Finished weapon gives: the pin goes back and the weapon is put in the ped's hand.
+    /// Finished weapon gives: the pin goes back, the give is checked, and the weapon the copy is to
+    /// hold is put in its hand. Queued loadout gives start while fewer than GIVES_AT_ONCE run.
     fn pump_gives(&mut self) {
         for (ped, weapon, tries) in std::mem::take(&mut self.give_retry) {
-            if self.give_weapon(ped, weapon) {
+            if self.giving.len() >= GIVES_AT_ONCE {
+                // No free slot: waits, its tries not counted.
+                self.give_retry.push((ped, weapon, tries));
+                continue;
+            }
+            if self.give_weapon(ped, weapon) == Give::Started {
                 continue;
             }
             // Failed again: give_weapon queued it anew (tries 0); keep the count, up to 20 tries.
             if let Some(i) = self.give_retry.iter().position(|r| r.0 == ped && r.1 == weapon) {
                 if tries + 1 >= 20 {
                     self.give_retry.remove(i);
+                    self.given.remove(&(ped, weapon));
+                    self.stow_ended(ped, weapon, false);
                 } else {
                     self.give_retry[i].2 = tries + 1;
                 }
+            }
+        }
+        while self.giving.len() < GIVES_AT_ONCE
+            && let Some((ped, weapon)) = self.stow_queue.pop_front()
+        {
+            if !self.flag("DOES_ENTITY_EXIST", ped) {
+                self.stow_ended(ped, weapon, false);
+                continue;
+            }
+            match self.give_weapon(ped, weapon) {
+                Give::Started => {}
+                // The script thread is not ready: it is in give_retry; the rest wait their turn.
+                Give::Later => break,
+                Give::Had => self.stow_ended(ped, weapon, true),
+                Give::Off => self.stow_ended(ped, weapon, false),
             }
         }
         if self.giving.is_empty() {
@@ -655,51 +1097,79 @@ impl LarpGame {
             }
         });
         for (ped, weapon) in done {
-            self.n.call("SET_CURRENT_PED_WEAPON", &[ped[0], ped[1], u64::from(weapon), 1, 0, 0, 0, 4]);
+            // A copy that is gone, or a give the game let go of without making the weapon.
+            let ok = self.flag("DOES_ENTITY_EXIST", ped) && self.has_weapon(ped, weapon) != Some(false);
+            if !ok {
+                self.given.remove(&(ped, weapon));
+            }
+            self.stow_ended(ped, weapon, ok);
+            // The hand: the copy's player's weapon (a stowed give may have taken it).
+            if let Some(&h) = self.held.get(&ped)
+                && (h == weapon || ok)
+            {
+                self.n.call("SET_CURRENT_PED_WEAPON", &[ped[0], ped[1], u64::from(h), 1, 0, 0, 0, 4]);
+            }
+        }
+    }
+
+    /// One give of a copy's loadout ended; the loadout's line is logged when the last one has.
+    fn stow_ended(&mut self, ped: GameRef, weapon: u32, ok: bool) {
+        let Some(s) = self.stowing.get_mut(&ped) else { return };
+        if !s.left.remove(&weapon) {
+            return;
+        }
+        if !ok {
+            s.failed.push(weapon);
+        }
+        if s.left.is_empty()
+            && let Some(s) = self.stowing.remove(&ped)
+        {
+            let failed: Vec<String> = s.failed.iter().map(|w| format!("{w:#010x}")).collect();
+            ffi::log(&format!(
+                "vimp: loadout: a player's copy was given {} of {} weapons{}",
+                s.asked - s.failed.len(),
+                s.asked,
+                if failed.is_empty() { String::new() } else { format!(" (failed: {})", failed.join(", ")) }
+            ));
         }
     }
 
     /// Larp's give wrapper (VI_GIVE_ITEM_TO_PED_ASYNC, the one VI Menu gives weapons with): the
     /// ped (2 cells), the 48-byte give request (weapon at +0x10, 1 at +0x18, ammo at +0x1C, reason
-    /// 0xE4DF46D5 at +0x24, equip at +0x28), token 0, the task type.
-    fn give_weapon(&mut self, ped: GameRef, weapon: u32) -> bool {
-        if self.give_off || self.given.contains(&(ped, weapon)) {
-            return false;
+    /// 0xE4DF46D5 at +0x24, equip at +0x28: only the weapon the copy is to hold), token 0, the
+    /// task type.
+    fn give_weapon(&mut self, ped: GameRef, weapon: u32) -> Give {
+        if self.given.contains(&(ped, weapon)) {
+            return Give::Had;
         }
-        let mut b = [0u8; 48];
-        b[0x10..0x14].copy_from_slice(&weapon.to_le_bytes());
-        b[0x18..0x1C].copy_from_slice(&1u32.to_le_bytes());
-        b[0x1C..0x20].copy_from_slice(&9999u32.to_le_bytes());
-        b[0x24..0x28].copy_from_slice(&0xE4DF_46D5u32.to_le_bytes());
-        b[0x28..0x2C].copy_from_slice(&1u32.to_le_bytes());
-        let mut a = [0u64; 13];
-        a[0] = ped[0];
-        a[1] = ped[1];
-        for i in 0..6 {
-            a[2 + i] = u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
+        if self.give_off {
+            return Give::Off;
         }
-        a[9] = 0xF80;
-        match crate::look::task_call(GIVE_WRAPPER, &a) {
+        let equip = self.held.get(&ped) == Some(&weapon);
+        match crate::look::task_call(GIVE_WRAPPER, &give_args(ped, weapon, equip)) {
             Ok((task, pin)) => {
-                self.given.insert((ped, weapon));
-                if self.given.len() > 512 {
+                if self.given.len() > 1024 {
                     self.given.clear();
                 }
+                self.given.insert((ped, weapon));
                 self.giving.push((ped, weapon, task, pin, Instant::now()));
-                ffi::log(&format!("vimp: weapons: giving {weapon:#010x} to a player's ped"));
-                true
+                ffi::log(&format!("vimp: weapons: giving {weapon:#010x} to a player's ped{}", if equip { "" } else { " (stowed)" }));
+                Give::Started
             }
             Err(rc) => {
                 if matches!(rc, -2 | -3 | -100) {
                     self.give_off = true;
                     ffi::log(&format!("vimp: weapons: larp has no give wrapper (status {rc}); replicas hold no guns (a larp from 2026-12-07 or later has it)"));
-                } else if !self.give_retry.iter().any(|r| r.0 == ped && r.1 == weapon) {
-                    if rc != ffi::SCRIPT_NOT_READY {
-                        ffi::log(&format!("vimp: weapons: giving {weapon:#x} to a player's ped failed (status {rc}); trying again"));
+                    Give::Off
+                } else {
+                    if !self.give_retry.iter().any(|r| r.0 == ped && r.1 == weapon) {
+                        if rc != ffi::SCRIPT_NOT_READY {
+                            ffi::log(&format!("vimp: weapons: giving {weapon:#x} to a player's ped failed (status {rc}); trying again"));
+                        }
+                        self.give_retry.push((ped, weapon, 0));
                     }
-                    self.give_retry.push((ped, weapon, 0));
+                    Give::Later
                 }
-                false
             }
         }
     }
@@ -723,6 +1193,9 @@ impl LarpGame {
                         self.tame(r);
                     } else {
                         self.n.call("SET_ENTITY_AS_MISSION_ENTITY", &[r[0], r[1], 1, 1]);
+                    }
+                    if s.kind == EntityKind::Vehicle {
+                        self.fresh_cars.push((r, Instant::now()));
                     }
                     Job::Done(r)
                 }
@@ -753,10 +1226,28 @@ impl LarpGame {
     }
 
     fn start(&mut self, s: &Spawn) -> Job {
+        // A new vehicle waits while the title's table of unfinished new vehicles is filling (see
+        // `pending`); it does not count as a refusal.
+        if s.kind == EntityKind::Vehicle
+            && let Some(p) = pending::vehicles()
+        {
+            self.pending_max = self.pending_max.max(p.ids.len() as u32);
+            if !p.room() {
+                if !self.pending_waiting {
+                    self.pending_waiting = true;
+                    ffi::log(&format!("vimp: {} new vehicles are still unfinished in the game's table (of {}): vimp's next car waits", p.ids.len(), p.capacity));
+                }
+                return Job::Retry { at: Instant::now() + std::time::Duration::from_millis(500), tries: s.tries };
+            }
+            self.pending_waiting = false;
+        }
         match self.request(s) {
             Ok((task, pin)) => match Self::task_result(task) {
                 Ok(Some(r)) => {
                     Self::unpin(pin);
+                    if s.kind == EntityKind::Vehicle {
+                        self.fresh_cars.push((r, Instant::now()));
+                    }
                     Job::Done(r)
                 }
                 Ok(None) => Job::Running { task, pin, since: Instant::now() },
@@ -850,6 +1341,7 @@ impl LarpGame {
     /// Lets go of every request (vimp unloading).
     pub fn cancel_spawns(&mut self) {
         self.dresser.cancel(&mut LookCtx(&mut self.n, false));
+        self.bags.clear();
         for s in self.spawns.drain(..) {
             if let Job::Running { pin, .. } = s.job {
                 Self::unpin(pin);
@@ -866,6 +1358,7 @@ impl Game for LarpGame {
     fn local_player(&mut self) -> Option<LocalPlayer> {
         // Once a frame: car look changes made two seconds ago are read back (logged).
         self.car_looks.tick(&mut self.n, Instant::now());
+        self.fits.tick(&mut self.n, &mut carlook::fitted, Instant::now());
         self.sound_horns();
         let ped = self.ped()?;
         let pos = self.coords(ped)?;
@@ -896,6 +1389,10 @@ impl Game for LarpGame {
         }
         if self.flag("IS_PED_JUMPING", ped) {
             fl |= flags::JUMPING;
+        }
+        // Climbing and vaulting both play as a climb on copies (ReVIved-MP's A102 reads both).
+        if self.flag("IS_PED_CLIMBING", ped) || self.flag("IS_PED_VAULTING", ped) {
+            fl |= flags::CLIMBING;
         }
         if self.flag("IS_ENTITY_DEAD", ped) {
             fl |= flags::DEAD;
@@ -957,6 +1454,14 @@ impl Game for LarpGame {
     }
 
     fn delete(&mut self, entity: GameRef) {
+        // A vehicle deleted while in the title's table of unfinished vehicles would stay listed.
+        if self.kinds.get(&entity) == Some(&EntityKind::Vehicle) {
+            self.fresh_cars.retain(|c| c.0 != entity);
+            if pending::check(entity, true) == Some(true) {
+                self.pending_drops += 1;
+                ffi::log("vimp: a car vimp deletes was still in the game's table of unfinished vehicles; taken off first");
+            }
+        }
         let mut r = entity;
         self.n.call("SET_ENTITY_AS_MISSION_ENTITY", &[r[0], r[1], 1, 1]);
         let p = std::ptr::addr_of_mut!(r) as u64;
@@ -1026,8 +1531,12 @@ impl Game for LarpGame {
     /// TASK_JUMP(ped, 0): the game's scripts (a ped by reference; a sequence at
     /// the game's scripts passes 1).
     fn ped_jump(&mut self, ped: GameRef) {
+        let z0 = self.entity_pos(ped).map(|p| p[2]);
         let r = self.n.call("TASK_JUMP", &[ped[0], ped[1], 0]);
         ffi::log(&format!("vimp: a player's copy jumps (TASK_JUMP {})", if r.is_some() { "called" } else { "refused" }));
+        if let Some(z0) = z0 {
+            self.jumps.push((ped, Instant::now(), z0, 0));
+        }
     }
 
     /// Down: SET_PED_CAN_RAGDOLL(ped, 1) (a copy is made with ragdoll off), then
@@ -1035,6 +1544,10 @@ impl Game for LarpGame {
     /// as the title's scripts pass it). Up: _TASK_KNOCKED_OUT_SET_DURATION(ped, 0), then
     /// CLEAR_PED_TASKS(ped, 1, 0) and ragdoll off again.
     fn ped_down(&mut self, ped: GameRef, down: bool) {
+        // A far (simplified) ped has no task part, which TASK_KNOCKED_OUT reads unchecked.
+        if pedguard::has(ped, &pedguard::TASKS) == Some(false) {
+            return;
+        }
         if down {
             self.n.call("SET_PED_CAN_RAGDOLL", &[ped[0], ped[1], 1]);
             self.n.call("TASK_KNOCKED_OUT", &[ped[0], ped[1], (-1i64) as u64, 1]);
@@ -1045,14 +1558,20 @@ impl Game for LarpGame {
         }
     }
 
-    /// Crouch: TASK_DUCK(ped, -1) (open-ended, as the title's scripts pass it); stand: CLEAR_PED_TASKS
-    /// (the walk tasks take over again).
+    /// Crouch: TASK_DUCK(ped, ms) for a little longer than the client re-issues it while the copy
+    /// stands (a walk task replaces it, and it ends by itself when no longer asked for); stand:
+    /// CLEAR_PED_TASKS (the walk tasks take over again).
     fn ped_crouch(&mut self, ped: GameRef, on: bool) {
         if on {
-            self.n.call("TASK_DUCK", &[ped[0], ped[1], (-1i64) as u64]);
+            self.n.call("TASK_DUCK", &[ped[0], ped[1], u64::from(vimp_client::motion::DUCK_MS)]);
         } else {
             self.n.call("CLEAR_PED_TASKS", &[ped[0], ped[1], 1, 0]);
         }
+    }
+
+    /// TASK_CLIMB(ped, 0): the game's climb-or-vault, as for a jump (3 cells).
+    fn ped_climb(&mut self, ped: GameRef) {
+        self.n.call("TASK_CLIMB", &[ped[0], ped[1], 0]);
     }
 
     fn ped_face(&mut self, ped: GameRef, heading: f32) {
@@ -1125,6 +1644,8 @@ impl Game for LarpGame {
             Some(v) => {
                 self.n.call("SET_PED_INTO_VEHICLE", &[ped[0], ped[1], v[0], v[1], i64::from(seat) as u64]);
             }
+            // Not on a ped without the part the command reads unchecked (see `pedguard`).
+            None if pedguard::has(ped, &pedguard::CLEAR_TASKS) == Some(false) => {}
             None => {
                 self.n.call("CLEAR_PED_TASKS_IMMEDIATELY", &[ped[0], ped[1], 0, 0]);
             }
@@ -1155,7 +1676,16 @@ impl Game for LarpGame {
         let vel = self.physics_velocity(entity, vel);
         let health = self.n.call("GET_ENTITY_HEALTH", &[entity[0], entity[1]]).map_or(0, |r| (r[0] as u32 as i32).clamp(0, 65535) as u16);
         let dead = self.flag("IS_ENTITY_DEAD", entity);
-        Some(EntityState { time_ms: self.uptime_ms() as u32, pos, rot, vel, health, flags: if dead { entity_flags::DEAD } else { 0 }, ..Default::default() })
+        // Down: a living ped of ours ragdolling (IS_PED_RAGDOLL, as the title's scripts call it),
+        // asked only of a ped with its task part (a far, simplified ped lacks parts such reads use).
+        let down = self.npc_down
+            && !dead
+            && self.kinds.get(&entity) != Some(&EntityKind::Vehicle)
+            && self.flag("IS_ENTITY_A_PED", entity)
+            && pedguard::has(entity, &pedguard::TASKS) == Some(true)
+            && self.flag("IS_PED_RAGDOLL", entity);
+        let flags = if dead { entity_flags::DEAD } else if down { entity_flags::DOWN } else { 0 };
+        Some(EntityState { time_ms: self.uptime_ms() as u32, pos, rot, vel, health, flags, ..Default::default() })
     }
 
     fn drive_entity(&mut self, entity: GameRef, target: &EntityState, snap: bool) {
@@ -1180,6 +1710,15 @@ impl Game for LarpGame {
             self.n.call("EXPLODE_VEHICLE", &[entity[0], entity[1], 1, 0, killer[0], killer[1]]);
             return;
         }
+        // A far (simplified) ped without a health part takes the game down here (see `pedguard`):
+        // left as it is (a player's copy is put right on a later pass; a hit on such an NPC is lost).
+        if self.health_guard && pedguard::has(entity, &pedguard::HEALTH) == Some(false) {
+            self.no_health_part += 1;
+            if self.no_health_part.is_power_of_two() {
+                ffi::log(&format!("vimp: a far ped has no health part: not set ({} so far)", self.no_health_part));
+            }
+            return;
+        }
         self.n.call("SET_ENTITY_HEALTH", &[entity[0], entity[1], health.max(0) as u32 as u64, killer[0], killer[1], 1, 1]);
     }
 
@@ -1190,6 +1729,11 @@ impl Game for LarpGame {
 
     /// HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY(victim, attacker, 1, 1): the game's scripts.
     fn damaged_by(&mut self, victim: GameRef, attacker: GameRef) -> bool {
+        // A simplified ped (far off) lacks the part the command reads unchecked (see `pedguard`);
+        // victim and attacker both, when peds.
+        if pedguard::has(victim, &pedguard::DAMAGE) == Some(false) || pedguard::has(attacker, &pedguard::DAMAGE) == Some(false) {
+            return false;
+        }
         self.n.call("HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY", &[victim[0], victim[1], attacker[0], attacker[1], 1, 1]).is_some_and(|r| r[0] & 0xFF != 0)
     }
 
@@ -1201,10 +1745,42 @@ impl Game for LarpGame {
     /// Peds: APPLY_DAMAGE_TO_PED(ped, damage, bone -1, source ped, 1, weapon):
     /// the game's scripts (1000, -1, source, 1, 0x4C9EF866). Others: their health
     /// less the damage (SET_ENTITY_HEALTH, above).
+    ///
+    /// A ped not ours to play (an NPC we own) hit by another player's weapon takes it as a
+    /// bullet from one metre off on the shooter's side, owned by the shooter's copy (ReVIved-MP's
+    /// A119; see `hitcheck`), so it reacts as to a shot. Either way the ped is looked at
+    /// [`hitcheck::CHECK_AFTER`] later and set by hand if the damage did not take.
     fn apply_damage(&mut self, entity: GameRef, kind: EntityKind, amount: i32, attacker: GameRef, weapon: u32) {
-        if kind == EntityKind::Ped && self.n.get("APPLY_DAMAGE_TO_PED").is_some() {
-            let w = if weapon == 0 { 0x4C9E_F866 } else { weapon };
-            self.n.call("APPLY_DAMAGE_TO_PED", &[entity[0], entity[1], amount.max(0) as u64, (-1i64) as u64, attacker[0], attacker[1], 1, u64::from(w)]);
+        let amount = amount.max(0);
+        if kind == EntityKind::Ped && self.health_guard && pedguard::has(entity, &pedguard::HEALTH) == Some(false) {
+            // As in `set_health`: nothing to take the damage yet.
+            return;
+        }
+        if kind == EntityKind::Ped {
+            let before = self.health(entity).filter(|h| *h > 0);
+            let mine = self.ped() == Some(entity);
+            let at = self.entity_pos(entity);
+            let by = (attacker != [0, 0]).then(|| self.entity_pos(attacker)).flatten();
+            let bullet = !mine && weapon != 0 && self.n.get("SHOOT_SINGLE_BULLET_BETWEEN_COORDS").is_some();
+            let mut done = false;
+            if let (true, Some(at), Some(by)) = (bullet, at, by) {
+                let (from, to) = hitcheck::bullet(at, by);
+                self.n.call(
+                    "SHOOT_SINGLE_BULLET_BETWEEN_COORDS",
+                    &[pack_xy(from[0], from[1]), f2c(from[2]), pack_xy(to[0], to[1]), f2c(to[2]), amount as u64, 1, u64::from(weapon), attacker[0], attacker[1], 1, f2c(-1.0), 0],
+                );
+                done = true;
+            } else if self.n.get("APPLY_DAMAGE_TO_PED").is_some() {
+                let w = if weapon == 0 { 0x4C9E_F866 } else { weapon };
+                self.n.call("APPLY_DAMAGE_TO_PED", &[entity[0], entity[1], amount as u64, (-1i64) as u64, attacker[0], attacker[1], 1, u64::from(w)]);
+                done = true;
+            }
+            if let Some(h) = before {
+                if !done || !self.hits.add(entity, h, amount, attacker, Instant::now()) {
+                    // Nothing to fire it with, or too many waiting: set now.
+                    self.set_health(entity, h - amount, attacker);
+                }
+            }
             return;
         }
         if let Some(h) = self.health(entity) {
@@ -1214,15 +1790,103 @@ impl Game for LarpGame {
 
     /// SET_CURRENT_PED_WEAPON(ped, hash, 1, 0, 0, 0, 4): the game's scripts (417
     /// calls in the scripts pass 1 as the third argument). A replica ped that does not own the
-    /// weapon may refuse it (GIVE_WEAPON_TO_PED is not in this build's name table).
+    /// weapon may refuse it (GIVE_WEAPON_TO_PED is not in this build's name table), so it is
+    /// given first and held once the give is done (pump_gives). 0 (its player put the weapon
+    /// away): the unarmed one, which every ped has.
     fn ped_weapon(&mut self, ped: GameRef, weapon: u32) {
-        if weapon == 0 {
+        let unarmed = self.unarmed(ped);
+        let put_away = weapon == 0 || weapon == unarmed || weapon == UNARMED;
+        let w = if put_away { unarmed } else { weapon };
+        if self.held.len() > 256 {
+            self.held.clear();
+        }
+        self.held.insert(ped, w);
+        if put_away || self.give_weapon(ped, w) == Give::Had {
+            self.n.call("SET_CURRENT_PED_WEAPON", &[ped[0], ped[1], u64::from(w), 1, 0, 0, 0, 4]);
+        }
+        // SET_CURRENT_PED_WEAPON(unarmed) alone left the gun in a copy's hand after its player
+        // holstered (2026-12-09): hide the held weapon too, and show it again when one is drawn.
+        // SET_PED_CURRENT_WEAPON_VISIBLE(ped, visible, deselect, 1, 1).
+        self.n.call("SET_PED_CURRENT_WEAPON_VISIBLE", &[ped[0], ped[1], u64::from(!put_away), u64::from(put_away), 1, 1]);
+        ffi::log(&format!("vimp: weapons: a player's copy {} {w:#010x}", if put_away { "puts away to" } else { "draws" }));
+    }
+
+    /// The pointing gesture ([`point_clip`]), upper body only, the arm turned to `at` by IK
+    /// every frame while it points.
+    fn ped_point(&mut self, ped: GameRef, at: Option<[f32; 3]>) {
+        let Some(at) = at else {
+            if let Some(p) = self.pointing.remove(&ped)
+                && p.started
+            {
+                self.stop_point(ped, p.dict, p.clip);
+            }
+            return;
+        };
+        if let Some(p) = self.pointing.get_mut(&ped) {
+            p.at = at;
+            if p.started {
+                self.aim_arm(ped, at);
+            }
             return;
         }
-        // Owned first (given), then held once the give is done (pump_gives).
-        if !self.give_weapon(ped, weapon) {
-            self.n.call("SET_CURRENT_PED_WEAPON", &[ped[0], ped[1], u64::from(weapon), 1, 0, 0, 0, 4]);
+        let model = self.model(ped);
+        let male = self.n.call("IS_PED_MALE", &[ped[0], ped[1]]).is_none_or(|r| r[0] & 0xFF != 0);
+        let (d, c) = point_clip(model, male);
+        let (dict, clip) = (vimp_proto::model::joaat(d), vimp_proto::model::joaat(c));
+        self.n.call("REQUEST_ANIM_DICT", &[u64::from(dict)]);
+        let long_ago = Instant::now().checked_sub(POINT_CHECK).unwrap_or_else(Instant::now);
+        self.pointing.insert(ped, Point { dict, clip, started: false, since: Instant::now(), checked: long_ago, at });
+        self.pump_points();
+    }
+
+    fn point_target(&mut self) -> Option<[f32; 3]> {
+        let ped = self.ped()?;
+        let heading = self.heading(ped);
+        self.camera_ray(heading, POINT_RANGE)
+    }
+
+    fn other_menu_open(&mut self) -> bool {
+        let f = *self.vimenu_open.get_or_insert_with(ffi::vimenu_menu_open);
+        // SAFETY: VI Menu's export, no arguments.
+        f.is_some_and(|f| unsafe { f() } != 0)
+    }
+
+    fn carried_weapons(&mut self, ped: GameRef) -> Option<Vec<u32>> {
+        if !self.flag("DOES_ENTITY_EXIST", ped) {
+            return None;
         }
+        let mut v = Vec::new();
+        for w in crate::weapons::ALL {
+            match self.has_weapon(ped, w) {
+                Some(true) => v.push(w),
+                Some(false) => {}
+                None => return None,
+            }
+        }
+        Some(v)
+    }
+
+    fn stow_weapons(&mut self, ped: GameRef, weapons: &[u32]) -> vimp_client::loadout::Stowed {
+        let mut out = vimp_client::loadout::Stowed::default();
+        let mut left = std::collections::HashSet::new();
+        for &w in weapons {
+            if w == 0 || w == UNARMED {
+                continue;
+            }
+            if self.given.contains(&(ped, w)) {
+                out.had += 1;
+            } else if self.give_off {
+                out.failed += 1;
+            } else if left.insert(w) {
+                self.stow_queue.push_back((ped, w));
+                out.given += 1;
+            }
+        }
+        if !left.is_empty() {
+            let asked = left.len();
+            self.stowing.insert(ped, Stowing { left, asked, failed: Vec::new() });
+        }
+        out
     }
 
     /// SHOOT_SINGLE_BULLET_BETWEEN_COORDS(from, to, damage, 1, weapon, owner ped, 1, -1.0, 0):
@@ -1236,9 +1900,59 @@ impl Game for LarpGame {
         );
     }
 
+    /// As [`Self::fire_shot`], with `damage` in the bullet (the scripts' calls pass 1 to 100).
+    fn fire_bullet(&mut self, shooter: GameRef, from: [f32; 3], to: [f32; 3], weapon: u32, damage: i32) {
+        let w = if weapon == 0 { 0x2F82_4957 } else { weapon };
+        self.n.call(
+            "SHOOT_SINGLE_BULLET_BETWEEN_COORDS",
+            &[pack_xy(from[0], from[1]), f2c(from[2]), pack_xy(to[0], to[1]), f2c(to[2]), damage.max(0) as u64, 1, u64::from(w), shooter[0], shooter[1], 1, f2c(-1.0), 0],
+        );
+    }
+
+    /// Turned to its aim; with `aim_pose`, also the aiming stance: this build has no aim-at-coord
+    /// task, so (after ReVIved-MP's A91/A105, DerpyLeader) the go-to-while-aiming task with a goal
+    /// 4 m along the aim and move ratio 0, which holds the stance standing. 13 cells: ped (2), goal
+    /// (xy, z), aim (xy, z), move ratio, stop radius, an int, flags, a hash (the firing pattern,
+    /// read only with flag 0x40), an entity the goal is relative to (2; zero: none). The title's
+    /// scripts pass e.g. 1.0, 0.5, 34, 132, 0xD6FF6D61, ped the game's scripts;
+    /// with the int, flags and hash 0 it aims without firing. Given again when the aim moves more
+    /// than 0.75 m or after 2 s; aiming over, CLEAR_PED_TASKS.
     fn ped_aim(&mut self, ped: GameRef, at: Option<[f32; 3]>, heading: f32) {
-        if at.is_some() {
-            self.set_heading(ped, heading);
+        let Some(at) = at else {
+            if self.aims.remove(&ped).is_some() && pedguard::has(ped, &pedguard::CLEAR_TASKS) != Some(false) {
+                self.n.call("CLEAR_PED_TASKS", &[ped[0], ped[1], 1, 0]);
+            }
+            return;
+        };
+        self.set_heading(ped, heading);
+        if !self.aim_pose {
+            return;
+        }
+        let due = self.aims.get(&ped).is_none_or(|(was, t)| {
+            let moved = ((was[0] - at[0]).powi(2) + (was[1] - at[1]).powi(2) + (was[2] - at[2]).powi(2)).sqrt();
+            moved > 0.75 || t.elapsed() >= Duration::from_secs(2)
+        });
+        if !due || pedguard::has(ped, &pedguard::TASKS) == Some(false) {
+            return;
+        }
+        let Some(pos) = self.entity_pos(ped) else { return };
+        let d = [at[0] - pos[0], at[1] - pos[1]];
+        let len = d[0].hypot(d[1]).max(0.01);
+        let goal = [pos[0] + d[0] / len * 4.0, pos[1] + d[1] / len * 4.0, pos[2]];
+        let mut a = [0u64; 13];
+        a[0] = ped[0];
+        a[1] = ped[1];
+        a[2] = pack_xy(goal[0], goal[1]);
+        a[3] = f2c(goal[2]);
+        a[4] = pack_xy(at[0], at[1]);
+        a[5] = f2c(at[2]);
+        a[6] = f2c(0.0);
+        a[7] = f2c(0.5);
+        if self.n.call("TASK_GO_TO_COORD_WHILE_AIMING_AT_COORD", &a).is_some() || !self.aims.contains_key(&ped) {
+            if self.aims.is_empty() {
+                ffi::log("vimp: a player's copy takes the aiming stance (aim_pose)");
+            }
+            self.aims.insert(ped, (at, Instant::now()));
         }
     }
 
@@ -1329,6 +2043,18 @@ impl Game for LarpGame {
             // Only listed for `share_props` (thousands, each a new script reference).
             EntityKind::Object => ffi::SHVI_ENTITY_OBJECT,
         };
+        // Each listed object keeps a script reference until it is gone, from a fixed pool the
+        // title traps on when it runs dry (see `pending`): no object listing while it is filling.
+        if kind == EntityKind::Object
+            && let Some(u) = pending::ref_pool_use()
+            && u > pending::REF_POOL_MAX_USE
+        {
+            if !self.refs_told {
+                self.refs_told = true;
+                ffi::log(&format!("vimp: share_props: the game's script references are {:.0}% used; objects are not listed until that drops", u * 100.0));
+            }
+            return None;
+        }
         if !self.lists {
             return None;
         }
@@ -1452,6 +2178,78 @@ impl Game for LarpGame {
         (0..max.clamp(0, 15) as i8).find(|&seat| self.n.call("IS_VEHICLE_SEAT_FREE", &[v[0], v[1], i64::from(seat) as u64]).is_some_and(|r| r[0] & 0xFF != 0))
     }
 
+    /// GET_VEHICLE_PED_IS_ENTERING(ped, 0) and GET_SEAT_PED_IS_TRYING_TO_ENTER(ped), called as
+    /// ReVIved-MP's jack guard calls them on this build (not yet seen here: `jack_guard = 0` turns
+    /// it off). Asked only of the local player, four times a second.
+    fn entering(&mut self, ped: GameRef) -> Option<(GameRef, i8)> {
+        if !self.jack_guard {
+            return None;
+        }
+        let r = self.n.call("GET_VEHICLE_PED_IS_ENTERING", &[ped[0], ped[1], 0])?;
+        let v = [r[0], r[1]];
+        if v == [0, 0] {
+            return None;
+        }
+        let seat = self.n.call("GET_SEAT_PED_IS_TRYING_TO_ENTER", &[ped[0], ped[1]])?[0] as u32 as i32;
+        (-1..=15).contains(&seat).then_some((v, seat as i8))
+    }
+
+    /// GET_PED_IN_VEHICLE_SEAT(v, seat).
+    fn seat_occupant(&mut self, vehicle: GameRef, seat: i8) -> Option<GameRef> {
+        let r = self.n.call("GET_PED_IN_VEHICLE_SEAT", &[vehicle[0], vehicle[1], i64::from(seat) as u64])?;
+        let p = [r[0], r[1]];
+        (p != [0, 0]).then_some(p)
+    }
+
+    /// TASK_FLEE_PED(ped, from (2 cells), 0, 0) on the game's own peds on foot near `at`, found
+    /// by `closest_ambient` (no copies, no players) at the shot and at 8 points on rings of 10 and
+    /// 20 m (nine GET_CLOSEST_PED calls, never a listing of every ped), up to 12 a shot and each at most
+    /// once in 15 s, with the task part checked first. ReVIved-MP (A116) found this build's people
+    /// don't react to a scripted shot, and calls the task so (its handler at RVA 0x44C5260 takes a
+    /// value and a flag word, both 0). Not yet seen in vimp: `npc_scare = 0` turns it off.
+    fn scare_peds(&mut self, from: GameRef, at: [f32; 3], radius: f32) -> usize {
+        if !self.npc_scare {
+            return 0;
+        }
+        let ring = |r: f32, i: usize| {
+            let a = i as f32 * std::f32::consts::FRAC_PI_4;
+            [at[0] + r * a.cos(), at[1] + r * a.sin(), at[2]]
+        };
+        let r1 = radius / 3.0;
+        let points: Vec<([f32; 3], f32)> = std::iter::once((at, r1))
+            .chain((0..4).map(|i| (ring(r1, 2 * i), r1)))
+            .chain((0..4).map(|i| (ring(2.0 * r1, 2 * i + 1), r1)))
+            .collect();
+        let mut peds: Vec<GameRef> = Vec::new();
+        for (p, r) in points {
+            if let Some(e) = self.closest_ambient(EntityKind::Ped, p, r)
+                && !peds.contains(&e)
+            {
+                peds.push(e);
+            }
+        }
+        self.scared.retain(|_, t| t.elapsed() < Duration::from_secs(60));
+        let mut n = 0;
+        for p in peds {
+            if n >= 12 {
+                break;
+            }
+            if self.scared.get(&p).is_some_and(|t| t.elapsed() < Duration::from_secs(15)) || self.ped_vehicle(p).is_some() || pedguard::has(p, &pedguard::TASKS) != Some(true) {
+                continue;
+            }
+            self.n.call("TASK_FLEE_PED", &[p[0], p[1], from[0], from[1], 0, 0]);
+            self.scared.insert(p, Instant::now());
+            n += 1;
+        }
+        n
+    }
+
+    /// CLEAR_PED_TASKS(ped, 0, 0): the local player stops getting in (no copy here: a copy's
+    /// tasks part is checked where it is cleared).
+    fn stop_tasks(&mut self, ped: GameRef) {
+        self.n.call("CLEAR_PED_TASKS", &[ped[0], ped[1], 0, 0]);
+    }
+
     /// SET_ENTITY_AS_MISSION_ENTITY(v, 1, 1), as for vimp's own spawns, unless a script holds it
     /// already (IS_ENTITY_A_MISSION_ENTITY: the protagonist's car stays its script's).
     fn adopt_vehicle(&mut self, vehicle: GameRef) {
@@ -1570,7 +2368,21 @@ impl Game for LarpGame {
                 _ => d.petrol_health = h,
             }
         }
-        if let Some(looks) = self.car_looks.read(&mut self.n, v, Instant::now()) {
+        // The whole fitted list when it can be read (it holds the recipes too), else the recipes.
+        let now = Instant::now();
+        if self.car_fitted && self.fitted_read.get(&v).is_none_or(|(at, _)| now.duration_since(*at) >= Duration::from_secs(3)) {
+            self.fitted_read.retain(|_, (at, _)| now.duration_since(*at) < Duration::from_secs(30));
+            self.fitted_read.insert(v, (now, carlook::fitted(v)));
+        }
+        if let Some(items) = self.fitted_read.get(&v).and_then(|(_, f)| f.clone()) {
+            let due = self.fitted_sent.get(&v).is_none_or(|(at, sent)| *sent != items || now.duration_since(*at) >= FITTED_RESEND);
+            if due {
+                self.fitted_sent.retain(|_, (at, _)| now.duration_since(*at) < Duration::from_secs(60));
+                self.fitted_sent.insert(v, (now, items.clone()));
+                d.has |= detail::FITTED;
+                d.fitted = items;
+            }
+        } else if let Some(looks) = self.car_looks.read(&mut self.n, v, now) {
             d.has |= detail::LOOKS;
             d.looks = looks;
         }
@@ -1612,6 +2424,9 @@ impl Game for LarpGame {
             }
             VehicleOp::PetrolHealth(h) => {
                 self.n.call("SET_VEHICLE_PETROL_TANK_HEALTH", &[a, b, f2c(h)]);
+            }
+            VehicleOp::Fitted(ref items) => {
+                self.fits.set(v, items.clone(), Instant::now());
             }
             VehicleOp::Look { category, recipe } => {
                 self.car_looks.apply(&mut self.n, v, category, recipe, Instant::now());
@@ -1695,11 +2510,80 @@ impl Game for LarpGame {
     /// The scripts' own restore: PAUSE_CLOCK(0, 0) (as above); CLEAR_WEATHER_TYPE_PERSIST(),
     /// CLEAR_OVERRIDE_WEATHER(), _SET_WEATHER_TYPE_FROZEN(0) the game's scripts.
     fn worn_look(&mut self, ped: GameRef) -> Option<Vec<u64>> {
-        self.read_worn(ped)
+        let mut items = self.read_worn(ped)?;
+        if self.bag_sync && !self.bag_off {
+            if self.bag_read.is_none_or(|(t, _)| t.elapsed() >= bag::READ_EVERY) {
+                // A marker file is kept while the first read runs: found at the next start, that
+                // read stopped the game, and bags are not read again.
+                let marker = self.look_marker.as_ref().map(|m| m.with_file_name("vimp-bag-check.tmp"));
+                let first = self.bag_read.is_none();
+                if first && let Some(m) = &marker {
+                    if m.exists() {
+                        self.bag_off = true;
+                        let _ = std::fs::remove_file(m);
+                        ffi::log("vimp: bags: reading your bag stopped the game last time; carried bags are not sent this session");
+                        return Some(items);
+                    }
+                    let _ = std::fs::write(m, b"vimp was reading your outfit's assets\n");
+                }
+                let r = bag::read_refs(ped).and_then(|refs| bag::carried(&refs));
+                if first && let Some(m) = &marker {
+                    let _ = std::fs::remove_file(m);
+                }
+                if r != self.bag_read.and_then(|b| b.1) {
+                    ffi::log(&match r {
+                        Some(r) => format!("vimp: bags: you carry {:08x}.{:08x}.{:08x}; others will see it", r[0], r[1], r[2]),
+                        None => "vimp: bags: you carry no bag".into(),
+                    });
+                }
+                self.bag_read = Some((Instant::now(), r));
+            }
+            if let Some(r) = self.bag_read.and_then(|b| b.1) {
+                // First, so the look's cap never cuts it.
+                items.splice(0..0, bag::tag(r));
+            }
+        }
+        Some(items)
+    }
+
+    /// The outfit asset an NPC we own was dressed from (`bag::worn_from`), read with the capture
+    /// only when the ped still exists and has its clothing part (A126). The first
+    /// [`NPC_OUTFIT_MARKED`] reads keep a marker file, as the bag read does: left behind, a read
+    /// stopped the game, and NPC outfits are not read that session.
+    fn npc_outfit(&mut self, ped: GameRef) -> Option<[u32; 3]> {
+        if !self.npc_outfits || self.npc_outfit_off || !self.flag("DOES_ENTITY_EXIST", ped) || self.flag("IS_ENTITY_DEAD", ped) {
+            return None;
+        }
+        let marker = (self.npc_outfit_reads < NPC_OUTFIT_MARKED).then(|| self.look_marker.as_ref().map(|m| m.with_file_name("vimp-npc-outfit-check.tmp"))).flatten();
+        if let Some(m) = &marker {
+            if m.exists() {
+                self.npc_outfit_off = true;
+                let _ = std::fs::remove_file(m);
+                ffi::log("vimp: outfits: reading an NPC's outfit stopped the game last time; NPC copies keep the game's own look this session");
+                return None;
+            }
+            let _ = std::fs::write(m, b"vimp was reading an NPC's outfit assets\n");
+        }
+        let r = bag::read_refs(ped).and_then(|refs| bag::worn_from(&refs));
+        if let Some(m) = &marker {
+            let _ = std::fs::remove_file(m);
+        }
+        self.npc_outfit_reads += 1;
+        r
+    }
+
+    fn dress_npc(&mut self, ped: GameRef, outfit: [u32; 3]) {
+        if self.npc_outfits {
+            self.outfits.set(ped, Some(outfit));
+        }
     }
 
     fn apply_look(&mut self, ped: GameRef, items: &[u64]) {
-        self.dresser.push(ped, items);
+        let (items, r) = bag::split(items);
+        self.dresser.push(ped, &items);
+        if self.bag_sync {
+            self.bags.set(ped, r);
+        }
     }
 
     fn release_world(&mut self) {
@@ -1721,6 +2605,38 @@ impl Game for LarpGame {
         if let Some(ped) = self.ped() {
             self.n.call("CLEAR_PLAYER_WANTED_LEVEL", &[ped[0], ped[1]]);
         }
+    }
+
+    /// GET_CURRENT_PED_WEAPON, GET_PED_RELATIONSHIP_GROUP_HASH(ped) against the cop group,
+    /// GET_CURRENT_TARGET_FOR_PED(ped) -> entity, and the rounds for the weapon. Only for a ped
+    /// with its task part (`pedguard::TASKS`): officers in cars and far peds can lack parts.
+    fn ped_combat(&mut self, ped: GameRef) -> Option<vimp_client::police::PedCombat> {
+        if pedguard::has(ped, &pedguard::TASKS) != Some(true) {
+            return None;
+        }
+        let weapon = self.weapon_in_hand(ped);
+        let police = self.n.call("GET_PED_RELATIONSHIP_GROUP_HASH", &[ped[0], ped[1]]).is_some_and(|r| r[0] as u32 == REL_GROUP_COP);
+        let target = self.n.call("GET_CURRENT_TARGET_FOR_PED", &[ped[0], ped[1]]).map(|r| [r[0], r[1]]).filter(|t| *t != [0, 0]);
+        let ammo = if weapon != 0 { self.ammo(ped, weapon) } else { None };
+        Some(vimp_client::police::PedCombat { weapon, target, police, ammo })
+    }
+
+    /// TASK_COMBAT_PED(ped, target, 0, 16, 0, 0), on a ped with the parts the task-giving code
+    /// reads unchecked (`pedguard`).
+    fn task_combat(&mut self, ped: GameRef, target: GameRef) {
+        if [&pedguard::TASKS, &pedguard::TASK_GIVE_A, &pedguard::TASK_GIVE_B].iter().any(|p| pedguard::has(ped, p) != Some(true)) {
+            return;
+        }
+        self.n.call("TASK_COMBAT_PED", &[ped[0], ped[1], target[0], target[1], 0, 16, 0, 0]);
+    }
+
+    /// GET_MAX_WANTED_LEVEL() / SET_MAX_WANTED_LEVEL(level).
+    fn max_wanted(&mut self) -> Option<u8> {
+        self.n.call("GET_MAX_WANTED_LEVEL", &[]).map(|r| (r[0] as u32).min(6) as u8)
+    }
+
+    fn set_max_wanted(&mut self, level: u8) {
+        self.n.call("SET_MAX_WANTED_LEVEL", &[u64::from(level)]);
     }
 
     /// BLIP_ADD_FOR_ENTITY(style, entity, 0xEA2BE367, 0, 0, 0, 1), with the style and arguments
@@ -1759,6 +2675,25 @@ impl Game for LarpGame {
             self.set_heading(ped, heading);
         }
         self.last_local = None;
+    }
+
+    /// HAS_COLLISION_LOADED_AROUND_ENTITY(ped): the title's call sites pass the entity's two
+    /// cells the game's scripts, `v_00828C_0`).
+    fn ground_loaded(&mut self) -> bool {
+        if !self.teleport_wait {
+            return true;
+        }
+        let Some(ped) = self.ped() else { return true };
+        self.n.call("HAS_COLLISION_LOADED_AROUND_ENTITY", &[ped[0], ped[1]]).is_none_or(|r| r[0] & 0xFF != 0)
+    }
+
+    /// FREEZE_ENTITY_POSITION(ped, on): as the title's scripts call it (entity, 1).
+    fn hold_local(&mut self, on: bool) {
+        if !self.teleport_wait {
+            return;
+        }
+        let Some(ped) = self.ped() else { return };
+        self.n.call("FREEZE_ENTITY_POSITION", &[ped[0], ped[1], u64::from(on)]);
     }
 
     fn show_menu(&mut self, text: Option<&str>) {
@@ -1831,6 +2766,58 @@ impl Game for LarpGame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn f32_at(b: &[u8], off: usize) -> f32 {
+        f32::from_le_bytes(b[off..off + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn point_block_and_give_request() {
+        let b = point_params(0x6CEC_3DA5, 0x1234_5678);
+        assert_eq!(&b[0x08..0x10], &[0xA5, 0x3D, 0xEC, 0x6C, 0x78, 0x56, 0x34, 0x12]);
+        assert_eq!((f32_at(&b, 0x10), f32_at(&b, 0x14), f32_at(&b, 0x18)), (POINT_HOLD_PHASE, 0.0, 1.0), "held at the arm-out frame");
+        assert_eq!(&b[0x1C..0x20], &0x35B1_D869u32.to_le_bytes(), "upper body filter");
+        assert_eq!((f32_at(&b, 0x20), f32_at(&b, 0x24)), (0.15, 0.125), "blends in seconds");
+        assert_eq!(&b[0x28..0x2C], &(-1i32).to_le_bytes());
+        assert_eq!(b[0x38], 0, "not looped");
+        assert_eq!(b[0x40], 1, "a secondary task: the legs keep walking");
+        assert_eq!(u64::from_le_bytes(b[0x48..0x50].try_into().unwrap()), 1 << 15);
+        assert_eq!(f32_at(&b, 0x50), -1.0);
+        assert_eq!(b[0x89], 1, "a held pose");
+        let a = give_args([7, 8], 0xCCCA_787D, false);
+        assert_eq!((a[0], a[1], a[9]), (7, 8, 0xF80));
+        assert_eq!(a[2 + 2] as u32, 0xCCCA_787D, "weapon at +0x10");
+        assert_eq!((a[2 + 3] as u32, (a[2 + 3] >> 32) as u32), (1, 9999), "ammo mode, ammo");
+        assert_eq!((a[2 + 4] >> 32) as u32, 0xE4DF_46D5, "slot at +0x24");
+        assert_eq!(a[2 + 5] as u32, 0, "stowed: equip 0 at +0x28");
+        assert_eq!(give_args([7, 8], 1, true)[2 + 5] as u32, 1, "in hand: equip 1");
+    }
+
+    /// Without larp nothing is given: a loadout's gives end (failed) and its line is logged, the
+    /// queue empties.
+    #[test]
+    fn a_loadout_ends_without_larp() {
+        let mut g = LarpGame::new();
+        let s = g.stow_weapons([1, 2], &[0x5875_B5DC, 0x6B99_2EEE, 0, UNARMED]);
+        assert_eq!((s.given, s.had, s.failed), (2, 0, 0), "queued; zero and unarmed left out");
+        assert_eq!(g.stow_queue.len(), 2);
+        g.pump_spawns();
+        assert!(g.stow_queue.is_empty() && g.stowing.is_empty() && g.giving.is_empty());
+    }
+
+    #[test]
+    fn point_clips() {
+        assert_eq!(vimp_proto::model::model_key("player_story000_01"), JASON);
+        assert_eq!(vimp_proto::model::model_key("player_story000_00"), LUCIA);
+        assert_eq!(point_clip(JASON, true).1, "j_neutr_point_frontmid_r_001");
+        // The dictionaries' hashes as the scripts have them.
+        assert_eq!(vimp_proto::model::joaat(point_clip(JASON, true).0), 0x6CEC_3DA5);
+        assert_eq!(vimp_proto::model::joaat(point_clip(LUCIA, false).0), 0xB339_6858);
+        assert_eq!(vimp_proto::model::joaat("upperbody_filter"), UPPERBODY_FILTER);
+        assert_eq!(point_clip(LUCIA, false).1, "lu_neutr_point_frontmid_r_001");
+        assert_eq!(point_clip(1, true), ("gameplay@gestures@amb@male@common@silent@standing", "m_pos_point_frontmid_r_001"));
+        assert_eq!(point_clip(1, false), ("gameplay@gestures@amb@female@common@silent@standing", "f_cheer_point_fronthigh_r_001"));
+    }
 
     #[test]
     fn task_results() {
