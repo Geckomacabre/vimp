@@ -19,8 +19,14 @@ join =
 host = 0
 ; A rendezvous service (host:port) for room codes and hole punching. Empty: none.
 rendezvous =
-; Hosting: also put your server on the rendezvous service's public list (1). Off by default.
+; Hosting: put your server on the internet list (1): the master list (needs license_key) and the
+; rendezvous service's public list (needs rendezvous). Off by default: it makes your IP public.
 public = 0
+; Hosting: your listing key for the master list (as FiveM's sv_licenseKey; see the README's
+; Host a public server). Keep it secret. Empty: the listen server's server.cfg's.
+license_key =
+; Another master list (https). Empty: vimp's.
+master =
 ; Hosting: what the server browser shows about your server. Empty: the listen server's
 ; server.cfg's (sv_hostname, sv_projectDesc, sets tags, sets gametype, sv_icon, sets
 ; banner_detail, sv_maxclients). Tags are comma separated; icon and banner are https addresses of

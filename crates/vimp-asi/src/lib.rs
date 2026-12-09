@@ -241,7 +241,8 @@ impl App {
             banner: self.ini.get("server_banner").to_string(),
             max_players: Some(self.ini.num("server_max_players", 0u16)).filter(|n| *n != 0),
         };
-        match ListenServer::start(&cfg, port, rv, self.ini.flag("public"), listing) {
+        let master = host::MasterIni { license_key: vimp_server::master::LicenseKey::new(self.ini.get("license_key")), master: self.ini.get("master").to_string() };
+        match ListenServer::start(&cfg, port, rv, self.ini.flag("public"), listing, master) {
             Ok(s) => {
                 ffi::log(&format!("vimp: hosting on udp {}", s.addr));
                 self.client.hosting = true;
