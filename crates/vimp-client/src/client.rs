@@ -339,6 +339,8 @@ pub struct Client {
     next_vehicle_warn_ms: u64,
     /// States of the vehicle we sit in sent since the last report, and when the next report is.
     my_vehicle_sent: u32,
+    /// The last cars the local player sat in: never removed to make room for a copy.
+    used_vehicles: Vec<GameRef>,
     next_vehicle_report_ms: u64,
     ents: BTreeMap<u32, NetEnt>,
     /// EntityCreate sent: local id -> the game entity it is for.
@@ -452,6 +454,7 @@ impl Client {
             remotes: BTreeMap::new(),
             next_vehicle_warn_ms: 0,
             my_vehicle_sent: 0,
+            used_vehicles: Vec::new(),
             next_vehicle_report_ms: 0,
             ents: BTreeMap::new(),
             pending_creates: HashMap::new(),
@@ -1828,6 +1831,14 @@ impl Client {
                 w.players.iter().filter(|(id, _)| **id != me).filter_map(|(_, p)| p.state.map(|s| s.pos)).collect()
             };
             let my_vehicle = local.vehicle.map(|v| v.entity);
+            if let Some(v) = my_vehicle
+                && !self.used_vehicles.contains(&v)
+            {
+                self.used_vehicles.push(v);
+                if self.used_vehicles.len() > 8 {
+                    self.used_vehicles.remove(0);
+                }
+            }
             let refs: HashMap<GameRef, u32> = self.ents.iter().filter_map(|(id, e)| if let Slot::Live { entity, .. } = e.slot { Some((entity, *id)) } else { None }).collect();
             let mut g = self.game.borrow_mut();
             for (id, e) in self.ents.iter_mut() {
@@ -2887,8 +2898,21 @@ impl Client {
         let mut taken = self.game_refs();
         taken.retain(|r| !shared.contains_key(r));
         taken.extend(my_vehicle);
+        let mut keep = taken.clone();
+        keep.extend(shared.keys().copied());
+        keep.extend(self.used_vehicles.iter().copied());
         for (id, model, at) in want {
-            let Some(twin) = veh::pick_twin(model, &at, &near, &taken, veh::TWIN_RADIUS) else { continue };
+            let Some(twin) = veh::pick_twin(model, &at, &near, &taken, veh::TWIN_RADIUS) else {
+                // No twin: a parked car of another model on the spot goes first (their A95).
+                let spot = at.last().copied().unwrap_or([0.0; 3]);
+                for b in veh::pick_blockers(spot, &near, &keep, veh::BLOCKER_RADIUS) {
+                    keep.insert(b);
+                    self.pop_known.remove(&b);
+                    self.game.borrow_mut().delete(b);
+                    self.log(&format!("vimp: a parked car stood where vehicle {id} (model {model:#x}) is made: removed first"));
+                }
+                continue;
+            };
             taken.insert(twin);
             if let Some(&n) = shared.get(&twin) {
                 self.drop_population(n);
@@ -2984,7 +3008,7 @@ impl Client {
                     let mut g = self.game.borrow_mut();
                     for _ in 0..pc.probes_per_frame {
                         let Some((e, kind)) = self.pop_doomed.pop() else { break };
-                        if mine.contains(&e) || e == local.ped || local.vehicle.is_some_and(|v| v.entity == e) || !g.exists(e) {
+                        if mine.contains(&e) || e == local.ped || local.vehicle.is_some_and(|v| v.entity == e) || self.used_vehicles.contains(&e) || !g.exists(e) {
                             continue;
                         }
                         if kind == EntityKind::Vehicle
@@ -3013,6 +3037,7 @@ impl Client {
                             && !mine.contains(&e)
                             && e != local.ped
                             && local.vehicle.is_none_or(|v| v.entity != e)
+                            && !self.used_vehicles.contains(&e)
                         {
                             if kind == EntityKind::Vehicle
                                 && let Some(d) = g.vehicle_driver(e)

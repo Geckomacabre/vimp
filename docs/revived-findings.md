@@ -437,13 +437,13 @@ things a few times (A2, A106, A107, A119, A123, B102, B117); both are listed.
 | A91 | Find an aim task for bodies | to check |
 | A92 | Grey areas: native handlers read in the exe | to check |
 | A93 | Two games on one PC; viewer tests | to check |
-| A94, A95 | A world car the other game lacks (a car made inside another) | to check |
+| A94, A95 | A world car the other game lacks (a car made inside another) | taken (T2); vimp already used a same-model car on the spot (twins, 5 m) |
 | A96 | A standing player's changes reach the others late | to check |
 | A97 | Two-game list of small faults | to check |
 | A98 | Gun type (two hashes per held item) | equal (round one, 5b) |
 | A99 | On-foot desync: wandering bodies | taken, the two rules vimp lacked (T1); the rest equal: vimp already places a copy more than `ped_snap` (3 m) off, or stuck for 2 s, or at another height |
 | A100 | Time of day from the server's clock | to check |
-| A101 | Parked cars the same for everyone | to check |
+| A101 | Parked cars the same for everyone | equal, one rule taken (T2): the host's nearest cars, parked or not, are shared, a follower uses its own same-model car on the spot and clears its own others in the area; now never a car the local player used. vimp's default is 12 cars against their 42 (`max_vehicles`) |
 | A102 | Jump, climb, crouch, standing on things | taken (round one, 4) |
 | A103 | Velocity-driven following of walking bodies | to check |
 | A104 | The engine's own network layer is stubbed in this build | to check |
@@ -526,4 +526,29 @@ motion tests still pass.
 **In game.** Stand still next to a car or a wall with the other player's copy pushed off (drive
 into it gently): it should be back on the spot within about a second. Aim while walking: the copy
 should not walk off the wrong way.
+
+## T2. A parked car of another model makes room for a copy (their A95, A101)
+
+**What they found.** [ReVIved-MP](https://github.com/DerpyLeader/ReVIved-MP), A95 and A101: parked
+cars are made by each game on its own, so when a player gets into one, the other game often has a
+different car on that spot, and the copy was made inside it (1 m up; a bumper came off the car
+beside it). They remove a driverless car of another model within about 3 m before making the copy,
+and when clearing a follower's own parked cars they never remove one its player has used.
+
+**What vimp had.** A car of the same model within 5 m of the spot already stands for the other
+player's car (no copy made). A car of another model on the spot was left there and the copy was made
+inside it. Population cleanup spared only the car the local player sat in at that moment.
+
+**What we did.** `vehicle::pick_blockers`: when no same-model car is found, the cars of this game
+within 3 m of where the copy is to be made, with nobody at the wheel, are removed first (logged),
+except vimp's own copies and shared cars and the last 8 cars the local player sat in
+(`used_vehicles`). Population cleanup now spares those 8 cars too.
+
+**Tests.** `vehicle::tests::a_parked_car_of_another_model_on_the_spot_is_cleared` and the loopback
+test `a_parked_car_of_another_model_makes_room_for_a_copy` (Bob's parked car on Ann's spot goes,
+the car Bob drove 1.5 m away stays, one copy made).
+
+**In game.** Get into a parked car the other player's game doesn't have there: their screen should
+show one car on the ground, and their log "a parked car stood where vehicle ... is made: removed
+first". A car you left near that spot must still be there.
 

@@ -244,6 +244,22 @@ pub fn pick_twin(model: u64, at: &[[f32; 3]], near: &[NearVehicle], taken: &Hash
         .map(|(e, _)| e)
 }
 
+/// A car of this game standing where another player's car is to be made, of another model, is
+/// removed first when it is this near (m) and nobody is at its wheel: else the copy is made inside
+/// it (ReVIved-MP's A95, DerpyLeader: a copy made inside a parked car stood 1 m up and knocked a
+/// bumper off the car beside it).
+pub const BLOCKER_RADIUS: f32 = 3.0;
+
+/// The cars of `near` to remove before a copy is made at `at`: within `radius`, nobody at the
+/// wheel, not `keep` (vimp's own replicas and shared cars, the cars the local player used).
+pub fn pick_blockers(at: [f32; 3], near: &[NearVehicle], keep: &HashSet<GameRef>, radius: f32) -> Vec<GameRef> {
+    near.iter()
+        .filter(|v| !v.driven && valid(v.entity) && !keep.contains(&v.entity))
+        .filter(|v| ((v.pos[0] - at[0]).powi(2) + (v.pos[1] - at[1]).powi(2) + (v.pos[2] - at[2]).powi(2)).sqrt() <= radius)
+        .map(|v| v.entity)
+        .collect()
+}
+
 /// A replica vehicle's side: the newest detail from its owner and what its replica shows.
 #[derive(Debug, Clone, Default)]
 pub struct RemoteVehicle {
@@ -499,5 +515,20 @@ mod tests {
         assert_eq!(v.take_ops(0, 0), vec![Lock(1)]);
         v.set_detail(fitted(&[1, 4]));
         assert_eq!(v.take_ops(0, 0), vec![]);
+    }
+
+    #[test]
+    fn a_parked_car_of_another_model_on_the_spot_is_cleared() {
+        let at = [100.0, 200.0, 30.0];
+        let car = |n: u64, model: u64, pos: [f32; 3], driven: bool| NearVehicle { entity: [n, 1], model, pos, driven };
+        let near = [
+            car(1, 8, [101.0, 200.0, 30.0], false),
+            car(2, 9, [100.0, 202.0, 30.0], true),
+            car(3, 8, [104.0, 200.0, 30.0], false),
+            car(4, 8, [100.0, 199.0, 30.0], false),
+        ];
+        let keep: HashSet<GameRef> = [[4, 1]].into_iter().collect();
+        assert_eq!(pick_blockers(at, &near, &keep, BLOCKER_RADIUS), vec![[1, 1]], "not driven, not kept, within 3 m");
+        assert!(pick_blockers(at, &[], &keep, BLOCKER_RADIUS).is_empty());
     }
 }

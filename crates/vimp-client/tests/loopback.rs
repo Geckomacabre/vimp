@@ -240,6 +240,39 @@ fn a_car_both_games_have_is_used_not_copied() {
     assert_eq!(rig.c(b).entity_refs().len(), 1);
 }
 
+/// Ann gets into a car where Bob's game has another model parked: Bob's parked car is removed and
+/// a copy made, not one inside the other (ReVIved-MP's A95). The car Bob drove stays.
+#[test]
+fn a_parked_car_of_another_model_makes_room_for_a_copy() {
+    const OTHER: u64 = 0x1111_2222_3333_4444;
+    let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
+    let a = rig.add("Ann", [100.0, 200.0, 30.0], "");
+    let b = rig.add("Bob", [110.0, 200.0, 30.0], "");
+    rig.until("both joined", |r| r.c(a).phase == Phase::Ready && r.c(b).phase == Phase::Ready);
+    rig.until("Ann's ped at Bob's", |r| !r.c(b).remote_peds().is_empty());
+    let spot = [105.0, 205.0, 30.0];
+    let parked = rig.g(b).make_ambient(EntityKind::Vehicle, OTHER, [106.0, 205.0, 30.0]);
+    // A car Bob drove and left beside the spot: his, kept.
+    let bobs = rig.g(b).make_ambient(EntityKind::Vehicle, OTHER, [105.0, 206.5, 30.0]);
+    rig.g(b).local_vehicle = Some(bobs);
+    rig.run_for(100);
+    rig.g(b).local_vehicle = None;
+    let car = {
+        let mut g = rig.g(a);
+        let c = g.make(EntityKind::Vehicle, CAR, spot, 0.0);
+        g.local_vehicle = Some(c);
+        g.walk(spot, 0.0, [0.0; 3]);
+        c
+    };
+    rig.until("the car is networked", |r| r.c(a).entity_refs().iter().any(|(_, _, g)| *g == Some(car)));
+    let net = rig.c(a).entity_refs().iter().find(|(_, _, g)| *g == Some(car)).unwrap().0;
+    rig.until("Bob's game shows a copy", |r| r.c(b).entity_refs().iter().any(|(id, _, g)| *id == net && g.is_some()));
+    let g = rig.g(b);
+    assert!(!g.entities.contains_key(&parked), "the parked car of another model is gone");
+    assert!(g.entities.contains_key(&bobs), "the car Bob drove stays");
+    assert_eq!(g.of_kind(EntityKind::Vehicle).iter().filter(|(_, e)| e.model == CAR).count(), 1);
+}
+
 /// A car of Bob's game that stood for Ann's is the game's own: when the server drops Ann's record
 /// of it, and when Bob leaves, it stays in Bob's game and can be damaged again (it is not deleted
 /// as a copy would be).
@@ -312,7 +345,8 @@ fn a_shared_ambient_car_can_stand_for_anothers() {
 }
 
 /// Bob's game has a car of the model where Ann gets into hers, but someone of Bob's game sits at
-/// its wheel; another empty car there is of another model: neither stands for Ann's, a copy is made.
+/// its wheel; another empty car there is of another model: neither stands for Ann's, a copy is made
+/// (the empty one of another model is removed first, as on the spot; the driven one stays).
 #[test]
 fn a_driven_or_other_model_car_is_not_taken_for_anothers() {
     const OTHER: u64 = 0x5151;
@@ -342,7 +376,9 @@ fn a_driven_or_other_model_car_is_not_taken_for_anothers() {
     let copy = rig.c(b).entity_refs().iter().find(|(id, _, _)| *id == net).and_then(|e| e.2).unwrap();
     assert!(copy != driven && copy != other, "a copy, not one of Bob's cars");
     assert!(rig.g(b).adopted.is_empty());
-    assert_eq!(rig.g(b).of_kind(EntityKind::Vehicle).len(), 3);
+    assert!(rig.g(b).entities.contains_key(&driven), "a driven car is never removed");
+    assert!(!rig.g(b).entities.contains_key(&other));
+    assert_eq!(rig.g(b).of_kind(EntityKind::Vehicle).len(), 2);
 }
 
 /// Remote motion: tasks mode replays a jump detected from the sender's upward speed and stands
