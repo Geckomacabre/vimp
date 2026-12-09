@@ -4,8 +4,8 @@
 //!   `interval_ms` and sends them (`ClientMsg::Loadout`, reliable) when the set changed; the
 //!   server keeps the last one for late joiners and passes it on.
 //! - A copy is given every weapon of its player's loadout, none put in its hand
-//!   (`Game::stow_weapons`): stowed weapons show on the body (a bag's body, holsters). The weapon in
-//!   hand stays the one its player holds (`PlayerState::weapon`, combat sync).
+//!   (`Game::stow_weapons`). The weapon in hand stays the one its player holds
+//!   (`PlayerState::weapon`, combat sync).
 //! - A copy is given the loadout when it arrives or changes, and again when it is made anew.
 
 use vimp_proto::MAX_LOADOUT;

@@ -298,10 +298,10 @@ mod fuzz {
         let weapons: Vec<u32> = (0..MAX_LOADOUT as u32 + 5).collect();
         let ClientMsg::Loadout { weapons: back } = ClientMsg::decode(&ClientMsg::Loadout { weapons: weapons.clone() }.encode()).unwrap() else { panic!() };
         assert_eq!(back, weapons[..MAX_LOADOUT], "sent capped");
-        // A hostile count (65) is refused, not read.
+        // A hostile count (129) is refused, not read.
         let mut bytes = ServerMsg::Loadout { player: 1, weapons: vec![1; MAX_LOADOUT] }.encode();
-        assert_eq!(bytes[3], MAX_LOADOUT as u8);
-        bytes[3] = MAX_LOADOUT as u8 + 1;
+        assert_eq!(bytes[3..5], [0x80, 0x01], "128 as a varint");
+        bytes[3] = 0x81;
         bytes.extend_from_slice(&[0; 4]);
         assert!(ServerMsg::decode(&bytes).is_err());
         let empty = ServerMsg::Loadout { player: 1, weapons: vec![] };

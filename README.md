@@ -32,7 +32,7 @@ What was **seen in a real two-player game** is kept apart from what is only writ
 | ✅ | Collision with another player's parked bike | Seen working |
 | 🔧 | Clothes on other players | Were naked / missing shoes; now each copy's clothes are read back and put on again until every item is on (next release), not yet seen |
 | 🔧 | Weapons in other players' hands | Were empty-handed; fix in release w, not yet seen |
-| 📝 | Others' copies carry every weapon their player carries (stowed: holsters, a bag's body) and put their weapon away when their player does | New (`share_loadout = 1`, on), not yet seen |
+| 📝 | Others' copies carry every weapon their player carries and put their weapon away when their player does | New (`share_loadout = 1`, on), not yet seen |
 | 📝 | Point: hold B on foot and your character points (as FiveM's B); the others see it | New (`point_key = B`), not yet seen; plays the game's pointing gesture |
 | 🔧 | Standing on another player's moving boat | Knocked you over; fix in release w, the boat can still jerk |
 | 🔧 | Another player's car showing twice | Fix in release y (your game uses the car it already has), not yet seen |

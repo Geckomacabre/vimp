@@ -27,7 +27,7 @@ pub const SERVER_ID: u16 = 0xFFFF;
 /// Most appearance items (clothing, hair) in one look.
 pub const MAX_LOOK_ITEMS: usize = 64;
 /// Most weapons in one loadout.
-pub const MAX_LOADOUT: usize = 64;
+pub const MAX_LOADOUT: usize = 128;
 /// Largest file chunk sent in one message.
 pub const CHUNK: usize = 16 * 1024;
 
@@ -409,7 +409,7 @@ pub enum ClientMsg {
     /// a second each (see [`crate::vehicle`]).
     VehicleDetails(Vec<(u32, VehicleDetail)>),
     /// The weapons this player carries (32-bit hashes, at most [`MAX_LOADOUT`]), sent when they
-    /// change (`share_loadout`): copies carry them too (stowed: a bag shows its body).
+    /// change (`share_loadout`): copies carry them too.
     Loadout { weapons: Vec<u32> },
 }
 

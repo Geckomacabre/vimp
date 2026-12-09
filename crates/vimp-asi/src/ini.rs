@@ -114,8 +114,8 @@ world_sync = 1
 ; model's default look (0). Your worn items are read this often (ms).
 appearance = 1
 appearance_interval_ms = 1000
-; Loadout sync: others' copies of you carry every weapon you carry (stowed: holsters, a bag's
-; body), and yours theirs (1), or only the weapon in hand (0).
+; Loadout sync: others' copies of you carry every weapon you carry, and yours theirs (1), or
+; only the weapon in hand (0).
 share_loadout = 1
 ; Vehicle details: others' cars show their looks (paint, neon, tint, styling), lock, broken
 ; windows, open and broken doors, burst tyres and body/engine health as their owner's game does

@@ -82,6 +82,51 @@ const IK_ARM_R: u64 = 4;
 /// Where a pointing arm aims: this far along the camera (m).
 const POINT_RANGE: f32 = 1000.0;
 
+/// The give wrapper's cells: the ped (2), the 48-byte give request by value (weapon +0x10, ammo
+/// mode 1 at +0x18, ammo +0x1C, slot 0xE4DF46D5 at +0x24, equip +0x28: 1 in hand, 0 stowed),
+/// token 0, the task type.
+fn give_args(ped: GameRef, weapon: u32, equip: bool) -> [u64; 13] {
+    let mut b = [0u8; 48];
+    b[0x10..0x14].copy_from_slice(&weapon.to_le_bytes());
+    b[0x18..0x1C].copy_from_slice(&1u32.to_le_bytes());
+    b[0x1C..0x20].copy_from_slice(&9999u32.to_le_bytes());
+    b[0x24..0x28].copy_from_slice(&0xE4DF_46D5u32.to_le_bytes());
+    b[0x28..0x2C].copy_from_slice(&u32::from(equip).to_le_bytes());
+    let mut a = [0u64; 13];
+    a[0] = ped[0];
+    a[1] = ped[1];
+    for i in 0..6 {
+        a[2 + i] = u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
+    }
+    a[9] = 0xF80;
+    a
+}
+
+/// PLAY_ENTITY_SCRIPTED_ANIM's parameter block for the held point (0x90 bytes as the scripts
+/// fill it, room to spare): dictionary +0x08, clip +0x0C, start phase +0x10, rate +0x14 (0 holds
+/// the pose), weight +0x18, filter +0x1C, blend in/out +0x20/+0x24 (s), duration +0x28 (-1),
+/// anim flags +0x38 (no loop), task flags +0x40 (1: secondary, so the legs keep walking), +0x48
+/// 1 << 15 (with a secondary task on a walking ped), +0x50 -1.0, +0x89 1 (a held pose).
+fn point_params(dict: u32, clip: u32) -> [u8; 0xA0] {
+    let mut b = [0u8; 0xA0];
+    let mut put = |off: usize, v: &[u8]| b[off..off + v.len()].copy_from_slice(v);
+    put(0x08, &dict.to_le_bytes());
+    put(0x0C, &clip.to_le_bytes());
+    put(0x10, &POINT_HOLD_PHASE.to_le_bytes());
+    put(0x14, &0.0f32.to_le_bytes());
+    put(0x18, &1.0f32.to_le_bytes());
+    put(0x1C, &UPPERBODY_FILTER.to_le_bytes());
+    put(0x20, &POINT_BLEND_IN.to_le_bytes());
+    put(0x24, &POINT_BLEND_OUT.to_le_bytes());
+    put(0x28, &(-1i32).to_le_bytes());
+    put(0x38, &0u64.to_le_bytes());
+    put(0x40, &1u64.to_le_bytes());
+    put(0x48, &(1u64 << 15).to_le_bytes());
+    put(0x50, &(-1.0f32).to_le_bytes());
+    put(0x89, &[1]);
+    b
+}
+
 /// The game's own pointing gesture for a ped (dictionary, clip): Jason's and Lucia's own, else
 /// the common male or female one.
 fn point_clip(model: u64, male: bool) -> (&'static str, &'static str) {
@@ -262,6 +307,7 @@ pub struct LarpGame {
     pointing: HashMap<GameRef, Point>,
     /// VI Menu's `vimenu_menu_open` export, looked up once (None: not loaded or too old).
     vimenu_open: Option<Option<unsafe extern "C" fn() -> i32>>,
+    point_replay_told: bool,
     /// The local ped standing on another player's vehicle (a boat's deck): ragdoll off meanwhile.
     steadied: bool,
     steady_told: bool,
@@ -353,6 +399,7 @@ impl LarpGame {
             stowing: HashMap::new(),
             pointing: HashMap::new(),
             vimenu_open: None,
+            point_replay_told: false,
             steadied: false,
             steady_told: false,
             density_told: false,
@@ -739,6 +786,11 @@ impl LarpGame {
                     ffi::log(&format!("vimp: point: gesture {dict:#010x}/{clip:#010x} did not load"));
                 }
             } else if !self.playing_anim(ped, dict, clip) {
+                if !self.point_replay_told {
+                    // Once: a held gesture that reads as not playing is played again (every 250 ms).
+                    self.point_replay_told = true;
+                    ffi::log(&format!("vimp: point: gesture {dict:#010x}/{clip:#010x} stopped playing; played again"));
+                }
                 self.play_point(ped, dict, clip);
             }
         }
@@ -750,22 +802,7 @@ impl LarpGame {
     /// task flags +0x40 (1: secondary), +0x48 1 << 15 (with a secondary task on a walking ped),
     /// +0x50 -1.0, +0x89 1 (a held pose). The gesture is held with the arm out.
     fn play_point(&mut self, ped: GameRef, dict: u32, clip: u32) {
-        let mut b = [0u8; 0xA0];
-        let mut put = |off: usize, v: &[u8]| b[off..off + v.len()].copy_from_slice(v);
-        put(0x08, &dict.to_le_bytes());
-        put(0x0C, &clip.to_le_bytes());
-        put(0x10, &POINT_HOLD_PHASE.to_le_bytes());
-        put(0x14, &0.0f32.to_le_bytes());
-        put(0x18, &1.0f32.to_le_bytes());
-        put(0x1C, &UPPERBODY_FILTER.to_le_bytes());
-        put(0x20, &POINT_BLEND_IN.to_le_bytes());
-        put(0x24, &POINT_BLEND_OUT.to_le_bytes());
-        put(0x28, &(-1i32).to_le_bytes());
-        put(0x38, &0u64.to_le_bytes());
-        put(0x40, &1u64.to_le_bytes());
-        put(0x48, &(1u64 << 15).to_le_bytes());
-        put(0x50, &(-1.0f32).to_le_bytes());
-        put(0x89, &[1]);
+        let b = point_params(dict, clip);
         self.n.call("PLAY_ENTITY_SCRIPTED_ANIM", &[ped[0], ped[1], b.as_ptr() as u64]);
     }
 
@@ -813,6 +850,11 @@ impl LarpGame {
     /// hold is put in its hand. Queued loadout gives start while fewer than GIVES_AT_ONCE run.
     fn pump_gives(&mut self) {
         for (ped, weapon, tries) in std::mem::take(&mut self.give_retry) {
+            if self.giving.len() >= GIVES_AT_ONCE {
+                // No free slot: waits, its tries not counted.
+                self.give_retry.push((ped, weapon, tries));
+                continue;
+            }
             if self.give_weapon(ped, weapon) == Give::Started {
                 continue;
             }
@@ -835,7 +877,9 @@ impl LarpGame {
                 continue;
             }
             match self.give_weapon(ped, weapon) {
-                Give::Started | Give::Later => {}
+                Give::Started => {}
+                // The script thread is not ready: it is in give_retry; the rest wait their turn.
+                Give::Later => break,
                 Give::Had => self.stow_ended(ped, weapon, true),
                 Give::Off => self.stow_ended(ped, weapon, false),
             }
@@ -903,20 +947,7 @@ impl LarpGame {
             return Give::Off;
         }
         let equip = self.held.get(&ped) == Some(&weapon);
-        let mut b = [0u8; 48];
-        b[0x10..0x14].copy_from_slice(&weapon.to_le_bytes());
-        b[0x18..0x1C].copy_from_slice(&1u32.to_le_bytes());
-        b[0x1C..0x20].copy_from_slice(&9999u32.to_le_bytes());
-        b[0x24..0x28].copy_from_slice(&0xE4DF_46D5u32.to_le_bytes());
-        b[0x28..0x2C].copy_from_slice(&u32::from(equip).to_le_bytes());
-        let mut a = [0u64; 13];
-        a[0] = ped[0];
-        a[1] = ped[1];
-        for i in 0..6 {
-            a[2 + i] = u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
-        }
-        a[9] = 0xF80;
-        match crate::look::task_call(GIVE_WRAPPER, &a) {
+        match crate::look::task_call(GIVE_WRAPPER, &give_args(ped, weapon, equip)) {
             Ok((task, pin)) => {
                 if self.given.len() > 1024 {
                     self.given.clear();
@@ -2154,6 +2185,44 @@ impl Game for LarpGame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn f32_at(b: &[u8], off: usize) -> f32 {
+        f32::from_le_bytes(b[off..off + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn point_block_and_give_request() {
+        let b = point_params(0x6CEC_3DA5, 0x1234_5678);
+        assert_eq!(&b[0x08..0x10], &[0xA5, 0x3D, 0xEC, 0x6C, 0x78, 0x56, 0x34, 0x12]);
+        assert_eq!((f32_at(&b, 0x10), f32_at(&b, 0x14), f32_at(&b, 0x18)), (POINT_HOLD_PHASE, 0.0, 1.0), "held at the arm-out frame");
+        assert_eq!(&b[0x1C..0x20], &0x35B1_D869u32.to_le_bytes(), "upper body filter");
+        assert_eq!((f32_at(&b, 0x20), f32_at(&b, 0x24)), (0.15, 0.125), "blends in seconds");
+        assert_eq!(&b[0x28..0x2C], &(-1i32).to_le_bytes());
+        assert_eq!(b[0x38], 0, "not looped");
+        assert_eq!(b[0x40], 1, "a secondary task: the legs keep walking");
+        assert_eq!(u64::from_le_bytes(b[0x48..0x50].try_into().unwrap()), 1 << 15);
+        assert_eq!(f32_at(&b, 0x50), -1.0);
+        assert_eq!(b[0x89], 1, "a held pose");
+        let a = give_args([7, 8], 0xCCCA_787D, false);
+        assert_eq!((a[0], a[1], a[9]), (7, 8, 0xF80));
+        assert_eq!(a[2 + 2] as u32, 0xCCCA_787D, "weapon at +0x10");
+        assert_eq!((a[2 + 3] as u32, (a[2 + 3] >> 32) as u32), (1, 9999), "ammo mode, ammo");
+        assert_eq!((a[2 + 4] >> 32) as u32, 0xE4DF_46D5, "slot at +0x24");
+        assert_eq!(a[2 + 5] as u32, 0, "stowed: equip 0 at +0x28");
+        assert_eq!(give_args([7, 8], 1, true)[2 + 5] as u32, 1, "in hand: equip 1");
+    }
+
+    /// Without larp nothing is given: a loadout's gives end (failed) and its line is logged, the
+    /// queue empties.
+    #[test]
+    fn a_loadout_ends_without_larp() {
+        let mut g = LarpGame::new();
+        let s = g.stow_weapons([1, 2], &[0x5875_B5DC, 0x6B99_2EEE, 0, UNARMED]);
+        assert_eq!((s.given, s.had, s.failed), (2, 0, 0), "queued; zero and unarmed left out");
+        assert_eq!(g.stow_queue.len(), 2);
+        g.pump_spawns();
+        assert!(g.stow_queue.is_empty() && g.stowing.is_empty() && g.giving.is_empty());
+    }
 
     #[test]
     fn point_clips() {
