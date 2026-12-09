@@ -373,6 +373,12 @@ impl Host {
         self.ids.get(&id).copied()
     }
 
+    /// How long nothing has come from this connection (its heartbeats arrive every 250 ms).
+    pub fn quiet_for(&self, id: ConnId, now: Instant) -> Option<Duration> {
+        let c = self.conns.get(self.ids.get(&id)?)?;
+        Some(now.saturating_duration_since(c.last_recv))
+    }
+
     pub fn stats(&self, id: ConnId) -> Option<Stats> {
         let c = self.conns.get(self.ids.get(&id)?)?;
         let mut s = c.stats;

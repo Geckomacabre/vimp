@@ -901,6 +901,23 @@ impl Server {
             self.reject(conn, "wrong password");
             return;
         }
+        // A player of this name from the same address that has gone quiet (its game crashed or was
+        // restarted): the new connection takes its place now, not after the 10 s timeout, and no
+        // second body stands there meanwhile (ReVIved-MP's crash/rejoin).
+        let ip = self.net.addr_of(conn).map(|a| a.ip());
+        let stale: Vec<u16> = {
+            let w = self.world.borrow();
+            w.players
+                .values()
+                .filter(|p| p.name.eq_ignore_ascii_case(&clean_name(name)) && ip.is_some() && self.net.addr_of(p.conn).map(|a| a.ip()) == ip)
+                .filter(|p| self.net.quiet_for(p.conn, now).is_some_and(|q| q >= REJOIN_QUIET))
+                .map(|p| p.id)
+                .collect()
+        };
+        for old in stale {
+            self.print(format!("player {old} rejoined from the same address: the old connection is dropped"));
+            self.drop_player(old, "rejoined");
+        }
         let count = self.world.borrow().players.len();
         if count >= usize::from(self.cfg.max_clients) {
             self.reject(conn, "server is full");
@@ -1217,6 +1234,9 @@ fn world_status(w: &World) -> String {
     }
 }
 
+
+/// A player silent this long is taken to be gone when its name joins again from its address.
+pub const REJOIN_QUIET: Duration = Duration::from_millis(1500);
 
 /// A death counts as a kill by the last player to hurt the victim this recently (ms).
 pub const KILL_CREDIT_MS: u64 = 10_000;

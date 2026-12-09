@@ -712,6 +712,33 @@ fn damage_from_a_car_reaches_its_victim() {
     rig.until("both are told Bob killed Ann", |r| said(r, a) && said(r, b));
 }
 
+/// Ann's game stops dead (no goodbye) and she joins again under her name from the same address:
+/// the server lets the new connection take her place at once, so Bob never sees two of her (it
+/// waited for the 10 s timeout before). Another name is not affected.
+#[test]
+fn a_crashed_player_rejoining_takes_its_old_place() {
+    let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
+    let a = rig.add("Ann", [100.0, 200.0, 30.0], "");
+    let b = rig.add("Bob", [110.0, 200.0, 30.0], "");
+    rig.until("both joined", |r| r.c(a).phase == Phase::Ready && r.c(b).phase == Phase::Ready);
+    let old = rig.c(a).me();
+    // Ann's game vanishes: no more ticks, no goodbye.
+    let crashed = rig.clients.remove(a);
+    let b = b - 1;
+    rig.run_for(1800);
+    assert!(rig.c(b).world.borrow().players.contains_key(&old), "not timed out yet (10 s)");
+    let t = Instant::now();
+    let a2 = rig.add("ann", [100.0, 200.0, 30.0], "");
+    rig.until("Ann is back", |r| r.c(a2).phase == Phase::Ready);
+    rig.until("Bob sees one Ann", |r| {
+        let w = r.c(b).world.borrow();
+        // One of her, the new one (named "ann"; the id may be the same, the lowest free).
+        w.players.values().filter(|p| p.name.eq_ignore_ascii_case("ann")).count() == 1 && w.players.values().any(|p| p.name == "ann")
+    });
+    assert!(t.elapsed() < Duration::from_secs(5), "at once, not after the timeout");
+    drop(crashed);
+}
+
 /// A death with nobody to blame (or long after the last hit) is announced as "died"; with
 /// `sv_deathMessages 0` nothing is said.
 #[test]

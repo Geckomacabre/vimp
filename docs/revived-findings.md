@@ -494,7 +494,7 @@ things a few times (A2, A106, A107, A119, A123, B102, B117); both are listed.
 | (none) | Clothing changes on players; a gun put away | to check |
 | (none) | Pedestrians flee a joiner's gunshots | to check |
 | (none) | Teleport menu with named places | to check |
-| (none) | Crash or rejoin under the same name; bad connections | to check |
+| (none) | Crash or rejoin under the same name; bad connections | rejoin taken (T4); bad connections equal (vimp-net: heartbeats, a 10 s timeout, interpolation that holds a frozen player still) |
 | (none) | Death slow motion stays local | to check |
 | (none) | Server pacing: join backlog, NPC combat and wanted limits | to check |
 | (none) | Tester kit; Send-Logs; Join-Larp remembers answers; ten sessions of logs | to check |
@@ -568,4 +568,24 @@ Ann and both players reading "Bob killed Ann"; `a_death_with_nobody_to_blame_is_
 ("Ann died"; nothing with `sv_deathMessages 0`).
 
 **In game.** Kill the other player: both chats show "<you> killed <them>". Fall to your death: "<you> died".
+
+## T4. A crashed player who rejoins takes their old place at once (their crash/rejoin)
+
+**What they had.** [ReVIved-MP](https://github.com/DerpyLeader/ReVIved-MP) README, "Crash / rejoin
+under the same name": a restarted client takes its old place at once (runner and bot soak tests).
+
+**What vimp had.** A game that crashed stayed in the session until the 10 s timeout, so a quick
+restart showed two bodies of that player to everyone meanwhile.
+
+**What we did** (server `on_hello`, `vimp-net` `Host::quiet_for`): when a player joins under the
+name of one already in, from the same IP address, and that one has sent nothing for 1.5 s
+(heartbeats come every 250 ms), the old one is dropped ("rejoined") before the new one is let in.
+A different address or a live connection is never dropped, so nobody can push a player out by
+taking their name.
+
+**Tests.** Loopback `a_crashed_player_rejoining_takes_its_old_place` (Ann's client vanishes with no
+goodbye, joins again 1.8 s later; Bob sees one Ann within 5 s; before this, two for up to 10 s).
+
+**In game.** Close the game with Task Manager while connected, start it and join again: the
+others should see one of you.
 
