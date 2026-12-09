@@ -166,8 +166,6 @@ pub struct Status {
     pub hosting: bool,
     pub connected: bool,
     pub players: Vec<(u16, String, u32)>,
-    /// When hosting: the join link or room code others use (never an address).
-    pub share: Option<String>,
 }
 
 pub const CHAT_LINES: usize = 8;
@@ -393,9 +391,6 @@ impl Ui {
                     p.row(band, &[(1, "t", label), (16, "v", &value)]);
                 }
                 p.rule();
-                if let Some(code) = &s.share {
-                    p.row('P', &[(1, "d", "join"), (8, "v", code)]);
-                }
                 p.row('P', &[(1, "d", "Up/Down, Enter, Esc")]);
             }
             Mode::Coop { index } => {
@@ -544,8 +539,5 @@ mod tests {
         let m = ui.menu_text(&Status { players: vec![(1, "a".into(), 20)], ..Default::default() }).unwrap();
         assert!(m.lines().all(|l| matches!(l.chars().next(), Some('H' | 'T' | 'S' | 'P' | 'R'))), "{m}");
         assert!(m.contains("\nS\x1f1\x1et\x1ePlayers"));
-        assert!(!m.contains("join"), "no share code unless hosting with one");
-        let h = ui.menu_text(&Status { hosting: true, share: Some("vimp://join/qwxqg9y".into()), ..Default::default() }).unwrap();
-        assert!(h.contains("vimp://join/qwxqg9y") && h.contains("Stop hosting"), "{h}");
     }
 }
