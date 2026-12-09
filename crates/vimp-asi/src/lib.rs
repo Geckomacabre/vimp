@@ -373,6 +373,7 @@ fn run() {
     larp.friendly_fire = cfg.combat.friendly_fire;
     larp.stance = cfg.motion.stance;
     larp.bag_sync = cfg.appearance.enabled && (ini.get("bag_sync").is_empty() || ini.flag("bag_sync"));
+    larp.npc_outfits = cfg.appearance.enabled && cfg.population.npc_outfits;
     // Kept while the worn clothes list is read the first time: found at the next start, that
     // read stopped the game, and it is not tried again (see look.rs).
     larp.look_marker = Some(dir.join("vimp-look-check.tmp"));
@@ -450,6 +451,7 @@ fn population_config(ini: &Ini) -> PopulationConfig {
         max_vehicles: ini.num("shared_population_vehicles", d.max_vehicles).clamp(0, 32),
         cleanup: on("population_cleanup", d.cleanup),
         police: on("police_sync", d.police),
+        npc_outfits: on("npc_outfits", d.npc_outfits),
         priority: ini.num("population_priority", d.priority),
         cull_range: ini.num("cull_range", d.cull_range).clamp(0.0, 5000.0),
         ..d

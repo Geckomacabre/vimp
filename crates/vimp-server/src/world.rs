@@ -109,6 +109,8 @@ pub struct Entity {
     pub population: bool,
     /// A vehicle's detail as its owners last sent it (merged), for players who see it later.
     pub detail: Option<VehicleDetail>,
+    /// A shared NPC's outfit asset as its owner last sent it (`ClientMsg::EntityOutfit`).
+    pub outfit: Option<[u32; 3]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -252,7 +254,7 @@ impl World {
         let net_id = self.next_net_id;
         self.next_net_id = self.next_net_id.wrapping_add(1).max(1);
         let state = EntityState { time_ms: 0, pos, rot: [0.0, 0.0, heading], vel: [0.0; 3], ..Default::default() };
-        self.entities.insert(net_id, Entity { net_id, kind, model, owner, creator, state, heading, population: false, detail: None });
+        self.entities.insert(net_id, Entity { net_id, kind, model, owner, creator, state, heading, population: false, detail: None, outfit: None });
         net_id
     }
 

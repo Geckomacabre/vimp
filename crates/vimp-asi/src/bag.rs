@@ -115,9 +115,20 @@ fn base() -> Option<usize> {
     })
 }
 
-/// The asset references of what `ped` wears (None: not readable now).
+/// The outfit an NPC was dressed from: its first reference (its body and base clothes; ReVIved-MP's
+/// A115). Its copies are dressed from it alone, the way the game dresses a new ped.
+pub fn worn_from(refs: &[AssetRef]) -> Option<AssetRef> {
+    refs.first().copied()
+}
+
+/// The asset references of what `ped` wears (None: not readable now). The caller has checked the
+/// ped still exists (the capture resolves the reference unchecked, and a ped gone from the pool
+/// took the game down for ReVIved-MP); a ped without its clothing part is not captured (A126).
 pub fn read_refs(ped: GameRef) -> Option<Vec<AssetRef>> {
     let base = base()?;
+    if crate::pedguard::has(ped, &crate::pedguard::CLOTHING) != Some(true) {
+        return None;
+    }
     if !ffi::exists(CREATE) || !ffi::exists(CAPTURE) || !ffi::exists(RELEASE) {
         return None;
     }
@@ -178,15 +189,26 @@ enum State {
     GaveUp,
 }
 
-/// Copies' bags.
+/// Copies' bags (or, [`Bags::outfits`], NPC copies' whole outfits).
 #[derive(Default)]
 pub struct Bags {
     want: HashMap<GameRef, (AssetRef, State)>,
     pub off: bool,
     told: u32,
+    /// Put on over the clothes (a bag) or in their place (an NPC's outfit).
+    replace: bool,
 }
 
 impl Bags {
+    /// NPC copies dressed from their original's outfit asset: the asset replaces what they wear.
+    pub fn outfits() -> Self {
+        Self { replace: true, ..Self::default() }
+    }
+
+    fn what(&self) -> &'static str {
+        if self.replace { "an NPC's outfit" } else { "a player's bag" }
+    }
+
     /// The bag `ped` should carry (None: none).
     pub fn set(&mut self, ped: GameRef, r: Option<AssetRef>) {
         match r {
@@ -229,13 +251,13 @@ impl Bags {
                     }
                     if !ffi::exists(IS_LOADED) || !ffi::exists(APPLY) {
                         self.off = true;
-                        self.log("vimp: bags: this build lacks the outfit natives; carried bags are not shared".into());
+                        self.log(format!("vimp: outfits: this build lacks the outfit natives; {} is not shared", self.what()));
                         return;
                     }
                     if stream(r) {
                         Some(State::Streaming(Instant::now()))
                     } else {
-                        self.log(format!("vimp: bags: the game did not take {:08x}.{:08x}.{:08x}", r[0], r[1], r[2]));
+                        self.log(format!("vimp: outfits: the game did not take {} {:08x}.{:08x}.{:08x}", self.what(), r[0], r[1], r[2]));
                         Some(State::GaveUp)
                     }
                 }
@@ -243,11 +265,13 @@ impl Bags {
                     let since = *since;
                     let (lo, hi) = id_cells(r);
                     if ffi::call(IS_LOADED, &[lo, hi])[0] & 0xFF != 0 {
-                        let ok = ffi::call(APPLY, &[ped[0], ped[1], lo, hi, 1])[0] & 0xFF != 0;
-                        self.log(format!("vimp: bags: a player's bag put on their copy ({}, {:.1} s)", if ok { "ok" } else { "refused" }, since.elapsed().as_secs_f32()));
+                        // The last argument keeps the clothes (a bag), or not (an NPC's outfit).
+                        let keep = u64::from(!self.replace);
+                        let ok = ffi::call(APPLY, &[ped[0], ped[1], lo, hi, keep])[0] & 0xFF != 0;
+                        self.log(format!("vimp: outfits: {} put on its copy ({}, {:.1} s)", self.what(), if ok { "ok" } else { "refused" }, since.elapsed().as_secs_f32()));
                         Some(if ok { State::On(Instant::now()) } else { State::GaveUp })
                     } else if since.elapsed() > STREAM_WAIT {
-                        self.log("vimp: bags: a player's bag did not load in 25 s".into());
+                        self.log(format!("vimp: outfits: {} did not load in 25 s", self.what()));
                         Some(State::GaveUp)
                     } else {
                         continue;
@@ -304,6 +328,8 @@ mod tests {
         assert_eq!(carried(&[bag, body]), Some(bag), "a body after it is skipped");
         assert_eq!(carried(&[body]), None, "an NPC model's own body is no bag");
         assert_eq!(carried(&[]), None);
+        assert_eq!(worn_from(&[body, bag]), Some(body), "an NPC is dressed from its first");
+        assert_eq!(worn_from(&[]), None);
     }
 
     #[test]

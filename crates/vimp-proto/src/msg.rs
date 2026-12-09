@@ -14,7 +14,7 @@ use crate::vehicle::{VehicleDetail, read_details, write_details};
 
 macro_rules! protocol_version {
     () => {
-        13
+        14
     };
 }
 /// Bumped on every incompatible change; Hello carries it and the server refuses others.
@@ -444,6 +444,9 @@ pub enum ClientMsg {
     Loadout { weapons: Vec<u32> },
     /// An armed ped this client owns (police sync): relayed to everyone else.
     EntityCombat(EntityCombat),
+    /// A ped this client owns (a shared NPC) was dressed by the game from this outfit asset (a
+    /// 12-byte reference): its copies are dressed from it too. Kept for late joiners.
+    EntityOutfit { entity: u32, outfit: [u32; 3] },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -498,6 +501,8 @@ pub enum ServerMsg {
     Loadout { player: u16, weapons: Vec<u32> },
     /// An armed ped's owner says what it does (as [`ClientMsg::EntityCombat`]).
     EntityCombat(EntityCombat),
+    /// A shared NPC's outfit asset (as [`ClientMsg::EntityOutfit`]).
+    EntityOutfit { entity: u32, outfit: [u32; 3] },
 }
 
 fn write_look(w: &mut Writer, model: u64, items: &[u64]) {
@@ -642,6 +647,9 @@ impl ClientMsg {
                 w.u8(20);
                 c.write(&mut w);
             }
+            ClientMsg::EntityOutfit { entity, outfit } => {
+                w.u8(21).var(u64::from(*entity)).u32(outfit[0]).u32(outfit[1]).u32(outfit[2]);
+            }
         }
         w.into_inner()
     }
@@ -680,6 +688,7 @@ impl ClientMsg {
             18 => ClientMsg::Coop { to: r.u16()?, msg: CoopMsg::read(&mut r)? },
             19 => ClientMsg::Loadout { weapons: read_loadout(&mut r)? },
             20 => ClientMsg::EntityCombat(EntityCombat::read(&mut r)?),
+            21 => ClientMsg::EntityOutfit { entity: r.var()? as u32, outfit: [r.u32()?, r.u32()?, r.u32()?] },
             t => return Err(DecodeError::BadTag("client message", u64::from(t))),
         };
         r.finish()?;
@@ -796,6 +805,9 @@ impl ServerMsg {
                 w.u8(25);
                 c.write(&mut w);
             }
+            ServerMsg::EntityOutfit { entity, outfit } => {
+                w.u8(26).var(u64::from(*entity)).u32(outfit[0]).u32(outfit[1]).u32(outfit[2]);
+            }
         }
         w.into_inner()
     }
@@ -870,6 +882,7 @@ impl ServerMsg {
             23 => ServerMsg::Coop { from: r.u16()?, msg: CoopMsg::read(&mut r)? },
             24 => ServerMsg::Loadout { player: r.u16()?, weapons: read_loadout(&mut r)? },
             25 => ServerMsg::EntityCombat(EntityCombat::read(&mut r)?),
+            26 => ServerMsg::EntityOutfit { entity: r.var()? as u32, outfit: [r.u32()?, r.u32()?, r.u32()?] },
             t => return Err(DecodeError::BadTag("server message", u64::from(t))),
         };
         r.finish()?;

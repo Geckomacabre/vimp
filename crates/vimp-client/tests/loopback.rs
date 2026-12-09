@@ -865,6 +865,33 @@ fn police_chase_a_wanted_follower_in_both_games() {
     assert!(rig.g(a).entities[&cop].bullets.is_empty(), "Ann's own officer fires for real; nothing replayed there");
 }
 
+/// NPC outfits (A115): Ann hosts; her ambient ped was dressed from an outfit asset, which her
+/// game reads and sends; Bob's copy is dressed from it, once. Cara, joining later, gets it from
+/// the server and dresses her copy too.
+#[test]
+fn npc_copies_wear_their_originals_outfit() {
+    const PED: u64 = 0x1111;
+    const OUTFIT: [u32; 3] = [0x38c6_b1c7, 0x44e2_1c90, 0xff07_0404];
+    let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
+    let a = rig.add_sharing("Ann", [100.0, 200.0, 30.0]);
+    rig.until("Ann joined", |r| r.c(a).phase == Phase::Ready);
+    let b = rig.add_sharing("Bob", [150.0, 200.0, 30.0]);
+    rig.until("Bob joined", |r| r.c(b).phase == Phase::Ready);
+    let ped = rig.g(a).make_ambient(EntityKind::Ped, PED, [140.0, 200.0, 30.0]);
+    rig.g(a).entities.get_mut(&ped).unwrap().outfit = Some(OUTFIT);
+    let clone = |r: &Rig, i: usize| {
+        let found = r.g(i).entities.iter().find(|(_, e)| e.model == PED && !e.ambient).map(|(k, _)| *k);
+        found
+    };
+    rig.until("Bob's copy is dressed from Ann's ped's outfit", |r| clone(r, b).is_some_and(|c| r.g(b).entities[&c].dressed_from == vec![OUTFIT]));
+    rig.run_for(300);
+    let copy = clone(&rig, b).unwrap();
+    assert_eq!(rig.g(b).entities[&copy].dressed_from.len(), 1, "once");
+    assert!(rig.g(a).entities[&ped].dressed_from.is_empty(), "the original is left as it is");
+    let c = rig.add_sharing("Cara", [145.0, 205.0, 30.0]);
+    rig.until("Cara's copy is dressed too", |r| r.c(c).phase == Phase::Ready && clone(r, c).is_some_and(|x| r.g(c).entities[&x].dressed_from == vec![OUTFIT]));
+}
+
 /// Shared population is off by default, and takes both: Ann has it on, Bob does not. Ann's game
 /// shares nothing (nobody to share with), Bob's keeps its own ambient ped and makes its population.
 #[test]
@@ -1252,7 +1279,7 @@ fn vehicle_details_reach_replicas_and_late_joiners() {
 fn old_protocol_is_refused_clearly() {
     use vimp_net::{Channel, Event};
     use vimp_proto::{ClientMsg, PROTOCOL_VERSION, ServerMsg};
-    assert_eq!(PROTOCOL_VERSION, 13);
+    assert_eq!(PROTOCOL_VERSION, 14);
     let mut rig = Rig::new(Box::new(OneResource { data: Vec::new(), lie: false }), ServerConfig::default());
     let mut old = vimp_net::Host::client("127.0.0.1:0".parse().unwrap()).unwrap();
     let conn = old.connect(rig.server.local_addr(), Instant::now());
@@ -1278,7 +1305,7 @@ fn old_protocol_is_refused_clearly() {
     }
     assert!(said, "connected");
     match answers.first() {
-        Some(Ok(ServerMsg::Reject { reason })) => assert!(reason.contains("protocol 8") && reason.contains("(13)"), "{reason}"),
+        Some(Ok(ServerMsg::Reject { reason })) => assert!(reason.contains("protocol 8") && reason.contains("(14)"), "{reason}"),
         other => panic!("expected a Reject, got {other:?}"),
     }
     assert!(rig.server.take_log().iter().all(|l| !l.contains("joined: Old")));

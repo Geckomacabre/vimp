@@ -8,6 +8,8 @@
 //! - CLEAR_PED_TASKS_IMMEDIATELY reads the component of lookup RVA 0x4E59150.
 //! - The ped's task part is found by lookup RVA 0x4DA10F0 (queries about targets read it); the
 //!   title's task-giving code reads those of 0x4E371C0 and 0x4EF6280 unchecked.
+//! - The outfit capture (`_0xB50C7619AE6B8700`) reads the clothing part of lookup RVA 0x50A16E0
+//!   unchecked (its count at +0x154): a ped without it takes the game down (ReVIved-MP's A126).
 
 use std::sync::OnceLock;
 
@@ -22,6 +24,7 @@ pub static DAMAGE: Part = Part { rva: 0x4F0_3110, head: *b"\x89\xc8\x25\x00\x00\
 pub static CLEAR_TASKS: Part = Part { rva: 0x4E5_9150, head: *b"\x89\xc8\x25\x00\x00\x3e\x00\x3d\x00\x00\x06\x00\x75\x3a\x81\xe1", ok: OnceLock::new() };
 pub static TASKS: Part = Part { rva: 0x4DA_10F0, head: *b"\x89\xc8\x25\x00\x00\x3e\x00\x3d\x00\x00\x06\x00\x75\x3a\x81\xe1", ok: OnceLock::new() };
 pub static TASK_GIVE_A: Part = Part { rva: 0x4E3_71C0, head: *b"\x89\xc8\x25\x00\x00\x3e\x00\x3d\x00\x00\x06\x00\x75\x34\x81\xe1", ok: OnceLock::new() };
+pub static CLOTHING: Part = Part { rva: 0x50A_16E0, head: *b"\x89\xc8\x25\x00\x00\x3e\x00\x3d\x00\x00\x06\x00\x75\x34\x81\xe1", ok: OnceLock::new() };
 pub static TASK_GIVE_B: Part = Part { rva: 0x4EF_6280, head: *b"\x89\xc8\x25\x00\x00\x3e\x00\x3d\x00\x00\x06\x00\x75\x3a\x81\xe1", ok: OnceLock::new() };
 
 /// A ped's object id is a ped's (the type bits these lookups test).

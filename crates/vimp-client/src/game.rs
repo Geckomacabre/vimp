@@ -303,6 +303,12 @@ pub trait Game {
         None
     }
     fn set_max_wanted(&mut self, _level: u8) {}
+    /// The outfit asset the game dressed an NPC from (a 12-byte reference), if readable.
+    fn npc_outfit(&mut self, _ped: GameRef) -> Option<[u32; 3]> {
+        None
+    }
+    /// Dresses an NPC copy from its original's outfit asset (asynchronous).
+    fn dress_npc(&mut self, _ped: GameRef, _outfit: [u32; 3]) {}
     /// A bullet from `shooter` that hurts what it hits by `damage` (0: as [`Game::fire_shot`]).
     fn fire_bullet(&mut self, shooter: GameRef, from: [f32; 3], to: [f32; 3], weapon: u32, damage: i32) {
         let _ = damage;

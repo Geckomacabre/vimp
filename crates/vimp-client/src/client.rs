@@ -370,6 +370,10 @@ pub struct Client {
     police_copies: HashMap<u32, police::Copy>,
     watcher: police::Watcher,
     police_bullets: u32,
+    /// NPC outfits: as a host, which shared peds' outfits are read and what was sent; as anyone
+    /// else, the outfit each NPC copy should wear and the copy last dressed from it.
+    outfit_reads: population::OutfitReads,
+    npc_outfits: HashMap<u32, ([u32; 3], Option<GameRef>)>,
     /// Population: our role, our game's ambient entities found (by probing), those asked to be
     /// networked, those networked (net id -> entity), the probe cycle and the next selection.
     pub role: Role,
@@ -465,6 +469,8 @@ impl Client {
             police_copies: HashMap::new(),
             watcher: police::Watcher::default(),
             police_bullets: 0,
+            outfit_reads: population::OutfitReads::default(),
+            npc_outfits: HashMap::new(),
             role: Role::Solo,
             pop_known: HashMap::new(),
             pop_pending: HashSet::new(),
@@ -1142,6 +1148,7 @@ impl Client {
             t = self.tick_times.part("entities", t);
             self.population(now_ms);
             self.police(now_ms);
+            self.outfits(now_ms);
             t = self.tick_times.part("population", t);
             self.net_report(now_ms);
             let out = std::mem::take(&mut self.world.borrow_mut().out);
@@ -1453,6 +1460,11 @@ impl Client {
             ServerMsg::Shot { player, from, to, weapon } => self.on_shot(player, from, to, weapon),
             ServerMsg::Damage { attacker, victim, amount, weapon } => self.on_damage(attacker, victim, amount, weapon),
             ServerMsg::EntityCombat(c) => self.on_entity_combat(c),
+            ServerMsg::EntityOutfit { entity, outfit } => {
+                if self.cfg.population.npc_outfits && self.cfg.appearance.enabled {
+                    self.npc_outfits.insert(entity, (outfit, None));
+                }
+            }
             ServerMsg::Population { host, followers } => {
                 let me = self.world.borrow().me;
                 let role = Role::from_msg(me, host, followers);
@@ -2333,6 +2345,40 @@ impl Client {
             Value::Array(vec![Value::Int(vh), Value::Int(ah), Value::Int(0), Value::Int(0), Value::Int(0), Value::Bool(fatal), Value::Int(i64::from(weapon)), Value::Int(i64::from(amount))]),
         ];
         self.scripts.local_event(&self.world, "gameEventTriggered", args);
+    }
+
+    // ---- NPC outfits (ReVIved-MP's A115)
+
+    /// Peds we own: their outfit assets read a few at a time and sent when new or changed. Copies
+    /// of others' peds: dressed from theirs, again whenever the copy is remade.
+    fn outfits(&mut self, now_ms: u64) {
+        if !self.cfg.population.npc_outfits || !self.cfg.appearance.enabled {
+            return;
+        }
+        let me = self.world.borrow().me;
+        let owned: Vec<u32> = self.ents.iter().filter(|(_, e)| e.owner == me && e.kind == EntityKind::Ped && matches!(e.slot, Slot::Live { .. })).map(|(id, _)| *id).collect();
+        let mut out = Vec::new();
+        for id in self.outfit_reads.due(now_ms, &owned) {
+            let Some(Slot::Live { entity, .. }) = self.ents.get(&id).map(|e| e.slot.clone()) else { continue };
+            let got = self.game.borrow_mut().npc_outfit(entity);
+            if let Some(outfit) = self.outfit_reads.read(id, got, now_ms) {
+                out.push(ClientMsg::EntityOutfit { entity: id, outfit });
+            }
+        }
+        for m in out {
+            self.send(Channel::Reliable, &m);
+        }
+        self.npc_outfits.retain(|id, _| self.ents.contains_key(id));
+        let mut g = self.game.borrow_mut();
+        for (id, (outfit, dressed)) in self.npc_outfits.iter_mut() {
+            let Some(e) = self.ents.get(id).filter(|e| e.owner != me) else { continue };
+            if let Slot::Live { entity, .. } = e.slot
+                && *dressed != Some(entity)
+            {
+                g.dress_npc(entity, *outfit);
+                *dressed = Some(entity);
+            }
+        }
     }
 
     // ---- police across players (`crate::police`)

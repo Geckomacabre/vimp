@@ -829,6 +829,16 @@ impl Server {
                     p.loadout_pending = true;
                 }
             }
+            ClientMsg::EntityOutfit { entity, outfit } => {
+                // Its owner's word only; kept for players who see it later.
+                let mut w = self.world.borrow_mut();
+                let Some(e) = w.entities.get_mut(&entity).filter(|e| e.owner == id && e.kind == EntityKind::Ped) else { return };
+                if e.outfit == Some(outfit) {
+                    return;
+                }
+                e.outfit = Some(outfit);
+                w.send(Target::AllExcept(id), ServerMsg::EntityOutfit { entity, outfit });
+            }
             ClientMsg::EntityCombat(c) => {
                 // A population host's armed ped: only its owner speaks for it.
                 let mut w = self.world.borrow_mut();
@@ -1010,6 +1020,9 @@ impl Server {
                 if let Some(d) = &e.detail {
                     // Shown as it is now, not as it was made.
                     msgs.push(ServerMsg::VehicleDetails(vec![(e.net_id, d.clone())]));
+                }
+                if let Some(outfit) = e.outfit {
+                    msgs.push(ServerMsg::EntityOutfit { entity: e.net_id, outfit });
                 }
             }
             if w.sync.mode != crate::worldsync::WorldMode::Off {

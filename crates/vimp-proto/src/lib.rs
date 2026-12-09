@@ -159,7 +159,7 @@ mod fuzz {
             (0..self.below(MAX_LOOK_ITEMS as u64 + 1)).map(|_| self.next()).collect()
         }
         fn client(&mut self) -> ClientMsg {
-            match self.below(20) {
+            match self.below(21) {
                 0 => ClientMsg::Hello { proto: self.next() as u16, name: self.s(), build: self.s(), password: self.s() },
                 1 => ClientMsg::ResourcesReady { manifest: [self.next() as u8; 16] },
                 2 => ClientMsg::RequestFile { resource: self.s(), path: self.s() },
@@ -179,11 +179,12 @@ mod fuzz {
                 16 => ClientMsg::VehicleDetails(self.details()),
                 17 => ClientMsg::Loadout { weapons: self.weapons() },
                 18 => ClientMsg::EntityCombat(self.combat()),
+                19 => ClientMsg::EntityOutfit { entity: self.next() as u32, outfit: [self.next() as u32, self.next() as u32, self.next() as u32] },
                 _ => ClientMsg::Bye,
             }
         }
         fn server(&mut self) -> ServerMsg {
-            match self.below(25) {
+            match self.below(26) {
                 0 => ServerMsg::Welcome {
                     proto: self.next() as u16,
                     player_id: self.next() as u16,
@@ -234,6 +235,7 @@ mod fuzz {
                 21 => ServerMsg::VehicleDetails(self.details()),
                 22 => ServerMsg::Loadout { player: self.next() as u16, weapons: self.weapons() },
                 23 => ServerMsg::EntityCombat(self.combat()),
+                24 => ServerMsg::EntityOutfit { entity: self.next() as u32, outfit: [self.next() as u32, self.next() as u32, self.next() as u32] },
                 _ => ServerMsg::Kick { reason: self.s() },
             }
         }

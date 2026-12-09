@@ -173,8 +173,8 @@ they check both. vimp does not call the other three.
 - **Damage between players and on NPCs, damage from cars:** done in round two, see R1 below.
 - **Vehicle condition** (A114): the same natives vimp already uses (doors, windows, tyres, health
   on the 0-1 scale). Nothing new.
-- **NPC outfits as one asset** (A115), **police across players** (A116, done in round two, R2),
-  **robbery pieces** (A123):
+- **NPC outfits as one asset** (A115, done in round two, R3), **police across players** (A116, done
+  in round two, R2), **robbery pieces** (A123):
   real findings (dress a copy from the original's outfit asset reference; wanted player hosts its
   area, officers' shots by ammo; two state bits per breakable object at +0xB0 and +0xEE), each a
   feature of its own. `bag.rs` already has the reference reading and streaming the first needs;
@@ -289,3 +289,45 @@ sound). Follower gets stars: officers on the host's screen should go after the f
 and their shots should hurt the follower on their own screen. Watch for a crash when officers in
 cars are near (the guards should skip them). Not seen on their side either: whether the combat
 task makes officers actually attack a copy.
+
+## R3. NPC outfits as one asset (their A115), with the capture guard first (their A126)
+
+**What they found.** [ReVIved-MP](https://github.com/DerpyLeader/ReVIved-MP):
+- A115: copying an NPC item by item goes wrong (the game's add-item command refuses items with an
+  owner-specific variant; written in directly, half still don't show). A ped's outfit instead
+  refers to the outfit asset the game dressed it from (its body and base clothes), a 12-byte
+  reference, the first in the list. Streaming that reference and applying it to the copy, as the
+  game dresses a new ped, made 22 of 23 copies exact against 4 of 52 from items. A ped the game has
+  just made may still be dressing, so they read each ped again every 6 s and send a changed one.
+- A126 (two crash reports from 2026-12-08): the outfit capture command reads the ped's clothing
+  part without checking it (count at +0x154 of the part from lookup 0x50A16E0); a ped without it
+  takes the game down. A ped no longer in the pool crashed the capture's handle resolve.
+
+**What vimp had.** `bag.rs` (round one) reads a ped's references with the capture and streams and
+applies one with the keep-clothes flag, for the local player's carried bag. NPC copies wore the
+game's own random variation of their model.
+
+**What we did.**
+- **The guard first** (`pedguard::CLOTHING`, lookup RVA 0x50A16E0, first bytes checked against this
+  build): `bag::read_refs` captures nothing for a ped without its clothing part, the local player's
+  included. Checked here: the capture at 0x1AD8E80 reads `[part + 0x154]` right after the lookup.
+  For NPCs the ped must also still exist and be alive (DOES_ENTITY_EXIST, IS_ENTITY_DEAD) before
+  the capture; the first 50 NPC reads of a session keep a marker file, as the bag read does, and a
+  marker found at the next start turns NPC outfit reads off for that session.
+- **The host's side** (`population::OutfitReads`, `Client::outfits`): every ped this client owns
+  (shared NPCs, script peds) is read, never-read ones first, 2 a pass every 250 ms, each again every
+  6 s (unreadable: in 2 s); the first reference (`bag::worn_from`) goes out in a new message,
+  `EntityOutfit` (protocol 14), when new or changed. The server takes it only from the ped's owner,
+  relays it, and keeps it for players who see the ped later.
+- **The copies.** The outfit is streamed and applied with the keep-clothes flag off (it replaces
+  what the copy wears; `bag::Bags::outfits`), once per copy, again when the copy is remade.
+- `npc_outfits = 1` in vimp.ini (with `appearance`).
+
+**Tests.** `population::tests::outfits_are_read_new_first_and_sent_on_change`, `bag::tests`
+(the NPC's reference is the first), the loopback test `npc_copies_wear_their_originals_outfit` (Bob's
+copy dressed once from Ann's ped's outfit; Cara, joining later, gets it from the server), and the
+protocol fuzz with the new message. The guard and the capture on NPCs need the game.
+
+**In game.** Two PCs with `shared_population = 1`: NPC copies on the follower's screen should wear
+the same clothes, hair and body as on the host's. Watch the host's log for "reading an NPC's
+outfit stopped the game" after a crash, and for "the game did not take" lines on the follower.

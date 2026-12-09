@@ -69,6 +69,10 @@ pub struct StubEntity {
     pub combat_target: Option<GameRef>,
     pub combat_tasks: u32,
     pub bullets: Vec<([f32; 3], i32)>,
+    /// NPC outfits: the asset it was dressed from (set by a test: what `npc_outfit` reads), and
+    /// those it was dressed from by `dress_npc`.
+    pub outfit: Option<[u32; 3]>,
+    pub dressed_from: Vec<[u32; 3]>,
 }
 
 #[derive(Debug, Default)]
@@ -193,6 +197,8 @@ impl StubGame {
                 combat_target: None,
                 combat_tasks: 0,
                 bullets: Vec::new(),
+                outfit: None,
+                dressed_from: Vec::new(),
             },);
         r
     }
@@ -472,6 +478,15 @@ impl Game for StubGame {
     fn ped_combat(&mut self, ped: GameRef) -> Option<crate::police::PedCombat> {
         let e = self.entities.get(&ped)?;
         Some(crate::police::PedCombat { weapon: e.weapon, target: e.combat_target, police: e.police, ammo: e.ammo })
+    }
+    fn npc_outfit(&mut self, ped: GameRef) -> Option<[u32; 3]> {
+        self.entities.get(&ped).and_then(|e| e.outfit)
+    }
+    fn dress_npc(&mut self, ped: GameRef, outfit: [u32; 3]) {
+        if let Some(e) = self.entities.get_mut(&ped) {
+            e.outfit = Some(outfit);
+            e.dressed_from.push(outfit);
+        }
     }
     fn task_combat(&mut self, ped: GameRef, target: GameRef) {
         if let Some(e) = self.entities.get_mut(&ped) {

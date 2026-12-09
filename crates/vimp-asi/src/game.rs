@@ -78,6 +78,8 @@ const JASON: u64 = 0xFBF1_DAE4_1545_B75D; // player_story000_01
 const UNARMED: u32 = 0x5595_784F;
 /// The cop relationship group's hash (GET_PED_RELATIONSHIP_GROUP_HASH): police (ReVIved-MP A116).
 const REL_GROUP_COP: u32 = 0xA49E_591C;
+/// NPC outfit reads made with a crash marker file kept (`npc_outfit`).
+const NPC_OUTFIT_MARKED: u32 = 50;
 /// _GET_DEFAULT_UNARMED_WEAPON_HASH(ped) -> hash (unnamed in this build's table).
 const DEFAULT_UNARMED: u64 = 0x12D1_91DE_F700_EF66;
 /// SET_IK_TARGET's part for the right arm (1 the head's look-at, 3 the left arm).
@@ -298,6 +300,13 @@ pub struct LarpGame {
     fits: carlook::Fits,
     /// Hits others reported on peds we own, looked at once their bullet had time to land.
     hits: hitcheck::Checks,
+    /// NPC copies dressed from their original's outfit asset; whether NPC outfits are shared
+    /// (`npc_outfits`), whether reading one was found to have stopped the game (its marker file
+    /// left), and how many were read.
+    outfits: bag::Bags,
+    pub npc_outfits: bool,
+    npc_outfit_off: bool,
+    npc_outfit_reads: u32,
     /// The bag reading was found to have stopped the game last time (its marker file was left).
     bag_off: bool,
     /// Replicas whose owner holds the horn: when it was last sounded.
@@ -428,6 +437,10 @@ impl LarpGame {
             bag_off: false,
             fits: carlook::Fits::default(),
             hits: hitcheck::Checks::default(),
+            outfits: bag::Bags::outfits(),
+            npc_outfits: false,
+            npc_outfit_off: false,
+            npc_outfit_reads: 0,
             horns: HashMap::new(),
             given: std::collections::HashSet::new(),
             giving: Vec::new(),
@@ -803,6 +816,11 @@ impl LarpGame {
         self.pump_jumps();
         self.pump_pending();
         self.pump_hits();
+        if self.npc_outfits {
+            let Self { outfits, n, .. } = self;
+            let mut exists = |p: GameRef| n.call("DOES_ENTITY_EXIST", &[p[0], p[1]]).is_some_and(|r| r[0] & 0xFF != 0);
+            outfits.pump(&mut exists, &|_| false, &|_| None);
+        }
     }
 
     /// Reported hits whose [`hitcheck::CHECK_AFTER`] has passed: a ped the bullet (or the damage
@@ -2352,6 +2370,38 @@ impl Game for LarpGame {
             }
         }
         Some(items)
+    }
+
+    /// The outfit asset an NPC we own was dressed from (`bag::worn_from`), read with the capture
+    /// only when the ped still exists and has its clothing part (A126). The first
+    /// [`NPC_OUTFIT_MARKED`] reads keep a marker file, as the bag read does: left behind, a read
+    /// stopped the game, and NPC outfits are not read that session.
+    fn npc_outfit(&mut self, ped: GameRef) -> Option<[u32; 3]> {
+        if !self.npc_outfits || self.npc_outfit_off || !self.flag("DOES_ENTITY_EXIST", ped) || self.flag("IS_ENTITY_DEAD", ped) {
+            return None;
+        }
+        let marker = (self.npc_outfit_reads < NPC_OUTFIT_MARKED).then(|| self.look_marker.as_ref().map(|m| m.with_file_name("vimp-npc-outfit-check.tmp"))).flatten();
+        if let Some(m) = &marker {
+            if m.exists() {
+                self.npc_outfit_off = true;
+                let _ = std::fs::remove_file(m);
+                ffi::log("vimp: outfits: reading an NPC's outfit stopped the game last time; NPC copies keep the game's own look this session");
+                return None;
+            }
+            let _ = std::fs::write(m, b"vimp was reading an NPC's outfit assets\n");
+        }
+        let r = bag::read_refs(ped).and_then(|refs| bag::worn_from(&refs));
+        if let Some(m) = &marker {
+            let _ = std::fs::remove_file(m);
+        }
+        self.npc_outfit_reads += 1;
+        r
+    }
+
+    fn dress_npc(&mut self, ped: GameRef, outfit: [u32; 3]) {
+        if self.npc_outfits {
+            self.outfits.set(ped, Some(outfit));
+        }
     }
 
     fn apply_look(&mut self, ped: GameRef, items: &[u64]) {
