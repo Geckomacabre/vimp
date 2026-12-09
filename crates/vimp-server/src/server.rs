@@ -85,6 +85,9 @@ pub struct ServerConfig {
     /// traffic (`sv_populationRange`, m).
     pub population: bool,
     pub population_range: f32,
+    /// Every player's state is written to this file ten times a second (`sv_record <file>`; see
+    /// `vimp_proto::recording`), for `vimp-ghost --replay`.
+    pub record: Option<std::path::PathBuf>,
     /// Most population entities one client may share at once.
     pub max_population_per_player: u32,
     /// Time and weather sync (`sv_worldSync host|server|off`).
@@ -124,6 +127,7 @@ impl Default for ServerConfig {
             death_messages: true,
             population: true,
             population_range: 85.0,
+            record: None,
             max_population_per_player: 96,
             world_mode: crate::worldsync::WorldMode::Host,
             world_weather: 0,
@@ -168,6 +172,8 @@ pub struct Server {
     rv_sent: Option<Instant>,
     /// The master list this server is on (`sv_licenseKey`): its address and the heartbeat thread.
     master: Option<(String, crate::master::Lister)>,
+    /// The open recording, when it started (server ms) and the last pass.
+    recording: Option<(std::io::BufWriter<std::fs::File>, u64, u64)>,
 }
 
 fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -210,6 +216,7 @@ impl Server {
                 format!("{:016x}", (t as u64) ^ (u64::from(std::process::id()) << 32) ^ 0x9E37_79B9_7F4A_7C15)
             },
             rv_sent: None,
+            recording: None,
             master: None,
         };
         s.refresh_resources();
@@ -365,6 +372,7 @@ impl Server {
             self.net.send_oob(rv, msg.as_bytes());
         }
         self.master_pass(now);
+        self.record_pass();
         let now_ms = self.now_ms();
         self.scripts.tick(&self.world, now_ms);
         for m in self.scripts.take_resource_changes() {
@@ -1105,6 +1113,42 @@ impl Server {
             // Its entities find new owners (or go) at once.
             w.migrate_ownership(self.cfg.owner_range);
         }
+    }
+
+    /// Writes the active players' states to the recording (`sv_record`), ten times a second.
+    fn record_pass(&mut self) {
+        use std::io::Write;
+        let Some(path) = self.cfg.record.clone() else { return };
+        let now_ms = self.now_ms();
+        if self.recording.is_none() {
+            let opened = std::fs::OpenOptions::new().create(true).append(true).open(&path);
+            match opened {
+                Ok(f) => {
+                    let mut w = std::io::BufWriter::new(f);
+                    let _ = writeln!(w, "{}", vimp_proto::recording::HEADER);
+                    self.print(format!("recording player states to {}", path.display()));
+                    self.recording = Some((w, now_ms, 0));
+                }
+                Err(e) => {
+                    self.print(format!("sv_record {}: {e}; not recording", path.display()));
+                    self.cfg.record = None;
+                    return;
+                }
+            }
+        }
+        let Some((out, start, last)) = self.recording.as_mut() else { return };
+        if now_ms.saturating_sub(*last) < 100 {
+            return;
+        }
+        *last = now_ms;
+        let w = self.world.borrow();
+        for p in w.players.values().filter(|p| p.phase == Phase::Active) {
+            let Some(state) = p.state else { continue };
+            let car_model = if state.vehicle == 0 { 0 } else { w.entities.get(&state.vehicle).map_or(0, |e| e.model) };
+            let row = vimp_proto::recording::Row { ms: now_ms - *start, id: p.id, name: p.name.clone(), state, car_model };
+            let _ = writeln!(out, "{}", vimp_proto::recording::format_row(&row));
+        }
+        let _ = out.flush();
     }
 
     /// Kicks a player (DropPlayer).

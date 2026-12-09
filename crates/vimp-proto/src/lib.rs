@@ -11,6 +11,7 @@ pub mod master;
 pub mod session;
 pub mod model;
 pub mod msg;
+pub mod recording;
 pub mod status;
 pub mod value;
 pub mod vehicle;

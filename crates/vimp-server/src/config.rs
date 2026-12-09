@@ -124,6 +124,8 @@ impl Boot {
                     _ => self.warnings.push(format!("sv_maxclients: bad number {:?}", arg(1))),
                 },
                 "sv_password" => self.cfg.password = arg(1),
+                // vimp's: write every player's state to this file (vimp-ghost --replay plays it back).
+                "sv_record" => self.cfg.record = Some(arg(1)).filter(|p| !p.trim().is_empty()).map(std::path::PathBuf::from),
                 // vimp's: players hurt each other (and each other's entities); default on.
                 "sv_friendlyfire" => self.cfg.friendly_fire = !matches!(arg(1).to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"),
                 // vimp's: a chat line when a player dies, with who killed them; default on.

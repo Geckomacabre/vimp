@@ -452,7 +452,7 @@ things a few times (A2, A106, A107, A119, A123, B102, B117); both are listed.
 | A106 | A traffic copy keeps its old model when a key is reused | to check |
 | A106 | A stalled-thread sampler | to check |
 | A107 | Crash at 0x50B42E7 while bodies are rebuilt | equal (round one, 5b) |
-| A107, B112 | A bot that aims and shoots | to check |
+| A107, B112 | A bot that aims and shoots | taken (T5, `vimp-ghost --shoot`) |
 | A108 | Bodies don't play the firing animation | to check |
 | A108, B111 | Ambient ped outfits | taken (R3) |
 | A109, A119, A127, A128 | README, public copy, branding | n/a |
@@ -479,12 +479,12 @@ things a few times (A2, A106, A107, A119, A123, B102, B117); both are listed.
 | B99, B117 | Ambient sync on the server; parked cars' own cap and TTL | to check |
 | B101 | Driving: the real client's car velocity | to check |
 | B102 | Server remembers outfits for late joiners | to check |
-| B103, B105, B108 | Shots and hits end to end; no stale burst on join | to check |
-| B106 | Bot soak test | to check |
-| B107 | Session recording and bot replay | to check |
-| B109 | Bot vanishes without a goodbye | to check |
-| B113 | Fake traffic along roads | to check |
-| B114 | Bot logs peers' weapon and flags | to check |
+| B103, B105, B108 | Shots and hits end to end; no stale burst on join | equal: vimp sends a shot a frame while SHOOTING is up (capped), hits as Damage reports; nothing is queued before joining. A bot drives both now (T5, `--shoot --hit`) |
+| B106 | Bot soak test | taken (T5, the ignored loopback soak) |
+| B107 | Session recording and bot replay | taken (T5, `sv_record`, `vimp-ghost --replay`) |
+| B109 | Bot vanishes without a goodbye | taken (T5, `--vanish-at`) |
+| B113 | Fake traffic along roads | taken (T5, `--traffic`, along recorded driving) |
+| B114 | Bot logs peers' weapon and flags | equal: the capture key (R4) writes every player's weapon and flags by name, in a game or (through the same client code) a bot |
 | B116, B117 | Climbing/crouching flag bits; an aim direction (yaw, pitch) | to check |
 | B118 | Reordered host reports, a model change on a key | to check |
 | B121 | Server keyed by (kind, key) | to check |
@@ -588,4 +588,45 @@ goodbye, joins again 1.8 s later; Bob sees one Ann within 5 s; before this, two 
 
 **In game.** Close the game with Task Manager while connected, start it and join again: the
 others should see one of you.
+
+## T5. Test bots: shoot, vanish, replay a recording, fake traffic, soak (their B106-B113)
+
+**What they had.** [ReVIved-MP](https://github.com/DerpyLeader/ReVIved-MP)'s bot (Agent B's tasks
+B106, B107, B109, B112, B113): a server recording of every player's position, heading and vehicle,
+replayed by a bot; bots that stop sending without a goodbye and come back; bots that aim and shoot
+at a named player; fake traffic along recorded roads (not through buildings); a soak test of many
+bots against the server.
+
+**What vimp had.** `vimp-ghost`: a player with no game that follows another a few seconds behind
+(on foot and driving, with their looks and loadout), or drives a circle.
+
+**What we did.**
+- **Recording** (server, `sv_record <file>`; format in `vimp_proto::recording`): ten times a second
+  every active player's full state (position, heading, velocity, vehicle and seat, model, flags,
+  weapon, aim) and the model of the car it sits in, one tab-separated line each.
+- **`vimp-ghost`** (logic in `vimp_client::bot`):
+  - `--shoot NAME [--shoot-every 1.5] [--hit N]`: aims at NAME chest high, with a pistol, and fires
+    a 250 ms burst every 1.5 s; with `--hit`, each burst takes N off NAME's copy here, which the
+    client reports as its hit (shooter decides). Alone it stands 6 m from them; it also works with
+    `--follow`, `--circle` and `--replay`.
+  - `--vanish-at S [--vanish-for S]`: stops dead (no goodbye, no heartbeats), then joins again
+    under its name (with T4 it takes its old place).
+  - `--replay FILE [--track NAME]`: plays NAME's part of a recording in a loop, on foot and in a
+    car of the recorded model.
+  - `--traffic N` (with `--replay`): N cars of the recorded car's model drive the recorded player's
+    driving, spread evenly along it, networked as the bot's entities.
+- **Soak** (`soak_eight_players_coming_and_going`, ignored in the normal run): eight players
+  walking, driving and shooting for `VIMP_SOAK_S` seconds, one vanishing and rejoining every 3 s;
+  at the end all eight are in and everyone sees the seven others once.
+
+**Tests.** `recording::tests` (a row out and back; comments, junk and NaN skipped), `bot::tests`
+(a track of one player looped and blended, not blended into a car, driving rows only; bursts),
+the soak run here at 15 s (5 rejoins, all in). A run against a real `vimp-server` here: a circling
+bot, a bot shooting it that vanished for 3 s and was let back in at once ("rejoined"), the 445-line
+recording, then a bot replaying it with 2 traffic cars and a third following that one.
+
+**In game.** Host with `sv_record rec.txt` in server.cfg and drive around; then
+`vimp-ghost --replay rec.txt --traffic 4` beside your game: your recorded self and four cars on
+your roads should show. `vimp-ghost --shoot <you> --hit 10` near you: you should see the shots
+and lose health.
 

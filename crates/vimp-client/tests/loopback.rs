@@ -1840,3 +1840,67 @@ fn pointing_shows_on_copies() {
     let points = rig.g(a).entities[&me].points;
     assert_eq!(points, 2, "told to point twice in all");
 }
+
+/// Soak (after ReVIved-MP's B106 bot soak): eight players walking, driving and shooting for
+/// `VIMP_SOAK_S` seconds (30 by default); every few seconds one vanishes without a goodbye and
+/// joins again. At the end everyone is in, sees everyone else once, and the server is still
+/// answering. Slow, so not part of the normal run: `cargo test -p vimp-client --test loopback
+/// soak -- --ignored`.
+#[test]
+#[ignore]
+fn soak_eight_players_coming_and_going() {
+    use vimp_proto::flags;
+    let secs: u64 = std::env::var("VIMP_SOAK_S").ok().and_then(|s| s.parse().ok()).unwrap_or(30);
+    let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
+    let names: Vec<String> = (0..8).map(|i| format!("Bot{i}")).collect();
+    for (i, n) in names.iter().enumerate() {
+        rig.add(n, [100.0 + i as f32 * 5.0, 200.0, 30.0], "");
+    }
+    rig.until("all in", |r| r.clients.iter().all(|c| c.0.phase == Phase::Ready));
+    let t0 = Instant::now();
+    let mut round = 0u64;
+    let mut rejoins = 0;
+    while t0.elapsed() < Duration::from_secs(secs) {
+        let t = t0.elapsed().as_secs_f32();
+        for (i, (_, g)) in rig.clients.iter().enumerate() {
+            let mut g = g.borrow_mut();
+            let a = t * 0.3 + i as f32;
+            let pos = [100.0 + 30.0 * a.cos(), 200.0 + 30.0 * a.sin(), 30.0];
+            g.walk(pos, a, [-9.0 * a.sin(), 9.0 * a.cos(), 0.0]);
+            if i % 3 == 0 {
+                g.local.weapon = 0x1B06_D571;
+                g.local.aim = [100.0, 200.0, 30.4];
+                g.local.flags |= flags::AIMING;
+                if (t * 4.0) as u64 % 3 == 0 {
+                    g.local.flags |= flags::SHOOTING;
+                } else {
+                    g.local.flags &= !flags::SHOOTING;
+                }
+            }
+        }
+        rig.run_for(50);
+        if t0.elapsed() > Duration::from_secs(3 * (round + 1)) {
+            round += 1;
+            // One vanishes (no goodbye) and comes back under its name 2 s later.
+            let i = (round as usize * 3) % rig.clients.len();
+            let gone = rig.clients.remove(i);
+            let name = gone.0.cfg.name.clone();
+            rig.run_for(2000);
+            drop(gone);
+            rig.add(&name, [100.0, 200.0, 30.0], "");
+            rejoins += 1;
+        }
+    }
+    rig.until("all in again", |r| r.clients.iter().all(|c| c.0.phase == Phase::Ready));
+    rig.until("everyone sees the seven others once", |r| {
+        r.clients.iter().all(|c| {
+            let w = c.0.world.borrow();
+            let mut seen: Vec<String> = w.players.values().map(|p| p.name.clone()).collect();
+            seen.sort();
+            seen.dedup();
+            w.players.len() == 8 && seen.len() == 8
+        })
+    });
+    assert!(rejoins >= 1);
+    println!("soak: {secs} s, {rejoins} rejoins, all eight in");
+}

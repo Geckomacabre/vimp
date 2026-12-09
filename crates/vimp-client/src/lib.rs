@@ -1,6 +1,7 @@
 //! vimp's client core, independent of the game: vimp.asi wraps it around Script Hook VI;
 //! tests drive it with [`stub::StubGame`].
 
+pub mod bot;
 pub mod capture;
 pub mod client;
 pub mod combat;
