@@ -411,6 +411,10 @@ vimp. **Taken**: built here (section named); **equal**: vimp already does it as 
 **open**: theirs is open too, or not done this round (why). Their numbers are reused for two
 things a few times (A2, A106, A107, A119, A123, B102, B117); both are listed.
 
+Sweep (2026-12-09): every task number in their `tasks/` (98) and every A or B number in their
+README, AGENTS.md, CLAUDE.md, `docs/` and `tasks/` is in the table below with a verdict; none is
+left to check.
+
 | ID | Theirs | Here |
 |---|---|---|
 | A2 | Respawn position continuity; runner vehicle evidence checks | respawn taken (T10); the evidence checks are their runner's, n/a |
