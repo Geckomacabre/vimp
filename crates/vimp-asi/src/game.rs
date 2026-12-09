@@ -305,6 +305,9 @@ pub struct LarpGame {
     /// Peds pointing (`ped_point`): the gesture to play, whether it was started, when it was last
     /// checked to still play.
     pointing: HashMap<GameRef, Point>,
+    /// Copies told to jump: when, the height then, and which task (0 TASK_JUMP, 1 TASK_CLIMB), to see
+    /// whether they left the ground (TASK_JUMP was called but the copy stayed standing, 2026-12-09).
+    jumps: Vec<(GameRef, Instant, f32, u8)>,
     /// VI Menu's `vimenu_menu_open` export, looked up once (None: not loaded or too old).
     vimenu_open: Option<Option<unsafe extern "C" fn() -> i32>>,
     point_replay_told: bool,
@@ -398,6 +401,7 @@ impl LarpGame {
             stow_queue: VecDeque::new(),
             stowing: HashMap::new(),
             pointing: HashMap::new(),
+            jumps: Vec::new(),
             vimenu_open: None,
             point_replay_told: false,
             steadied: false,
@@ -740,6 +744,33 @@ impl LarpGame {
         }
         self.pump_gives();
         self.pump_points();
+        self.pump_jumps();
+    }
+
+    /// 350 ms after a copy is told to jump: did it rise? If TASK_JUMP left it on the ground,
+    /// TASK_CLIMB (the game's jump-or-vault) is tried once; each outcome is logged.
+    fn pump_jumps(&mut self) {
+        if self.jumps.is_empty() {
+            return;
+        }
+        let due: Vec<_> = self.jumps.iter().copied().filter(|j| j.1.elapsed() >= std::time::Duration::from_millis(350)).collect();
+        self.jumps.retain(|j| j.1.elapsed() < std::time::Duration::from_millis(350));
+        for (ped, _, z0, task) in due {
+            let Some(z) = self.entity_pos(ped).map(|p| p[2]) else { continue };
+            let rose = z - z0;
+            let name = if task == 0 { "TASK_JUMP" } else { "TASK_CLIMB" };
+            if rose > 0.25 {
+                ffi::log(&format!("vimp: a player's copy jumped with {name} (rose {rose:.2} m)"));
+            } else if task == 0 {
+                ffi::log(&format!("vimp: a player's copy stayed down after TASK_JUMP (rose {rose:.2} m); trying TASK_CLIMB"));
+                let r = self.n.call("TASK_CLIMB", &[ped[0], ped[1], 0]);
+                if r.is_some() {
+                    self.jumps.push((ped, Instant::now(), z, 1));
+                }
+            } else {
+                ffi::log(&format!("vimp: a player's copy stayed down after TASK_CLIMB too (rose {rose:.2} m)"));
+            }
+        }
     }
 
     /// HAS_PED_GOT_WEAPON(ped, weapon, -1, 0) -> bool, as the scripts check one weapon of their
@@ -1297,8 +1328,12 @@ impl Game for LarpGame {
     /// TASK_JUMP(ped, 0): the game's scripts (a ped by reference; a sequence at
     /// the game's scripts passes 1).
     fn ped_jump(&mut self, ped: GameRef) {
+        let z0 = self.entity_pos(ped).map(|p| p[2]);
         let r = self.n.call("TASK_JUMP", &[ped[0], ped[1], 0]);
         ffi::log(&format!("vimp: a player's copy jumps (TASK_JUMP {})", if r.is_some() { "called" } else { "refused" }));
+        if let Some(z0) = z0 {
+            self.jumps.push((ped, Instant::now(), z0, 0));
+        }
     }
 
     /// Down: SET_PED_CAN_RAGDOLL(ped, 1) (a copy is made with ragdoll off), then

@@ -319,6 +319,17 @@ fn main() {
                     e.look = items.to_vec();
                 }
             }
+            // And carries what they carry (their loadout, sent on as its own), so loadout sync can be
+            // tested with the ghost: it reported 0 weapons (2026-12-09).
+            if let Some(weapons) = target.and_then(|t| c.loadout_of(t)) {
+                let mut g = game.borrow_mut();
+                if let Some(me) = g.player
+                    && let Some(e) = g.entities.get_mut(&me)
+                    && e.carried != weapons
+                {
+                    e.carried = weapons.to_vec();
+                }
+            }
             // Too near where the followed player is now: wait there (the replay clock stands still)
             // until they move on, standing or braking.
             let live_now = seen.back().map(|x| (x.state.pos, x.state.vehicle != 0));

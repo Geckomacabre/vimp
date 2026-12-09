@@ -2957,6 +2957,11 @@ impl Client {
         self.remotes.get(&player).filter(|r| r.look.generation != 0).map(|r| (r.look.model, r.look.items.as_slice()))
     }
 
+    /// Another player's loadout as last received (the weapons they carry), if any.
+    pub fn loadout_of(&self, player: u16) -> Option<&[u32]> {
+        self.remotes.get(&player).filter(|r| r.loadout.generation != 0).map(|r| r.loadout.weapons.as_slice())
+    }
+
     pub fn me(&self) -> u16 {
         if self.phase == Phase::Ready { self.world.borrow().me } else { SERVER_ID }
     }
