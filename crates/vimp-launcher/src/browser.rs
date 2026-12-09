@@ -329,7 +329,8 @@ mod tests {
         assert!(b.get(&key).is_some_and(|e| e.lan), "found by the LAN search as well");
         b.refresh(None, false, &keep, Instant::now());
         wait_up(&mut b, &mut server);
-        assert_eq!(b.entries.len(), 1, "one entry, not two");
+        // (Another server on this PC, on a LAN port, may answer the search too: not counted.)
+        assert_eq!(b.entries.iter().filter(|e| e.addr.is_some_and(|a| a.port() == addr.port())).count(), 1, "one entry, not two");
         drop(server);
         let t = Instant::now();
         b.refresh(None, false, &keep, t);
@@ -353,11 +354,15 @@ mod tests {
         let rv_addr = rv_host.local_addr().unwrap();
         let mut rv = vimp_net::punch::Rendezvous::new(5);
         let server = |name: &str, public: bool| {
-            let mut s = vimp_server::Server::new(
-                vimp_server::ServerConfig { endpoint: "127.0.0.1:0".parse().unwrap(), hostname: name.into(), ..Default::default() },
-                Box::new(vimp_server::NoScripts),
-            )
-            .unwrap();
+            let cfg = vimp_server::ServerConfig {
+                endpoint: "127.0.0.1:0".parse().unwrap(),
+                hostname: name.into(),
+                description: "Races every hour".into(),
+                tags: vec!["racing".into(), "eu".into()],
+                gametype: "Racing".into(),
+                ..Default::default()
+            };
+            let mut s = vimp_server::Server::new(cfg, Box::new(vimp_server::NoScripts)).unwrap();
             s.rendezvous = Some(rv_addr);
             s.public = public;
             s
@@ -393,6 +398,9 @@ mod tests {
         let e = b.get(&code).expect("the public server is listed by its room code");
         assert!(e.public && e.room.as_deref() == Some(code.as_str()));
         assert_eq!(e.info().map(|i| i.hostname.as_str()), Some("listed"));
+        // The browser's details come with the status answer.
+        let i = e.info().unwrap();
+        assert_eq!((i.description.as_str(), i.tags.clone(), i.gametype.as_str()), ("Races every hour", vec!["racing".to_string(), "eu".to_string()], "Racing"));
         assert_eq!(b.entries.iter().filter(|e| e.public).count(), 1, "the private server is not listed");
         // Off: the list is not read, and listed entries go at the next refresh.
         b.refresh(Some(rv_addr), false, &[], Instant::now());

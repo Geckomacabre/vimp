@@ -1,5 +1,7 @@
 //! Asking servers how they are: the `getinfo` status query (see `vimp_proto::status`) to one
-//! address, or broadcast on the LAN, and room codes looked up through a rendezvous service.
+//! address, or broadcast on the LAN, and room codes looked up through a rendezvous service. The
+//! query is padded to `QUERY_PAD_FULL`, so newer servers add the browser's details (description,
+//! tags, players, mods...) to their answer.
 //!
 //! One UDP socket; a thread reads it and stamps each answer with its arrival time, and
 //! [`Prober::poll`] (called from the UI loop) takes them. Every query has its own random
@@ -153,14 +155,14 @@ impl Prober {
     /// Asks one server.
     pub fn probe(&mut self, to: SocketAddr, now: Instant) {
         let c = self.challenge();
-        self.send(to, &status::query(&c));
+        self.send(to, &status::query_full(&c));
         self.asked.insert(c, Asked { at: now, to: Some(to) });
     }
 
     /// Asks every server on the LAN (answers come in as [`Reply::Info`] with `asked: None`).
     pub fn search_lan(&mut self, ports: &[u16], now: Instant) {
         let c = self.challenge();
-        let q = status::query(&c);
+        let q = status::query_full(&c);
         for to in lan_targets(lan_ip(), ports) {
             self.send(to, &q);
         }
@@ -279,7 +281,7 @@ mod tests {
         fake.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let (n, back) = fake.recv_from(&mut buf).unwrap();
         assert_eq!(&buf[..4], &OOB);
-        assert_eq!(n, 4 + status::QUERY_PAD, "the query is padded");
+        assert_eq!(n, 4 + status::QUERY_PAD_FULL, "the query is padded (room for the browser's details)");
         let challenge = status::parse_query(&String::from_utf8_lossy(&buf[4..n])).unwrap();
         let answer = |c: &str| {
             let info = ServerInfo { hostname: "fake".into(), clients: 2, max_clients: 8, protocol: Some(6), challenge: c.into(), password: Some(false), version: "t".into(), ..Default::default() };

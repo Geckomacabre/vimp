@@ -95,6 +95,14 @@ pub struct ServerConfig {
     /// `sv_clockMsPerMinute` (`server` mode) and `sv_weatherTransition` (s).
     pub clock_ms_per_minute: u32,
     pub weather_transition: f32,
+    /// What the server browser shows besides the name (`sv_projectDesc`, `sets tags`,
+    /// `sets gametype`, `sv_icon`, `sets banner_detail`); empty: not sent (a `sets` convar of
+    /// the same name set later is used then).
+    pub description: String,
+    pub tags: Vec<String>,
+    pub gametype: String,
+    pub icon: String,
+    pub banner: String,
 }
 
 impl Default for ServerConfig {
@@ -118,6 +126,11 @@ impl Default for ServerConfig {
             world_freeze: false,
             clock_ms_per_minute: 2000,
             weather_transition: 15.0,
+            description: String::new(),
+            tags: Vec::new(),
+            gametype: String::new(),
+            icon: String::new(),
+            banner: String::new(),
         }
     }
 }
@@ -435,26 +448,40 @@ impl Server {
         }
     }
 
+    /// What the status query answers (`text`: the query, for its challenge).
+    pub fn status_info(&self, text: &str) -> vimp_proto::status::ServerInfo {
+        let w = self.world.borrow();
+        // A server.cfg value, else a `sets` convar of the FiveM name (set at any time).
+        let pick = |cfg: &str, convar: &str| if cfg.is_empty() { w.convar(convar).unwrap_or("").to_string() } else { cfg.to_string() };
+        vimp_proto::status::ServerInfo {
+            hostname: w.hostname.clone(),
+            clients: u16::try_from(w.active().count()).unwrap_or(u16::MAX),
+            max_clients: w.max_clients,
+            protocol: Some(PROTOCOL_VERSION),
+            challenge: vimp_proto::status::parse_query(text).unwrap_or_default(),
+            password: Some(!self.cfg.password.is_empty()),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            description: pick(&self.cfg.description, "sv_projectDesc"),
+            tags: if self.cfg.tags.is_empty() { vimp_proto::status::parse_tags(w.convar("tags").unwrap_or("")) } else { self.cfg.tags.clone() },
+            gametype: pick(&self.cfg.gametype, "gametype"),
+            icon: pick(&self.cfg.icon, "sv_icon"),
+            banner: pick(&self.cfg.banner, "banner_detail"),
+            players: w.active().map(|p| p.name.clone()).collect(),
+            mods: self.resources.iter().map(|r| r.name.clone()).collect(),
+        }
+    }
+
     fn on_oob(&mut self, from: SocketAddr, data: &[u8]) {
         let text = String::from_utf8_lossy(data).into_owned();
         let mut it = text.splitn(3, ' ');
         match it.next().unwrap_or("") {
             "getinfo" => {
                 // The status query (server browsers, the launcher's LAN search); see
-                // vimp_proto::status. Same answer from a dedicated and a listen server.
-                let w = self.world.borrow();
-                let info = vimp_proto::status::ServerInfo {
-                    hostname: w.hostname.clone(),
-                    clients: u16::try_from(w.active().count()).unwrap_or(u16::MAX),
-                    max_clients: w.max_clients,
-                    protocol: Some(PROTOCOL_VERSION),
-                    challenge: vimp_proto::status::parse_query(&text).unwrap_or_default(),
-                    password: Some(!self.cfg.password.is_empty()),
-                    version: env!("CARGO_PKG_VERSION").to_string(),
-                    ..Default::default()
-                };
-                drop(w);
-                self.net.send_oob(from, info.encode().as_bytes());
+                // vimp_proto::status. Same answer from a dedicated and a listen server; the
+                // browser's details only as far as the question's size allows.
+                let info = self.status_info(&text);
+                let limit = data.len().min(vimp_proto::status::QUERY_PAD_FULL);
+                self.net.send_oob(from, info.encode_within(limit).as_bytes());
             }
             "rv" if Some(from) == self.rendezvous => match vimp_net::punch::parse_reply(&text) {
                 Some(vimp_net::punch::RvReply::Registered { code, public }) => {
@@ -1055,5 +1082,22 @@ mod tests {
         assert_eq!(clean_name("  bob\u{7}  "), "bob");
         assert_eq!(clean_name(""), "player");
         assert_eq!(clean_name(&"x".repeat(50)).len(), 32);
+    }
+
+    #[test]
+    fn status_carries_the_browsers_details() {
+        let cfg = ServerConfig { endpoint: "127.0.0.1:0".parse().unwrap(), hostname: "Vice".into(), description: "Night races".into(), ..Default::default() };
+        let s = Server::new(cfg, Box::new(NoScripts)).unwrap();
+        // Not in server.cfg: the FiveM-style `sets` convars are used (set at any time).
+        s.world.borrow_mut().set_convar("tags", "racing, eu", true, false);
+        s.world.borrow_mut().set_convar("gametype", "Racing", true, false);
+        s.world.borrow_mut().set_convar("sv_projectDesc", "not this one", true, false);
+        let i = s.status_info(&vimp_proto::status::query_full("abc"));
+        assert_eq!(i.challenge, "abc");
+        assert_eq!((i.hostname.as_str(), i.description.as_str(), i.gametype.as_str()), ("Vice", "Night races", "Racing"));
+        assert_eq!(i.tags, ["racing", "eu"]);
+        assert!(i.players.is_empty());
+        // An old launcher's small question still gets a small answer.
+        assert!(i.encode_within(vimp_proto::status::QUERY_PAD).len() <= vimp_proto::status::QUERY_PAD);
     }
 }

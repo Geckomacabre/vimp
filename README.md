@@ -196,12 +196,26 @@ Two larp instances on one PC also work: start one with `VIMP_HOST=1`, the other 
 `vimp-launcher.exe` sits in the pack folder beside `play.bat`. It keeps its settings,
 favourites and recent servers in `vimp-launcher.ini`; passwords are not saved.
 
-- **Servers:** LAN (found by a status broadcast on UDP 30120-30123), favourites, recent, direct
-  connect (`ip:port`, an address code or a room code) and, with a rendezvous service, a public
-  list. Each shows name, players, ping, lock and protocol; another protocol can't be joined.
-- **Connect / Host** checks the pack, then starts `play.ps1` with the launcher's settings.
+- **Servers:** a server browser with a left rail (Home, Servers, Favourites, History, Saves,
+  Settings), search, and filters (hide full, hide empty, hide locked, same protocol only) with a
+  sort by players, ping or name. Servers come from the internet list (a rendezvous service's
+  public list), the LAN (a status broadcast on UDP 30120-30123), favourites, history and direct
+  connect (`ip:port`, an address code or a room code). Each row shows the name (with `^0`-`^9`
+  colours), tags, players, ping, lock and favourite star; the panel beside it the description,
+  players, mods and build. Another protocol can't be joined.
+- **Connect / Host** checks the pack, then starts `play.ps1` with the launcher's settings; a
+  connecting screen follows the steps (server, pack, game start, join) and can be cancelled while
+  the server is asked.
+- **Rendezvous service:** the launcher's own setting, or else the pack's `vimp.ini`
+  `rendezvous`. With **Settings > Internet list** on, its public list is read; with **when I host,
+  put my server on that list** on, your hosted game registers as public.
 - **Status query:** Quake/FiveM style `getinfo` on the server's port, answered with hostname,
-  players, protocol and whether a password is needed.
+  players, protocol and whether a password is needed. The launcher pads its question to 1200
+  bytes; newer servers then add the browser's details (`desc`, `tags`, `gametype`, `icon`,
+  `banner`, `players`, `mods`) as far as they fit. An answer is never larger than its question,
+  so older launchers (240 bytes) get the short answer and older servers still answer.
+- `vimp-launcher.exe --demo` shows invented servers (no pack needed; nothing is started, asked
+  or saved).
 
 #### Pack updates
 
@@ -289,9 +303,17 @@ console (and rcon) also has `status`, `say`, `kick <id> [reason]`, `refresh`, `r
 HURRICANE, or a hash), `world_time <h> [m] [s]`, `world_freeze [0|1]`, and every command scripts
 register. The dedicated server reads commands on standard input; `quit` stops it.
 
-**Rendezvous service:** `vimp-server --rendezvous 0.0.0.0:30199` on any machine with a public
-IP hands out six-letter room codes, punches through NATs and keeps the opt-in public list. None
-is run for you.
+**Rendezvous service (the internet list):** `vimp-server --rendezvous 0.0.0.0:30199` on any
+machine with a public IP (UDP 30199 open) hands out six-letter room codes, punches through NATs
+and keeps the opt-in public list. None is run for you.
+
+- Hosts register with `rv register <secret>` (`... public` to be listed) and say it again every
+  20 s as a heartbeat; a room not heard from for 60 s is dropped, so a closed server leaves the
+  list within a minute. At most three listed rooms per IP address.
+- Browsers ask for `rv list <page>` (padded, 20 rooms a page) and then ask each host for its
+  status directly, so the list itself holds only room codes and addresses.
+- Point hosts and players at it with `sv_rendezvous` / `sv_public 1` (dedicated server),
+  `rendezvous` / `public` in `vimp.ini`, or the launcher's Settings.
 
 </details>
 

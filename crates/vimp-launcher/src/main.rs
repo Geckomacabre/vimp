@@ -503,6 +503,12 @@ impl App {
         self.pack_at = Instant::now();
     }
 
+    /// The rendezvous service: the launcher's setting, else the pack's vimp.ini's.
+    fn rendezvous(&self) -> String {
+        let own = self.settings.rendezvous.trim();
+        if own.is_empty() { self.pack.ini_rendezvous.trim().to_string() } else { own.to_string() }
+    }
+
     fn ours(&self) -> u16 {
         if self.demo.is_some() { vimp_proto::PROTOCOL_VERSION } else { self.pack.protocol() }
     }
@@ -529,7 +535,7 @@ impl App {
             self.refreshed = Some(Instant::now());
             return;
         }
-        let rv = resolve(&self.settings.rendezvous);
+        let rv = resolve(&self.rendezvous());
         let keep: Vec<String> = self
             .settings
             .favourites
@@ -551,7 +557,7 @@ impl App {
             console: self.settings.console,
             keep_ram_gb: self.settings.keep_ram_gb,
             run_world: self.settings.run_world,
-            rendezvous: self.settings.rendezvous.clone(),
+            rendezvous: self.rendezvous(),
             port: self.settings.port,
             public: self.settings.list_my_server,
             mode,
@@ -610,7 +616,7 @@ impl App {
         };
         if self.browser.get(&key).is_none_or(|e| e.status == Status::NotAsked) {
             self.browser.ensure(&key);
-            self.browser.ask(&key, resolve(&self.settings.rendezvous), Instant::now());
+            self.browser.ask(&key, resolve(&self.rendezvous()), Instant::now());
         }
         self.pending = Some((key, Instant::now()));
         self.try_pending();
@@ -873,7 +879,7 @@ impl App {
                 c.joined_at = Some(Instant::now());
             } else if c.asked.is_none_or(|t| t.elapsed() >= Duration::from_secs(3)) {
                 c.asked = Some(Instant::now());
-                self.browser.ask(&c.key, resolve(&self.settings.rendezvous), Instant::now());
+                self.browser.ask(&c.key, resolve(&self.rendezvous()), Instant::now());
             }
         }
         if c.demo && ph == Phase::Joined && c.frozen.is_none() && c.joined_at.is_none() {
@@ -1229,7 +1235,7 @@ impl App {
                     (Page::Favourites, _) => ("No favourites yet", "Press the star on a server to keep it here.".into()),
                     (Page::History, _) => ("Nothing played yet", "Servers you join show up here.".into()),
                     (_, Source::Lan) => ("No servers on your network", "A game that hosts (F7 > Host, or Host on Home) shows up here.".into()),
-                    _ if !self.settings.show_public || self.settings.rendezvous.trim().is_empty() => (
+                    _ if !self.settings.show_public || self.rendezvous().trim().is_empty() => (
                         "Internet servers are off",
                         "The internet list comes from a rendezvous service: set one in Settings and turn on the public list.".into(),
                     ),
@@ -1244,7 +1250,7 @@ impl App {
                 if theme::ghost_button(ui, Some((Icon::Globe, CYAN)), "Show internet servers", vec2(220.0, 36.0), true).clicked() {
                     self.settings.show_public = true;
                     self.changed();
-                    if self.settings.rendezvous.trim().is_empty() {
+                    if self.rendezvous().trim().is_empty() {
                         self.set_page(Page::Settings);
                     } else {
                         self.refresh();
@@ -1622,7 +1628,7 @@ impl App {
             && let Some(k) = key_of(&typed, self.settings.port)
         {
             self.browser.ensure(&k);
-            self.browser.ask(&k, resolve(&self.settings.rendezvous), Instant::now());
+            self.browser.ask(&k, resolve(&self.rendezvous()), Instant::now());
         }
         let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         let blocked = self.blocked();
@@ -1950,7 +1956,11 @@ impl App {
                     changed |= ui.add(egui::DragValue::new(&mut self.settings.port).range(1024..=65535)).changed();
                     ui.end_row();
                     ui.label("Rendezvous service");
-                    changed |= ui.add(egui::TextEdit::singleline(&mut self.settings.rendezvous).hint_text("host:port, for room codes and the internet list").desired_width(300.0)).changed();
+                    ui.vertical(|ui| {
+                        let hint = if self.pack.ini_rendezvous.is_empty() { "host:port, for room codes and the internet list".to_string() } else { self.pack.ini_rendezvous.clone() };
+                        changed |= ui.add(egui::TextEdit::singleline(&mut self.settings.rendezvous).hint_text(hint).desired_width(300.0)).changed();
+                        ui.label(RichText::new("Empty: the pack's vimp.ini's. Room codes, hole punching and the internet list come from it.").color(FAINT).size(12.0));
+                    });
                     ui.end_row();
                     ui.label("Internet list");
                     changed |= ui.checkbox(&mut self.settings.show_public, "show the rendezvous service's public server list").changed();
