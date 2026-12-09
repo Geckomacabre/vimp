@@ -401,3 +401,102 @@ inside the ZIP.
   Larp's `world_get_all`, makes a handle per object, which is the same trap (vimp's round-one guard
   only stops it before the pool runs low). With a pool walker in vimp-asi (the object pool's layout
   for this build) the rest is a message like `EntityOutfit` and a server store.
+
+# Round three: everything else
+
+Every finding and task number in [ReVIved-MP](https://github.com/DerpyLeader/ReVIved-MP) (its
+`tasks/`, `docs/findings/`, README and code at 0.0.75), and its features with no number, against
+vimp. **Taken**: built here (section named); **equal**: vimp already does it as well or better
+(why); **n/a**: their own process, builds or tooling with nothing to take; **not possible**: why;
+**open**: theirs is open too, or not done this round (why). Their numbers are reused for two
+things a few times (A2, A106, A107, A119, A123, B102, B117); both are listed.
+
+| ID | Theirs | Here |
+|---|---|---|
+| A2 | Respawn position continuity; runner vehicle evidence checks | to check |
+| A46, A64 | Runner version tag; the first plan | n/a |
+| A65 | Larp on the tester's PC, a probe DLL | n/a (their setup) |
+| A66 | Local player state and camera | to check |
+| A67 | Overlay: name tags, blips, player list, chat | to check |
+| A68 | Bodies on foot; the ped pool | to check |
+| A69, A71, A73, A75, A82, A83, A90 | Runner jobs, overflow lists, test plans, perf and hit runs | n/a (their process) |
+| A70 | Vehicles: spawn or borrow, seat the body | to check |
+| A72 | A PS5 mod menu cross-reference (natives, clone ped, places) | to check |
+| A74 | Dedicated remote player bodies | to check |
+| A76 | Script Hook VI SDK: named natives, ABI | to check |
+| A77 | Player model sync | to check |
+| A78 | Held weapon, shots seen and heard | to check |
+| A79 | Shooter-decides damage | taken (R1) |
+| A80 | Ambient world sync (traffic, NPCs) | to check |
+| A81 | A car's velocity from the real client | to check |
+| A84 | Clean leave when the game closes | to check |
+| A85 | UI pass: tags, session bar, map blips | to check |
+| A86, B102 | Car colours; car paint is fitted items | taken (round one, 3) |
+| A87 | World tick on every frame | to check |
+| A89 | Death announcer (kill feed) | to check |
+| A91 | Find an aim task for bodies | to check |
+| A92 | Grey areas: native handlers read in the exe | to check |
+| A93 | Two games on one PC; viewer tests | to check |
+| A94, A95 | A world car the other game lacks (a car made inside another) | to check |
+| A96 | A standing player's changes reach the others late | to check |
+| A97 | Two-game list of small faults | to check |
+| A98 | Gun type (two hashes per held item) | equal (round one, 5b) |
+| A99 | On-foot desync: wandering bodies | to check |
+| A100 | Time of day from the server's clock | to check |
+| A101 | Parked cars the same for everyone | to check |
+| A102 | Jump, climb, crouch, standing on things | taken (round one, 4) |
+| A103 | Velocity-driven following of walking bodies | to check |
+| A104 | The engine's own network layer is stubbed in this build | to check |
+| A105 | Aim and shots from the camera; an aim pose | to check |
+| A106 | Pending-set overflow (busy-road freeze) | taken (round one, 1) |
+| A106 | A traffic copy keeps its old model when a key is reused | to check |
+| A106 | A stalled-thread sampler | to check |
+| A107 | Crash at 0x50B42E7 while bodies are rebuilt | equal (round one, 5b) |
+| A107, B112 | A bot that aims and shoots | to check |
+| A108 | Bodies don't play the firing animation | to check |
+| A108, B111 | Ambient ped outfits | taken (R3) |
+| A109, A119, A127, A128 | README, public copy, branding | n/a |
+| A110, B120 | An NPC's death on every screen | to check |
+| A111 | Players thrown about near others' cars | to check |
+| A112 | NPC reader (tasks, scenario, item, pace, group, downed); activity on the wire | to check |
+| A113 | Weather sync | to check |
+| A114 | Vehicle condition | to check |
+| A115 | NPC outfit as one asset | taken (R3) |
+| A116, B122 | Police across players, wanted host | taken (R2) |
+| A117 | The same NPCs on every screen | to check |
+| A118 | Area hosting, seamless hand-over, "whose area" | to check |
+| A119, B123 | A joiner's hits reach the host; rate budgets | taken (R1) |
+| A120 | Launcher | to check |
+| A121 | Split screen, no-mods launch, previous sessions | to check |
+| A122 | Stash bags dropped and picked up | to check |
+| A123 | Hand-played recorder with an F4 marker | taken (R4) |
+| A123, B124 | Smash-and-grab object state | to check |
+| A125 | A car per player when several ride one car | to check |
+| A126 | Two crashes after an area hand-over | taken (R3) |
+| B90-B96, B100, B104, B110, B115, B119 | Their crates, builds, CI, reviews, releases | n/a |
+| B97 | Snapshot batches dropped when reordered | to check |
+| B98 | Server relays weapons, shots, hits | to check |
+| B99, B117 | Ambient sync on the server; parked cars' own cap and TTL | to check |
+| B101 | Driving: the real client's car velocity | to check |
+| B102 | Server remembers outfits for late joiners | to check |
+| B103, B105, B108 | Shots and hits end to end; no stale burst on join | to check |
+| B106 | Bot soak test | to check |
+| B107 | Session recording and bot replay | to check |
+| B109 | Bot vanishes without a goodbye | to check |
+| B113 | Fake traffic along roads | to check |
+| B114 | Bot logs peers' weapon and flags | to check |
+| B116, B117 | Climbing/crouching flag bits; an aim direction (yaw, pitch) | to check |
+| B118 | Reordered host reports, a model change on a key | to check |
+| B121 | Server keyed by (kind, key) | to check |
+| A-2 | Ambient road toggle; compact chat; wanted-level natives | to check |
+| (none) | People held at gunpoint | to check |
+| (none) | Shot down stays down, killed stays dead | to check |
+| (none) | Clothing changes on players; a gun put away | to check |
+| (none) | Pedestrians flee a joiner's gunshots | to check |
+| (none) | Teleport menu with named places | to check |
+| (none) | Crash or rejoin under the same name; bad connections | to check |
+| (none) | Death slow motion stays local | to check |
+| (none) | Server pacing: join backlog, NPC combat and wanted limits | to check |
+| (none) | Tester kit; Send-Logs; Join-Larp remembers answers; ten sessions of logs | to check |
+| (none) | Launcher Legal, Saves and Sessions pages | to check |
+| (none) | Motorbikes, boats, planes; passengers | to check |
