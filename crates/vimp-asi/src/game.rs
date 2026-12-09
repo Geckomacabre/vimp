@@ -307,6 +307,8 @@ pub struct LarpGame {
     pub npc_outfits: bool,
     /// `aim_pose`: an aiming copy is given the game's aiming task, not only turned (unconfirmed).
     pub aim_pose: bool,
+    /// `car_fitted`: send the local car's fitted list (under the script lock: froze the game up to 1 s, so off).
+    pub car_fitted: bool,
     /// `jack_guard` (on unless 0): [`Game::entering`] answers; off, it never does.
     pub jack_guard: bool,
     /// Health changes left out on peds without a health part (logged at 1, 2, 4, ...).
@@ -458,6 +460,7 @@ impl LarpGame {
             outfits: bag::Bags::outfits(),
             npc_outfits: false,
             aim_pose: false,
+            car_fitted: false,
             jack_guard: true,
             no_health_part: 0,
             npc_scare: true,
@@ -2362,7 +2365,7 @@ impl Game for LarpGame {
         }
         // The whole fitted list when it can be read (it holds the recipes too), else the recipes.
         let now = Instant::now();
-        if self.fitted_read.get(&v).is_none_or(|(at, _)| now.duration_since(*at) >= Duration::from_secs(3)) {
+        if self.car_fitted && self.fitted_read.get(&v).is_none_or(|(at, _)| now.duration_since(*at) >= Duration::from_secs(3)) {
             self.fitted_read.retain(|_, (at, _)| now.duration_since(*at) < Duration::from_secs(30));
             self.fitted_read.insert(v, (now, carlook::fitted(v)));
         }

@@ -412,6 +412,7 @@ fn run() {
     larp.bag_sync = cfg.appearance.enabled && (ini.get("bag_sync").is_empty() || ini.flag("bag_sync"));
     larp.npc_outfits = cfg.appearance.enabled && cfg.population.npc_outfits;
     larp.aim_pose = ini.flag("aim_pose");
+    larp.car_fitted = ini.flag("car_fitted");
     larp.jack_guard = ini.get("jack_guard").is_empty() || ini.flag("jack_guard");
     larp.npc_scare = ini.get("npc_scare").is_empty() || ini.flag("npc_scare");
     larp.health_guard = ini.get("health_guard").is_empty() || ini.flag("health_guard");

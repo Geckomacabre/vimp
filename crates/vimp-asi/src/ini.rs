@@ -52,6 +52,9 @@ capture_key = F9
 ; Others' copies aiming take the game's aiming stance, not only face where they aim (1; not yet
 ; seen working, off by default).
 aim_pose = 0
+; Send your car's full list of fitted items (1). Off by default: reading it takes the game's
+; script lock and froze the game for 0.5-1 s every 3 s while driving (2026-12-09).
+car_fitted = 0
 ; Getting into a seat another player's copy sits in sends you to a free seat instead of pulling
 ; the copy out (0: off; not yet seen working here).
 jack_guard = 1
