@@ -107,6 +107,40 @@ fn give_args(ped: GameRef, weapon: u32, equip: bool) -> [u64; 13] {
     a
 }
 
+/// SET_CURRENT_PED_WEAPON(ped, weapon, 1 at once, attach point 0 the hand, 0, 0, 4): how the
+/// game's own scripts put a weapon in the story partner's hand when he joins a fight.
+fn hold_args(ped: GameRef, weapon: u32) -> [u64; 8] {
+    [ped[0], ped[1], u64::from(weapon), 1, 0, 0, 0, 4]
+}
+
+/// _HIDE_PED_WEAPONS(ped, 2, 1 at once): with the unarmed weapon held first, how the scripts
+/// put both story characters' weapons away by hash (4 cells).
+fn holster_args(ped: GameRef) -> [u64; 4] {
+    [ped[0], ped[1], 2, 1]
+}
+
+/// SET_PED_CURRENT_WEAPON_VISIBLE(ped, visible, deselect, 0): 5 cells in this build (the one
+/// script use hides: 0, 1, 0). Shown again with 1, 0, 0.
+fn weapon_visible_args(ped: GameRef, visible: bool) -> [u64; 5] {
+    [ped[0], ped[1], u64::from(visible), u64::from(!visible), 0]
+}
+
+/// _SET_PED_WEAPON_ATTACH_POINT_VISIBILITY(ped, point, 1): the attach points the scripts show
+/// on the protagonists after a scene (0, 2, 3, 9, 10) and on armed guards they set up (7, 8,
+/// 9, 10). 0 is the hand; the others are places on the body a carried weapon sits.
+const BODY_POINTS: [u64; 7] = [0, 2, 3, 7, 8, 9, 10];
+fn attach_visible_args(ped: GameRef, point: u64) -> [u64; 4] {
+    [ped[0], ped[1], point, 1]
+}
+
+/// The attach points read back after a loadout: the hand, then the body places the scripts
+/// read on the protagonists with GET_CURRENT_PED_WEAPON(ped, &hash, point, 1).
+const READ_POINTS: [u64; 5] = [0, 2, 3, 9, 10];
+/// A copy's hand is read back this long after it was to draw or put a weapon away.
+const WEAPON_CHECK_AFTER: Duration = Duration::from_millis(1500);
+/// Most hand read-backs logged in a session.
+const WEAPON_CHECK_LOGS: u32 = 200;
+
 /// PLAY_ENTITY_SCRIPTED_ANIM's parameter block for the held point (0x90 bytes as the scripts
 /// fill it, room to spare): dictionary +0x08, clip +0x0C, start phase +0x10, rate +0x14 (0 holds
 /// the pose), weight +0x18, filter +0x1C, blend in/out +0x20/+0x24 (s), duration +0x28 (-1),
@@ -347,6 +381,16 @@ pub struct LarpGame {
     /// loadout being given: weapons still to end, how many asked, the ones that failed.
     stow_queue: VecDeque<(GameRef, u32)>,
     stowing: HashMap<GameRef, Stowing>,
+    /// Copies whose hand is to be read back (and logged): ped, the weapon it was to hold (0: put
+    /// away), when.
+    weapon_checks: Vec<(GameRef, u32, Instant)>,
+    weapon_check_logs: u32,
+    /// `body_weapons` (on unless 0): a copy's body attach points are shown when its loadout ends.
+    pub body_weapons: bool,
+    /// `weapon_hide` (off unless 1): a copy put away also hides the weapon in its hand; the
+    /// copies so hidden, shown again when they draw.
+    pub weapon_hide: bool,
+    hidden: std::collections::HashSet<GameRef>,
     /// Peds pointing (`ped_point`): the gesture to play, whether it was started, when it was last
     /// checked to still play.
     pointing: HashMap<GameRef, Point>,
@@ -480,6 +524,11 @@ impl LarpGame {
             held: HashMap::new(),
             stow_queue: VecDeque::new(),
             stowing: HashMap::new(),
+            weapon_checks: Vec::new(),
+            weapon_check_logs: 0,
+            body_weapons: true,
+            weapon_hide: false,
+            hidden: std::collections::HashSet::new(),
             pointing: HashMap::new(),
             jumps: Vec::new(),
             vimenu_open: None,
@@ -842,6 +891,7 @@ impl LarpGame {
             bags.pump(&mut exists, &|p| dresser.working_on(p), &|p| dresser.dressed_at.get(&p).copied());
         }
         self.pump_gives();
+        self.pump_weapon_checks();
         self.pump_points();
         self.pump_jumps();
         self.pump_pending();
@@ -1088,28 +1138,133 @@ impl LarpGame {
         }
         let mut done = Vec::new();
         self.giving.retain(|&(ped, weapon, task, pin, since)| {
-            if crate::look::task_done(task) || since.elapsed() > GIVE_WAIT {
+            let finished = crate::look::task_done(task);
+            if finished || since.elapsed() > GIVE_WAIT {
                 crate::look::unpin(pin);
-                done.push((ped, weapon));
+                done.push((ped, weapon, finished));
                 false
             } else {
                 true
             }
         });
-        for (ped, weapon) in done {
+        for (ped, weapon, finished) in done {
             // A copy that is gone, or a give the game let go of without making the weapon.
-            let ok = self.flag("DOES_ENTITY_EXIST", ped) && self.has_weapon(ped, weapon) != Some(false);
+            let exists = self.flag("DOES_ENTITY_EXIST", ped);
+            let has = if exists { self.has_weapon(ped, weapon) } else { None };
+            let ok = exists && has != Some(false);
+            ffi::log(&format!(
+                "vimp: weapons: give of {weapon:#010x} to a player's copy {}: {}",
+                if finished { "finished" } else { "timed out (5 s)" },
+                match (exists, has) {
+                    (false, _) => "the copy is gone",
+                    (true, Some(true)) => "it has the weapon",
+                    (true, Some(false)) => "it does not have the weapon",
+                    (true, None) => "whether it has it is unknown (no HAS_PED_GOT_WEAPON)",
+                }
+            ));
             if !ok {
                 self.given.remove(&(ped, weapon));
             }
             self.stow_ended(ped, weapon, ok);
-            // The hand: the copy's player's weapon (a stowed give may have taken it).
+            // The hand: the copy's player's weapon (a stowed give may have taken it), or put away
+            // again as the scripts put the story characters' weapons away.
             if let Some(&h) = self.held.get(&ped)
                 && (h == weapon || ok)
             {
-                self.n.call("SET_CURRENT_PED_WEAPON", &[ped[0], ped[1], u64::from(h), 1, 0, 0, 0, 4]);
+                if self.is_unarmed(ped, h) {
+                    self.put_away(ped, h);
+                } else {
+                    self.n.call("SET_CURRENT_PED_WEAPON", &hold_args(ped, h));
+                }
             }
         }
+    }
+
+    /// Whether `w` is no weapon: 0, the scripts' unarmed hash, or the ped's own unarmed one.
+    fn is_unarmed(&mut self, ped: GameRef, w: u32) -> bool {
+        w == 0 || w == UNARMED || w == self.unarmed(ped)
+    }
+
+    /// The scripts' way of putting both story characters' weapons away: the unarmed weapon held
+    /// at once, then _HIDE_PED_WEAPONS(ped, 2, 1).
+    fn put_away(&mut self, ped: GameRef, unarmed: u32) {
+        self.n.call("SET_CURRENT_PED_WEAPON", &hold_args(ped, unarmed));
+        self.n.call("_HIDE_PED_WEAPONS", &holster_args(ped));
+    }
+
+    /// GET_CURRENT_PED_WEAPON(ped, &hash, point, 1): the weapon at one attach point (0 the hand),
+    /// as the scripts read the protagonists' hand and body before a scene. None: no such native.
+    fn weapon_at(&mut self, ped: GameRef, point: u64) -> Option<u32> {
+        let mut out = [0u64; 4];
+        let p = out.as_mut_ptr() as u64;
+        self.n.call("GET_CURRENT_PED_WEAPON", &[ped[0], ped[1], p, point, 1])?;
+        Some(out[0] as u32)
+    }
+
+    /// Copies' hands read back a moment after they were to draw or put a weapon away: logged, so a
+    /// play log shows whether the gun really went in or out of the hand.
+    fn pump_weapon_checks(&mut self) {
+        if self.weapon_checks.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let due: Vec<(GameRef, u32)> = self.weapon_checks.iter().filter(|c| now >= c.2).map(|c| (c.0, c.1)).collect();
+        self.weapon_checks.retain(|c| now < c.2);
+        for (ped, wanted) in due {
+            if !self.flag("DOES_ENTITY_EXIST", ped) || self.weapon_check_logs >= WEAPON_CHECK_LOGS {
+                continue;
+            }
+            self.weapon_check_logs += 1;
+            let hand = self.weapon_at(ped, 0);
+            let holstered = self.n.call("_IS_PED_CURRENT_WEAPON_HOLSTERED", &[ped[0], ped[1]]).map(|r| r[0] & 0xFF != 0);
+            let armed = hand.is_some_and(|h| !self.is_unarmed(ped, h));
+            let verdict = match (wanted, hand) {
+                (_, None) => "hand unreadable",
+                (0, Some(_)) if armed => "a gun is STILL in its hand",
+                (0, Some(_)) => "hand empty, as wanted",
+                (w, Some(h)) if h == w => "the gun is in its hand, as wanted",
+                (_, Some(_)) => "NOT the wanted gun in its hand",
+            };
+            let giving = wanted != 0 && self.giving.iter().any(|g| g.0 == ped && g.1 == wanted);
+            ffi::log(&format!(
+                "vimp: weapons: a player's copy {:.1} s after it was to {}: hand {}, holstered {}: {verdict}{}",
+                WEAPON_CHECK_AFTER.as_secs_f32(),
+                if wanted == 0 { "put its weapon away".to_string() } else { format!("draw {wanted:#010x}") },
+                hand.map_or("?".to_string(), |h| format!("{h:#010x}")),
+                match holstered {
+                    Some(true) => "yes",
+                    Some(false) => "no",
+                    None => "?",
+                },
+                if giving { " (its give is still running)" } else { "" },
+            ));
+        }
+    }
+
+    /// A copy's loadout has ended: its body attach points are shown (`body_weapons`), and what
+    /// sits at the hand and the body points is logged.
+    fn show_body_weapons(&mut self, ped: GameRef) {
+        if !self.flag("DOES_ENTITY_EXIST", ped) {
+            return;
+        }
+        if self.body_weapons {
+            for p in BODY_POINTS {
+                self.n.call("_SET_PED_WEAPON_ATTACH_POINT_VISIBILITY", &attach_visible_args(ped, p));
+            }
+        }
+        let at: Vec<String> = READ_POINTS
+            .iter()
+            .map(|&p| match self.weapon_at(ped, p) {
+                Some(w) if self.is_unarmed(ped, w) => format!("{p}: none"),
+                Some(w) => format!("{p}: {w:#010x}"),
+                None => format!("{p}: ?"),
+            })
+            .collect();
+        ffi::log(&format!(
+            "vimp: loadout: a player's copy's weapons by attach point (0 the hand) {}{}",
+            at.join(", "),
+            if self.body_weapons { "; body points shown" } else { "; body points left as they were (body_weapons = 0)" }
+        ));
     }
 
     /// One give of a copy's loadout ended; the loadout's line is logged when the last one has.
@@ -1131,6 +1286,7 @@ impl LarpGame {
                 s.asked,
                 if failed.is_empty() { String::new() } else { format!(" (failed: {})", failed.join(", ")) }
             ));
+            self.show_body_weapons(ped);
         }
     }
 
@@ -1788,27 +1944,46 @@ impl Game for LarpGame {
         }
     }
 
-    /// SET_CURRENT_PED_WEAPON(ped, hash, 1, 0, 0, 0, 4): the game's scripts (417
-    /// calls in the scripts pass 1 as the third argument). A replica ped that does not own the
-    /// weapon may refuse it (GIVE_WEAPON_TO_PED is not in this build's name table), so it is
-    /// given first and held once the give is done (pump_gives). 0 (its player put the weapon
-    /// away): the unarmed one, which every ped has.
+    /// Drawn as the game's scripts put a weapon in the story partner's hand
+    /// ([`hold_args`]). A replica ped that does not own the weapon may refuse it
+    /// (GIVE_WEAPON_TO_PED is not in this build's name table), so it is given first and held once
+    /// the give is done (pump_gives). 0 (its player put the weapon away): put away as the scripts
+    /// put the story characters' weapons away ([`Self::put_away`]); SET_CURRENT_PED_WEAPON(unarmed)
+    /// alone left the gun in a copy's hand (2026-12-09). The hand is read back and logged a moment
+    /// later (pump_weapon_checks).
     fn ped_weapon(&mut self, ped: GameRef, weapon: u32) {
         let unarmed = self.unarmed(ped);
-        let put_away = weapon == 0 || weapon == unarmed || weapon == UNARMED;
+        let put_away = self.is_unarmed(ped, weapon);
         let w = if put_away { unarmed } else { weapon };
         if self.held.len() > 256 {
             self.held.clear();
         }
         self.held.insert(ped, w);
-        if put_away || self.give_weapon(ped, w) == Give::Had {
-            self.n.call("SET_CURRENT_PED_WEAPON", &[ped[0], ped[1], u64::from(w), 1, 0, 0, 0, 4]);
+        if put_away {
+            self.put_away(ped, w);
+            if self.hidden.len() > 256 {
+                self.hidden.clear();
+            }
+            if self.weapon_hide && self.hidden.insert(ped) {
+                self.n.call("SET_PED_CURRENT_WEAPON_VISIBLE", &weapon_visible_args(ped, false));
+            }
+        } else {
+            if self.hidden.remove(&ped) {
+                self.n.call("SET_PED_CURRENT_WEAPON_VISIBLE", &weapon_visible_args(ped, true));
+            }
+            if self.give_weapon(ped, w) == Give::Had {
+                self.n.call("SET_CURRENT_PED_WEAPON", &hold_args(ped, w));
+            }
         }
-        // SET_CURRENT_PED_WEAPON(unarmed) alone left the gun in a copy's hand after its player
-        // holstered (2026-12-09): hide the held weapon too, and show it again when one is drawn.
-        // SET_PED_CURRENT_WEAPON_VISIBLE(ped, visible, deselect, 1, 1).
-        self.n.call("SET_PED_CURRENT_WEAPON_VISIBLE", &[ped[0], ped[1], u64::from(!put_away), u64::from(put_away), 1, 1]);
-        ffi::log(&format!("vimp: weapons: a player's copy {} {w:#010x}", if put_away { "puts away to" } else { "draws" }));
+        if self.weapon_checks.len() < 64 {
+            self.weapon_checks.retain(|c| c.0 != ped);
+            self.weapon_checks.push((ped, if put_away { 0 } else { w }, Instant::now() + WEAPON_CHECK_AFTER));
+        }
+        ffi::log(&format!(
+            "vimp: weapons: a player's copy {} {w:#010x}{}",
+            if put_away { "puts its weapon away (holster), unarmed" } else { "draws" },
+            if put_away && self.weapon_hide { " (and hides the hand's weapon: weapon_hide = 1)" } else { "" }
+        ));
     }
 
     /// The pointing gesture ([`point_clip`]), upper body only, the arm turned to `at` by IK
@@ -2791,6 +2966,44 @@ mod tests {
         assert_eq!((a[2 + 4] >> 32) as u32, 0xE4DF_46D5, "slot at +0x24");
         assert_eq!(a[2 + 5] as u32, 0, "stowed: equip 0 at +0x28");
         assert_eq!(give_args([7, 8], 1, true)[2 + 5] as u32, 1, "in hand: equip 1");
+    }
+
+    /// The copies' weapon calls take the layouts and cell counts the game's scripts use.
+    #[test]
+    fn weapon_call_layouts() {
+        assert_eq!(hold_args([7, 8], 0xCCCA_787D), [7, 8, 0xCCCA_787D, 1, 0, 0, 0, 4], "at once, attach point 0 (hand)");
+        assert_eq!(holster_args([7, 8]), [7, 8, 2, 1], "_HIDE_PED_WEAPONS: 4 cells, 2, at once");
+        assert_eq!(weapon_visible_args([7, 8], false), [7, 8, 0, 1, 0], "5 cells: the scripts' hide");
+        assert_eq!(weapon_visible_args([7, 8], true), [7, 8, 1, 0, 0]);
+        assert_eq!(attach_visible_args([7, 8], 9), [7, 8, 9, 1]);
+        for p in [0, 2, 3, 7, 8, 9, 10] {
+            assert!(BODY_POINTS.contains(&p), "attach point {p} shown");
+        }
+        assert_eq!(READ_POINTS, [0, 2, 3, 9, 10]);
+    }
+
+    /// Without the game, drawing and putting away still keep the held weapon and schedule one
+    /// read-back per copy; weapon_hide hides and shows again.
+    #[test]
+    fn draw_and_put_away_schedule_a_check() {
+        let mut g = LarpGame::new();
+        g.ped_weapon([1, 2], 0);
+        assert_eq!(g.held.get(&[1, 2]), Some(&UNARMED), "put away: unarmed");
+        assert_eq!(g.weapon_checks.len(), 1);
+        assert_eq!(g.weapon_checks[0].1, 0, "checked as put away");
+        assert!(g.hidden.is_empty(), "weapon_hide off: nothing hidden");
+        g.ped_weapon([1, 2], 0x5875_B5DC);
+        assert_eq!(g.held.get(&[1, 2]), Some(&0x5875_B5DC));
+        assert_eq!(g.weapon_checks.len(), 1, "one check per copy, the latest");
+        assert_eq!(g.weapon_checks[0].1, 0x5875_B5DC);
+        g.weapon_hide = true;
+        g.ped_weapon([1, 2], UNARMED);
+        assert!(g.hidden.contains(&[1, 2]), "hidden when put away");
+        g.ped_weapon([1, 2], 0x5875_B5DC);
+        assert!(g.hidden.is_empty(), "shown again when drawn");
+        g.weapon_checks[0].2 = Instant::now();
+        g.pump_weapon_checks();
+        assert!(g.weapon_checks.is_empty(), "due checks are taken (the copy is gone here)");
     }
 
     /// Without larp nothing is given: a loadout's gives end (failed) and its line is logged, the

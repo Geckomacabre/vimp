@@ -153,6 +153,12 @@ bag_sync = 1
 ; Loadout sync: others' copies of you carry every weapon you carry, and yours theirs (1), or
 ; only the weapon in hand (0).
 share_loadout = 1
+; Others' copies show the weapons they carry on their body (holsters and back), as the story's
+; partner does (1), or leave that to the game (0). Not yet seen working here.
+body_weapons = 1
+; A copy whose player put the weapon away also hides the weapon in its hand (1), if the game's
+; own holster leaves it out (off by default: 0; not yet seen working here).
+weapon_hide = 0
 ; Vehicle details: others' cars show their looks (paint, neon, tint, styling), lock, broken
 ; windows, open and broken doors, burst tyres and body/engine health as their owner's game does
 ; (1), or as made (0).
@@ -309,6 +315,7 @@ mod tests {
         assert_eq!(capture_key(&Ini::parse("name = Ann\n")), 0x78, "not set: F9");
         assert_eq!(capture_key(&Ini::parse("capture_key =\n")), 0, "empty: off");
         assert!(t.flag("share_loadout"));
+        assert!(t.flag("body_weapons") && !t.flag("weapon_hide"), "body points on, hand hiding off");
         assert_eq!(point_key(&Ini::parse("point_key =
 ")), 0, "empty: off");
         assert_eq!(point_key(&Ini::parse("point_key = G
