@@ -1,4 +1,4 @@
-//! Gadgets on other players' copies: the fishing rod, binoculars and flashlight.
+﻿//! Gadgets on other players' copies: the fishing rod, binoculars and flashlight.
 //!
 //! The game will not give these to a copy through the give wrapper (the give ends and the copy
 //! does not have them), so a copy whose player holds one has its guns put away and the gadget's
@@ -65,13 +65,15 @@ pub fn attach_args(obj: GameRef, ped: GameRef, bone: u64) -> [u64; 14] {
 /// As [`attach_args`], turned `rot_x` degrees about X (a Vector3 is 2 cells: x and y in the first).
 /// The rod hung tip down with no turn (2026-12-09): it is turned 180.
 pub fn attach_args_rot(obj: GameRef, ped: GameRef, bone: u64, rot: [f32; 3]) -> [u64; 14] {
-    let xy = u64::from(rot[0].to_bits()) | (u64::from(rot[1].to_bits()) << 32);
-    [obj[0], obj[1], ped[0], ped[1], bone, 0, 0, xy, u64::from(rot[2].to_bits()), 0, 0, 0, 0, 2]
+    // The native takes radians (the scripts pass 1.5708 for a quarter turn); `rot` is degrees.
+    let r = rot.map(f32::to_radians);
+    let xy = u64::from(r[0].to_bits()) | (u64::from(r[1].to_bits()) << 32);
+    [obj[0], obj[1], ped[0], ped[1], bone, 0, 0, xy, u64::from(r[2].to_bits()), 0, 0, 0, 0, 2]
 }
 
-/// The rod's turn in the hand (degrees x y z), from vimp.ini `rod_rot` (default 0 180 0: with no
+/// The rod's turn in the hand (degrees x y z), from vimp.ini `rod_rot` (default 180 0 0, sent as radians: with no
 /// turn, and with 180 about X, it hung tip down, 2026-12-09).
-pub static ROD_ROT: std::sync::Mutex<[f32; 3]> = std::sync::Mutex::new([0.0, 180.0, 0.0]);
+pub static ROD_ROT: std::sync::Mutex<[f32; 3]> = std::sync::Mutex::new([180.0, 0.0, 0.0]);
 
 /// The turn for a gadget's prop.
 pub fn rot_for(weapon: u32) -> [f32; 3] {
