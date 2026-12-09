@@ -23,6 +23,7 @@ pub mod look;
 mod bag;
 mod hitcheck;
 mod pedguard;
+mod pads;
 mod pending;
 mod vehctl;
 mod weapons;
@@ -376,6 +377,10 @@ fn run() {
     larp.stance = cfg.motion.stance;
     larp.bag_sync = cfg.appearance.enabled && (ini.get("bag_sync").is_empty() || ini.flag("bag_sync"));
     larp.npc_outfits = cfg.appearance.enabled && cfg.population.npc_outfits;
+    match pads::Pads::parse(ini.get("pad")) {
+        Some(p) => ffi::log(&format!("vimp: {}", pads::install(p))),
+        None => ffi::log(&format!("vimp: pad = {:?}: not all, none or 1-4; every controller works", ini.get("pad"))),
+    }
     // Kept while the worn clothes list is read the first time: found at the next start, that
     // read stopped the game, and it is not tried again (see look.rs).
     larp.look_marker = Some(dir.join("vimp-look-check.tmp"));

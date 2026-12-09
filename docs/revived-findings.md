@@ -436,7 +436,7 @@ things a few times (A2, A106, A107, A119, A123, B102, B117); both are listed.
 | A89 | Death announcer (kill feed) | taken (T3) |
 | A91 | Find an aim task for bodies | to check |
 | A92 | Grey areas: native handlers read in the exe | to check |
-| A93 | Two games on one PC; viewer tests | to check |
+| A93 | Two games on one PC; viewer tests | two games taken (T6); their scripted viewer jobs (a runner moving the camera and taking screenshots) are their test rig, n/a |
 | A94, A95 | A world car the other game lacks (a car made inside another) | taken (T2); vimp already used a same-model car on the spot (twins, 5 m) |
 | A96 | A standing player's changes reach the others late | to check |
 | A97 | Two-game list of small faults | to check |
@@ -467,7 +467,7 @@ things a few times (A2, A106, A107, A119, A123, B102, B117); both are listed.
 | A118 | Area hosting, seamless hand-over, "whose area" | to check |
 | A119, B123 | A joiner's hits reach the host; rate budgets | taken (R1) |
 | A120 | Launcher | to check |
-| A121 | Split screen, no-mods launch, previous sessions | to check |
+| A121 | Split screen, no-mods launch, previous sessions | split screen taken (T6); no-mods launch n/a (a pack without vimp is plain larp); previous sessions: see the launcher row below |
 | A122 | Stash bags dropped and picked up | to check |
 | A123 | Hand-played recorder with an F4 marker | taken (R4) |
 | A123, B124 | Smash-and-grab object state | to check |
@@ -629,4 +629,44 @@ recording, then a bot replaying it with 2 traffic cars and a third following tha
 `vimp-ghost --replay rec.txt --traffic 4` beside your game: your recorded self and four cars on
 your roads should show. `vimp-ghost --shoot <you> --hit 10` near you: you should see the shots
 and lose health.
+
+## T6. Two games on one PC, one controller each (their A93, A121)
+
+**What they had.** [ReVIved-MP](https://github.com/DerpyLeader/ReVIved-MP), A93 and A121: two game
+instances side by side for two-player tests on one PC, and launcher 2.1's split screen with mouse
+and keyboard or a controller per game. Their findings: larp polls XInput slots 0-3 in every game
+with no switch to limit it, and imports `XInputGetState` / `XInputSetState` by name from the
+xinput DLL; keyboard input follows the focused window, pads don't; the second game needs its own
+data folder (saves, settings) and can share the cache; they start larp directly because the play
+script clears `LARP_*`. Both games ran at 10-18 fps together, and larp lost the GPU device twice.
+
+**What vimp had.** `VIMP_<KEY>` overrides so two games can differ without two vimp.ini files, and
+`vimp-ghost` as a second player without a game; the packs' `play.ps1` refuses to start a second
+larp.
+
+**What we did.**
+- **`pad` in vimp.ini** (`vimp-asi/src/pads.rs`): empty or `all` changes nothing; `none` hides
+  every pad from this game; `1`-`4` shows it only that controller, as the first. At start vimp
+  finds the game's import slots for the two XInput calls in larp.exe's import table and points
+  them at filters (logged: "controllers: ..."; if the imports aren't found, every pad still
+  works).
+- **`tools/two-games.ps1`**: from a pack (or `-Pack`), sets up larp as the pack's `play.ps1` does,
+  gives game 2 its own `home\data-p2` (copied from `home\data` once), writes a host session for
+  game 1 (mouse and keyboard, runs the shared world) and, once game 1's log shows it hosting, a
+  join session to 127.0.0.1 for game 2 (`-Pad2`, controller 1 by default). Windows at
+  `-Resolution` (1600x900); logs `play-<time>-1.log` and `-2.log`. `-WhatIf` shows what it would do.
+- **Launcher**: a "Two games" button on the Play page runs the pack's `tools\two-games.ps1` with
+  the launcher's game folder and name (the second game is "<name>-2").
+- The packs are put together outside this repository: `tools\two-games.ps1` (and
+  `tools\send-logs.ps1`) have to be copied into them.
+
+**Tests.** `pads::tests` (the setting, the routes; the import walk finds `GetTickCount`'s slot
+in the test program itself and nothing for a missing function or DLL),
+`launch::tests::two_games_get_the_pack_the_game_and_two_names`; the script run with `-WhatIf` on a
+made-up pack.
+
+**In game.** Needs a strong PC. Launcher > Two games: game 1 starts; game 2 starts when game 1 is
+hosting and joins it. Game 1's log says "controllers: none", game 2's "controllers: only
+controller 1". A controller moves only game 2's player; mouse and keyboard play the window in
+front. Watch for larp losing the GPU device (its log names the fix).
 

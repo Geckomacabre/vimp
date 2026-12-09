@@ -2310,15 +2310,19 @@ impl App {
         // The small buttons at the bottom.
         let by = lb.bottom() - bottom_btn_h;
         let mut x = lb.left();
-        for (ic, label, w) in [(Icon::Story, "Story mode", 140.0), (Icon::Saves, "Saves", 112.0)] {
+        for (ic, label, w) in [(Icon::Story, "Story mode", 140.0), (Icon::Saves, "Saves", 112.0), (Icon::Host, "Two games", 140.0)] {
             let b = Rect::from_min_size(pos2(x, by), vec2(w, bottom_btn_h));
             let r = theme::flat_button(ui, b, ("bottom", label), Some(ic), label, None, 15.0, true);
-            let r = if label == "Story mode" { r.on_hover_text("Start the game offline: online play starts here (Connect or Host a server)") } else { r };
+            let r = match label {
+                "Story mode" => r.on_hover_text("Start the game offline: online play starts here (Connect or Host a server)"),
+                "Two games" => r.on_hover_text("Test with yourself: two games on this PC, one hosting and one joining it (yours on mouse and keyboard, the second on controller 1). Needs a strong PC."),
+                _ => r,
+            };
             if r.clicked() {
-                if label == "Saves" {
-                    self.set_page(Page::Saves);
-                } else {
-                    self.story();
+                match label {
+                    "Saves" => self.set_page(Page::Saves),
+                    "Two games" => self.two_games(),
+                    _ => self.story(),
                 }
             }
             x = b.right() + 12.0;
@@ -2447,6 +2451,24 @@ impl App {
                     theme::cover(p, ir, t, Color32::WHITE);
                 }
             }
+        });
+    }
+
+    /// Two games on this PC (the pack's tools\\two-games.ps1).
+    fn two_games(&mut self) {
+        if self.demo.is_some() {
+            self.message = Some(("Demo mode: no games are started.".into(), CYAN));
+            return;
+        }
+        self.recheck_pack();
+        if let Some(why) = self.blocked() {
+            self.message = Some((why, RED));
+            return;
+        }
+        let spec = self.spec(Mode::Story);
+        self.message = Some(match vimp_launcher::launch::start_two_games(&spec.pack_dir, &spec.game_dir, &spec.name) {
+            Ok(()) => ("starting two games: the second starts once the first hosts".into(), GREEN),
+            Err(e) => (e, RED),
         });
     }
 

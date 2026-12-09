@@ -203,6 +203,45 @@ impl LaunchSpec {
     }
 }
 
+/// The pack's script for two games on this PC (one hosting, one joining it; see the script).
+pub const TWO_GAMES_PS1: &str = "tools\\two-games.ps1";
+
+/// powershell.exe's arguments for two games on this PC: `name` plays game 1 (mouse and keyboard)
+/// and `name-2` game 2 (controller 1). The script finds larp, the saves and the ports itself.
+pub fn two_games_args(pack: &Path, game_dir: &Path, name: &str) -> Vec<String> {
+    let game = game_dir.to_string_lossy();
+    let game = game.trim_end_matches(['\\', '/']);
+    let pack_s = pack.to_string_lossy();
+    let pack_s = pack_s.trim_end_matches(['\\', '/']);
+    let n = clean_name(name);
+    let second: String = format!("{}-2", n.chars().take(30).collect::<String>());
+    let mut a: Vec<String> = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"].iter().map(|s| s.to_string()).collect();
+    a.push(pack.join(TWO_GAMES_PS1).to_string_lossy().into_owned());
+    a.extend(["-Pack".into(), pack_s.to_string(), "-GameDir".into(), game.to_string(), "-Names".into(), format!("{n},{second}")]);
+    a
+}
+
+/// Starts [`two_games_args`] (no console window; it ends once both games are started).
+pub fn start_two_games(pack: &Path, game_dir: &Path, name: &str) -> Result<(), String> {
+    let script = pack.join(TWO_GAMES_PS1);
+    if !script.is_file() {
+        return Err(format!("no {TWO_GAMES_PS1} in the pack: copy it from vimp's tools folder"));
+    }
+    let mut c = Command::new(powershell());
+    c.args(two_games_args(pack, game_dir, name)).current_dir(pack).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy().to_ascii_uppercase().starts_with("VIMP_") {
+            c.env_remove(&k);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000);
+    }
+    c.spawn().map(|_| ()).map_err(|e| format!("could not start {TWO_GAMES_PS1}: {e}"))
+}
+
 /// Where session files go: the user's temp folder (never the pack, so a release never holds one).
 pub fn session_dir() -> PathBuf {
     std::env::temp_dir().join("vimp-sessions")
@@ -589,5 +628,13 @@ Write-Host "larp exited with 3"
         let o = Outcome { script: Some(1), error: Some("no game_scarlett_master.exe in X".into()), tail: vec!["    + FullyQualifiedErrorId : x".into()], ..Default::default() };
         assert!(o.summary().ends_with("no game_scarlett_master.exe in X"), "{}", o.summary());
         assert!(Outcome { larp: Some(0), ..Default::default() }.ok());
+    }
+
+    #[test]
+    fn two_games_get_the_pack_the_game_and_two_names() {
+        let a = two_games_args(Path::new("D:\\Games\\VIMP\\"), Path::new("E:\\GTA6\\"), "Ann");
+        let at = |k: &str| a.iter().position(|x| x == k).map(|i| a[i + 1].as_str());
+        assert!(a[5].ends_with("tools\\two-games.ps1"), "{a:?}");
+        assert_eq!((at("-Pack"), at("-GameDir"), at("-Names")), (Some("D:\\Games\\VIMP"), Some("E:\\GTA6"), Some("Ann,Ann-2")));
     }
 }

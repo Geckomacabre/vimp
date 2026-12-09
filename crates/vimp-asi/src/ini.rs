@@ -49,6 +49,9 @@ point_key = B
 ; Bug-report capture: saves what your game knows about every player and the nearest NPCs and
 ; cars to a file in the logs folder (send it with Send-Logs). Empty: off.
 capture_key = F9
+; Two games on one PC (tools\two-games.ps1 sets it): the controllers this game reads. Empty or
+; all: every pad; none: mouse and keyboard only; 1..4: only that controller.
+pad =
 ; The listen server's server.cfg (its resources are in the folder beside it, resources/).
 ; Empty: vimp-server\\server.cfg beside vimp.asi.
 server_cfg =
