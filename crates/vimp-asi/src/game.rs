@@ -28,7 +28,7 @@ use vimp_script::natives::{c2f, f2c, pack_xy, sdk_hash, vec_of};
 
 use crate::carlook::{self, CarLooks};
 use crate::ffi;
-use crate::pending;
+use crate::{bag, pending};
 use crate::look::{Dresser, LookNatives, Worn, guarded_read, parse_worn};
 
 /// The title's "native" script program and its creation wrappers (build b99f876b74d4a77f).
@@ -328,6 +328,11 @@ pub struct LarpGame {
     pending_drops: u32,
     /// An object listing skipped for the reference pool (logged once).
     refs_told: bool,
+    /// `bag_sync = 1`: a carried bag is read from the local player and put on others' copies.
+    pub bag_sync: bool,
+    bags: bag::Bags,
+    /// The local player's bag as last read, and when.
+    bag_read: Option<(Instant, Option<bag::AssetRef>)>,
 }
 
 /// Natives for the dresser (a borrow of LarpGame's table); `check`: a replica's worn list may be
@@ -425,6 +430,9 @@ impl LarpGame {
             pending_waiting: false,
             pending_drops: 0,
             refs_told: false,
+            bag_sync: false,
+            bags: bag::Bags::default(),
+            bag_read: None,
         }
     }
 
@@ -759,6 +767,11 @@ impl LarpGame {
         if self.dresser.busy() {
             let check = self.worn_checked.is_some() && !self.worn_off;
             self.dresser.pump(&mut LookCtx(&mut self.n, check), may_start);
+        }
+        if self.bag_sync {
+            let Self { bags, dresser, n, .. } = self;
+            let mut exists = |p: GameRef| n.call("DOES_ENTITY_EXIST", &[p[0], p[1]]).is_some_and(|r| r[0] & 0xFF != 0);
+            bags.pump(&mut exists, &|p| dresser.working_on(p), &|p| dresser.dressed_at.get(&p).copied());
         }
         self.pump_gives();
         self.pump_points();
@@ -1225,6 +1238,7 @@ impl LarpGame {
     /// Lets go of every request (vimp unloading).
     pub fn cancel_spawns(&mut self) {
         self.dresser.cancel(&mut LookCtx(&mut self.n, false));
+        self.bags.clear();
         for s in self.spawns.drain(..) {
             if let Job::Running { pin, .. } = s.job {
                 Self::unpin(pin);
@@ -2177,11 +2191,33 @@ impl Game for LarpGame {
     /// The scripts' own restore: PAUSE_CLOCK(0, 0) (as above); CLEAR_WEATHER_TYPE_PERSIST(),
     /// CLEAR_OVERRIDE_WEATHER(), _SET_WEATHER_TYPE_FROZEN(0) the game's scripts.
     fn worn_look(&mut self, ped: GameRef) -> Option<Vec<u64>> {
-        self.read_worn(ped)
+        let mut items = self.read_worn(ped)?;
+        if self.bag_sync {
+            if self.bag_read.is_none_or(|(t, _)| t.elapsed() >= bag::READ_EVERY) {
+                // The last asset reference: the player's own outfit has none on foot; a carried bag is one.
+                let r = bag::read_refs(ped).and_then(|refs| refs.last().copied());
+                if r != self.bag_read.and_then(|b| b.1) {
+                    ffi::log(&match r {
+                        Some(r) => format!("vimp: bags: you carry {:08x}.{:08x}.{:08x}; others will see it", r[0], r[1], r[2]),
+                        None => "vimp: bags: you carry no bag".into(),
+                    });
+                }
+                self.bag_read = Some((Instant::now(), r));
+            }
+            if let Some(r) = self.bag_read.and_then(|b| b.1) {
+                // First, so the look's cap never cuts it.
+                items.splice(0..0, bag::tag(r));
+            }
+        }
+        Some(items)
     }
 
     fn apply_look(&mut self, ped: GameRef, items: &[u64]) {
-        self.dresser.push(ped, items);
+        let (items, r) = bag::split(items);
+        self.dresser.push(ped, &items);
+        if self.bag_sync {
+            self.bags.set(ped, r);
+        }
     }
 
     fn release_world(&mut self) {

@@ -20,6 +20,7 @@ pub mod game;
 pub mod host;
 pub mod ini;
 pub mod look;
+mod bag;
 mod pending;
 mod vehctl;
 mod weapons;
@@ -369,6 +370,7 @@ fn run() {
     larp.combat = cfg.combat.combat;
     larp.friendly_fire = cfg.combat.friendly_fire;
     larp.stance = cfg.motion.stance;
+    larp.bag_sync = cfg.appearance.enabled && (ini.get("bag_sync").is_empty() || ini.flag("bag_sync"));
     // Kept while the worn clothes list is read the first time: found at the next start, that
     // read stopped the game, and it is not tried again (see look.rs).
     larp.look_marker = Some(dir.join("vimp-look-check.tmp"));

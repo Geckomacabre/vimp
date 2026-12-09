@@ -42,3 +42,31 @@ reported full, another layout refused; the pool header read).
 "still in the game's table" lines (if it has some, the title does not finish vimp's cars and the
 remove is what keeps the game alive) and no "next car waits". With `share_props = 1`, note whether
 the "script references are N% used" line appears.
+
+## 2. Carried bags (their 0.0.73 stash bag)
+
+**Their finding** (README "Achievements log" 0.0.73 and "Grey areas"; code in
+[dedicated.rs](https://github.com/DerpyLeader/ReVIved-MP/blob/main/client/src/game/dedicated.rs),
+the remote players' outfit references): a carried bag is the strap item plus an outfit **asset**
+that the player's outfit refers to (a 12-byte reference, the stash bag's ending in `..0401`).
+Applied the plain way, the asset replaced everything the body wore (a floating bag); the
+apply-outfit command's last argument set to true keeps the clothes. A bag dropped on the ground is
+not shared by them either (their A122 is open): no finding to use for that half.
+
+**vimp** (`crates/vimp-asi/src/bag.rs`, `bag_sync = 1`, on with `appearance`):
+- every 3 s the local player's outfit is captured into an appearance request and its asset
+  references are read from the request's entry under the title's outfit lock; the last one is the
+  bag (the player's own outfit has none on foot);
+- it rides in the look's item list as three tagged keys, so no protocol change: an older vimp finds
+  no slot for them and leaves them off;
+- on a copy, once its clothes are on and checked, the asset is streamed with the title's streamer,
+  waited for, then put on with the apply-outfit command and the keep-clothes flag; again after each
+  new dressing (a dressing replaces the bag); taken off with the next look that has no bag.
+
+**Tests:** `bag::tests` (a reference through the look and back in any order, partial tags ignored;
+references parsed and capped; a bag waits while the copy is being dressed and goes with the copy).
+
+**In game:** carry the stash bag. Your `vimp.log`: "bags: you carry …". The other player's log:
+"bags: a player's bag put on their copy (ok, …)", and on their screen the bag on your back with the
+clothes still on. Drop it: the copy loses it with the next look. If a copy shows bare with only the
+bag, set `bag_sync = 0` and report it (the keep-clothes flag did not hold).

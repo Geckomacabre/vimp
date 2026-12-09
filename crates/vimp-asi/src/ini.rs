@@ -114,6 +114,9 @@ world_sync = 1
 ; model's default look (0). Your worn items are read this often (ms).
 appearance = 1
 appearance_interval_ms = 1000
+; Bags: a bag another player carries (the stash bag) is put on their ped here too, not only its
+; strap (1), or not (0).
+bag_sync = 1
 ; Loadout sync: others' copies of you carry every weapon you carry, and yours theirs (1), or
 ; only the weapon in hand (0).
 share_loadout = 1
