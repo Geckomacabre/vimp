@@ -766,6 +766,68 @@ fn a_death_with_nobody_to_blame_is_just_a_death() {
     }
 }
 
+/// Gadget use reaches copies: Ann's flashlight lit, her binoculars raised (aiming with them) and
+/// her fishing rod's item-interaction state show on Bob's copy of her, and go again when she stops.
+#[test]
+fn gadget_use_reaches_copies() {
+    use vimp_proto::flags;
+    const FLASHLIGHT: u32 = 0xEBA4_BBDE;
+    const BINOCULARS: u32 = 0xA120_AF7B;
+    const ROD: u32 = 0xCCCA_787D;
+    let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
+    let a = rig.add("Ann", [100.0, 200.0, 30.0], "");
+    let b = rig.add("Bob", [110.0, 200.0, 30.0], "");
+    rig.until("both joined", |r| r.c(a).phase == Phase::Ready && r.c(b).phase == Phase::Ready);
+    let ida = rig.c(a).me();
+    rig.until("Bob has Ann's ped", |r| r.c(b).remote_peds().into_iter().any(|(p, _)| p == ida));
+    let ped = rig.c(b).remote_peds().into_iter().find(|(p, _)| *p == ida).unwrap().1;
+
+    // The flashlight, lit.
+    {
+        let mut g = rig.g(a);
+        g.local.weapon = FLASHLIGHT;
+        g.local.flags |= flags::LIGHT_ON;
+    }
+    rig.until("Bob's copy holds the flashlight, lit", |r| {
+        let e = &r.g(b).entities[&ped];
+        e.weapon == FLASHLIGHT && e.gadget == (true, 0)
+    });
+    let calls = rig.g(b).entities[&ped].gadget_calls;
+    rig.run_for(300);
+    assert_eq!(rig.g(b).entities[&ped].gadget_calls, calls, "said once, not every frame");
+    rig.g(a).local.flags &= !flags::LIGHT_ON;
+    rig.until("dark again", |r| r.g(b).entities[&ped].gadget == (false, 0));
+
+    // The binoculars raised: aiming with them, at Ann's aim.
+    {
+        let mut g = rig.g(a);
+        g.local.weapon = BINOCULARS;
+        g.local.flags |= flags::AIMING;
+        g.local.aim = [100.0, 260.0, 35.0];
+    }
+    rig.until("Bob's copy raises the binoculars at Ann's aim", |r| {
+        let e = &r.g(b).entities[&ped];
+        e.weapon == BINOCULARS && e.aiming_at.is_some_and(|p| dist(p, [100.0, 260.0, 35.0]) < 0.1)
+    });
+    rig.g(a).local.flags &= !flags::AIMING;
+    rig.until("lowered", |r| r.g(b).entities[&ped].aiming_at.is_none());
+
+    // The rod: its item-interaction states, then none.
+    {
+        let mut g = rig.g(a);
+        g.local.weapon = ROD;
+        g.local.item_state = 0x45F9_C754;
+    }
+    rig.until("Bob's copy gets the rod's state", |r| {
+        let e = &r.g(b).entities[&ped];
+        e.weapon == ROD && e.gadget == (false, 0x45F9_C754)
+    });
+    rig.g(a).local.item_state = 0x4C21_7567;
+    rig.until("the next state", |r| r.g(b).entities[&ped].gadget.1 == 0x4C21_7567);
+    rig.g(a).local.item_state = 0;
+    rig.until("no item interaction", |r| r.g(b).entities[&ped].gadget.1 == 0);
+}
+
 /// Combat (FiveM's model): Ann's weapon and aim show on her copy at Bob's and her shots are
 /// replayed there; Bob shooting Ann's copy sends the damage to Ann, whose game applies it and whose
 /// health comes back to Bob's copy; Ann dies and her copy dies. `sv_friendlyFire 0` stops damage.
@@ -1420,7 +1482,7 @@ fn vehicle_details_reach_replicas_and_late_joiners() {
 fn old_protocol_is_refused_clearly() {
     use vimp_net::{Channel, Event};
     use vimp_proto::{ClientMsg, PROTOCOL_VERSION, ServerMsg};
-    assert_eq!(PROTOCOL_VERSION, 14);
+    assert_eq!(PROTOCOL_VERSION, 15);
     let mut rig = Rig::new(Box::new(OneResource { data: Vec::new(), lie: false }), ServerConfig::default());
     let mut old = vimp_net::Host::client("127.0.0.1:0".parse().unwrap()).unwrap();
     let conn = old.connect(rig.server.local_addr(), Instant::now());
@@ -1446,7 +1508,7 @@ fn old_protocol_is_refused_clearly() {
     }
     assert!(said, "connected");
     match answers.first() {
-        Some(Ok(ServerMsg::Reject { reason })) => assert!(reason.contains("protocol 8") && reason.contains("(14)"), "{reason}"),
+        Some(Ok(ServerMsg::Reject { reason })) => assert!(reason.contains("protocol 8") && reason.contains("(15)"), "{reason}"),
         other => panic!("expected a Reject, got {other:?}"),
     }
     assert!(rig.server.take_log().iter().all(|l| !l.contains("joined: Old")));

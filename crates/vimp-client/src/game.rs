@@ -164,6 +164,10 @@ pub trait Game {
     fn apply_damage(&mut self, _entity: GameRef, _kind: EntityKind, _amount: i32, _attacker: GameRef, _weapon: u32) {}
     /// Puts a weapon (32-bit hash; 0 unarmed: the weapon is put away) in a replica ped's hand.
     fn ped_weapon(&mut self, _ped: GameRef, _weapon: u32) {}
+    /// A replica ped uses the gadget `weapon` in its hand as its player does: the flashlight lit
+    /// (`light`), the item-interaction state `item_state` (0: none; the rod's stages). Said on a
+    /// change and after every draw.
+    fn ped_gadget(&mut self, _ped: GameRef, _weapon: u32, _light: bool, _item_state: u32) {}
     /// The weapons a ped carries (32-bit hashes, unarmed left out). None: not readable now.
     fn carried_weapons(&mut self, _ped: GameRef) -> Option<Vec<u32>> {
         None

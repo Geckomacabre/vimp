@@ -221,6 +221,8 @@ struct Remote {
     /// Combat: the weapon put in its hand, whether it is shown aiming, its health here.
     weapon: u32,
     aiming: bool,
+    /// The gadget use last applied to the copy: its flashlight lit, its item-interaction state.
+    gadget: (bool, u32),
     health: HealthTrack,
     /// Seated: the next check that it still is.
     next_seat_check_ms: u64,
@@ -254,6 +256,7 @@ impl Remote {
             foot: Foot::default(),
             weapon: 0,
             aiming: false,
+            gadget: (false, 0),
             health: HealthTrack::default(),
             next_seat_check_ms: 0,
             boarding: None,
@@ -263,6 +266,15 @@ impl Remote {
             lost_ms: std::collections::VecDeque::new(),
         }
     }
+}
+
+/// What a player does with the gadget in hand, as its copy is to show it: the flashlight lit
+/// ([`flags::LIGHT_ON`]) and the item-interaction state (the rod's stages). Nothing while seated.
+fn gadget_use(s: &PlayerState, seated: bool) -> (bool, u32) {
+    if seated || s.vehicle != 0 {
+        return (false, 0);
+    }
+    (s.has(flags::LIGHT_ON), s.item_state)
 }
 
 /// A replayed jump is left alone this long (ms).
@@ -2383,9 +2395,17 @@ impl Client {
                         self.net_stats.players.entry(id).or_default().placed(err, snapped);
                     }
                     if cc.combat && !dead {
-                        if target.weapon != r.weapon {
+                        let drew = target.weapon != r.weapon;
+                        if drew {
                             g.ped_weapon(entity, target.weapon);
                             r.weapon = target.weapon;
+                        }
+                        // The gadget in hand used as its player uses it (lit, raised, fishing):
+                        // told on a change and on every draw.
+                        let using = gadget_use(&target, r.seated.is_some());
+                        if drew || using != r.gadget {
+                            g.ped_gadget(entity, target.weapon, using.0, using.1);
+                            r.gadget = using;
                         }
                         let aiming = r.seated.is_none() && target.has(flags::AIMING | flags::SHOOTING) && target.aim != [0.0; 3];
                         // Turned to its aim only near its player's spot (their A99: turning a copy

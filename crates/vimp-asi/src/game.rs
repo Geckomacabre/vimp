@@ -28,7 +28,7 @@ use vimp_script::natives::{c2f, f2c, pack_xy, sdk_hash, vec_of};
 
 use crate::carlook::{self, CarLooks};
 use crate::ffi;
-use crate::{bag, gadget, hitcheck, pedguard, pending};
+use crate::{bag, gadget, gadget_use, hitcheck, pedguard, pending, shoot};
 use crate::look::{Dresser, LookNatives, Worn, guarded_read, parse_worn};
 
 /// The title's "native" script program and its creation wrappers (build b99f876b74d4a77f).
@@ -360,6 +360,22 @@ pub struct LarpGame {
     pub npc_outfits: bool,
     /// `aim_pose`: an aiming copy is given the game's aiming task, not only turned (unconfirmed).
     pub aim_pose: bool,
+    /// `aim_task` (on unless 0): an aiming copy raises its weapon (or binoculars, flashlight) at
+    /// its player's aim with the game's weapon task (`shoot`), ahead of `aim_pose`.
+    pub aim_task: bool,
+    /// `fire_task` (off unless 1): a copy's shot is fired by the weapon task with the copy's own
+    /// weapon (recoil, flash) in place of vimp's bullet. Its bullets are real here: they can hurt
+    /// on top of the shooter's reported hit.
+    pub fire_task: bool,
+    /// Copies' last fire task (the aim is not given again meanwhile), whether a copy has its
+    /// task part (looked up under the script lock: kept a while), and what was logged once.
+    fired: HashMap<GameRef, Instant>,
+    task_part: HashMap<GameRef, (bool, Instant)>,
+    aim_task_told: bool,
+    muzzle_told: u8,
+    /// Gadget use: the local player's reads, and each copy's wish and what was applied.
+    gadget_local: gadget_use::Local,
+    gadget_copies: gadget_use::Copies,
     /// `car_fitted`: send the local car's fitted list (under the script lock: froze the game up to 1 s, so off).
     pub car_fitted: bool,
     /// `jack_guard` (on unless 0): [`Game::entering`] answers; off, it never does.
@@ -534,6 +550,14 @@ impl LarpGame {
             outfits: bag::Bags::outfits(),
             npc_outfits: false,
             aim_pose: false,
+            aim_task: true,
+            fire_task: false,
+            fired: HashMap::new(),
+            task_part: HashMap::new(),
+            aim_task_told: false,
+            muzzle_told: 0,
+            gadget_local: gadget_use::Local::default(),
+            gadget_copies: HashMap::new(),
             car_fitted: false,
             jack_guard: true,
             no_health_part: 0,
@@ -706,8 +730,17 @@ impl LarpGame {
         let player = self.player_index();
         // IS_PLAYER_FREE_AIMING(player): the game's scripts; with
         // IS_PED_AIMING_FROM_COVER(ped) (:29931) and IS_PED_SHOOTING(ped) (:29935) beside it.
-        let aiming = player.is_some_and(|p| self.n.call("IS_PLAYER_FREE_AIMING", &[p]).is_some_and(|r| r[0] & 0xFF != 0))
+        let mut aiming = player.is_some_and(|p| self.n.call("IS_PLAYER_FREE_AIMING", &[p]).is_some_and(|r| r[0] & 0xFF != 0))
             || self.flag("IS_PED_AIMING_FROM_COVER", ped);
+        // The gadget in hand: binoculars raised are aiming with them; the flashlight lit goes as
+        // LIGHT_ON (its beam where the aim is).
+        let used = self.gadget_use(ped, weapon, aiming);
+        if weapon == gadget::BINOCULARS && used.raised {
+            aiming = true;
+        }
+        if weapon == gadget::FLASHLIGHT && used.light {
+            *fl |= flags::LIGHT_ON;
+        }
         let mut shooting = self.flag("IS_PED_SHOOTING", ped);
         // Fallback: the clip's ammo going down with the same weapon in hand is a shot.
         if weapon != 0 {
@@ -730,6 +763,175 @@ impl LarpGame {
         }
         let aim = if aiming || shooting { self.aim_point(heading, player).unwrap_or([0.0; 3]) } else { [0.0; 3] };
         (weapon, aim)
+    }
+
+    /// The local player's gadget use, read at most every [`gadget_use::READ_EVERY`] (the last
+    /// read in between); a change is logged.
+    fn gadget_use(&mut self, ped: GameRef, weapon: u32, aiming: bool) -> gadget_use::Use {
+        let now = Instant::now();
+        if !self.gadget_local.due(now) {
+            return self.gadget_local.now;
+        }
+        let mut u = gadget_use::Use::default();
+        if weapon == gadget::BINOCULARS {
+            let up = self.n.call_hash(gadget_use::IS_AIM_RAISED, &[ped[0], ped[1]]).is_some_and(|r| r[0] & 0xFF != 0);
+            u.raised = up || aiming;
+        }
+        if weapon == gadget::FLASHLIGHT
+            && let Some(o) = self.weapon_object(ped)
+        {
+            u.light = self.n.call_hash(gadget_use::IS_LIGHT_ON, &[o[0], o[1]]).is_some_and(|r| r[0] & 0xFF != 0);
+        }
+        u.item_state = self.n.call_hash(gadget_use::ITEM_STATE, &[ped[0], ped[1]]).map_or(0, |r| r[0] as u32);
+        let item = if u.item_state != 0 { self.n.call_hash(gadget_use::ITEM_ID, &[ped[0], ped[1], 1]).map_or(0, |r| r[0] as u32) } else { 0 };
+        if let Some(line) = self.gadget_local.update(now, weapon, u, item) {
+            ffi::log(&format!("{line} (sent)"));
+        }
+        u
+    }
+
+    /// The weapon object in a ped's hand (GET_CURRENT_PED_WEAPON_ENTITY_INDEX(ped, 0)).
+    fn weapon_object(&mut self, ped: GameRef) -> Option<GameRef> {
+        let r = self.n.call_hash(gadget_use::WEAPON_ENTITY, &[ped[0], ped[1], 0])?;
+        let o = [r[0], r[1]];
+        (o != [0, 0]).then_some(o)
+    }
+
+    /// Where a copy's bullet starts: the muzzle bone of the weapon in its hand, else just ahead
+    /// of that weapon toward `to`; with the weapon object for the bullet to pass. None: no
+    /// weapon object (the caller keeps its own start).
+    fn muzzle(&mut self, shooter: GameRef, to: [f32; 3]) -> Option<([f32; 3], GameRef)> {
+        let o = self.weapon_object(shooter)?;
+        let bone = self.n.call_hash(shoot::BONE_INDEX_BY_NAME, &[o[0], o[1], u64::from(shoot::GUN_MUZZLE)]).map_or(-1, |r| r[0] as u32 as i32);
+        let at = if bone >= 0 {
+            self.n.call_hash(shoot::BONE_POSITION, &[o[0], o[1], bone as u32 as u64]).map(|r| vec_of(&r)).filter(|p| *p != [0.0; 3])
+        } else {
+            None
+        };
+        let from_bone = at.is_some();
+        let at = match at {
+            Some(p) => p,
+            None => shoot::ahead_of(self.coords(o)?, to, 0.3),
+        };
+        if !at.iter().all(|c| c.is_finite()) || at == [0.0; 3] {
+            return None;
+        }
+        let kind = if from_bone { 1 } else { 2 };
+        if self.muzzle_told & kind == 0 {
+            self.muzzle_told |= kind;
+            ffi::log(&format!(
+                "vimp: a copy's bullet leaves its weapon {} (weapon object {:#x})",
+                if from_bone { "at the muzzle bone (gun_muzzle)" } else { "0.3 m ahead of the weapon (no muzzle bone)" },
+                o[0]
+            ));
+        }
+        Some((at, o))
+    }
+
+    /// A bullet from a copy's weapon: from its muzzle, passing its own weapon, else as before.
+    fn copy_bullet(&mut self, shooter: GameRef, from: [f32; 3], to: [f32; 3], weapon: u32, damage: i32) {
+        let w = if weapon == 0 { 0x2F82_4957 } else { weapon };
+        let dmg = damage.max(0) as u64;
+        if shooter != [0, 0]
+            && let Some((m, o)) = self.muzzle(shooter, to)
+            && self.n.has_hash(shoot::BULLET_IGNORING)
+        {
+            self.n.call_hash(
+                shoot::BULLET_IGNORING,
+                &[pack_xy(m[0], m[1]), f2c(m[2]), pack_xy(to[0], to[1]), f2c(to[2]), dmg, 1, u64::from(w), shooter[0], shooter[1], 1, f2c(-1.0), 0, o[0], o[1], 0, 0],
+            );
+            return;
+        }
+        self.n.call(
+            "SHOOT_SINGLE_BULLET_BETWEEN_COORDS",
+            &[pack_xy(from[0], from[1]), f2c(from[2]), pack_xy(to[0], to[1]), f2c(to[2]), dmg, 1, u64::from(w), shooter[0], shooter[1], 1, f2c(-1.0), 0],
+        );
+    }
+
+    /// Whether a copy has its task part (a task on one without crashes the game); looked up
+    /// under the script lock, so kept 5 s. None: not known (asked as before).
+    fn has_task_part(&mut self, ped: GameRef) -> Option<bool> {
+        if let Some((ok, t)) = self.task_part.get(&ped)
+            && t.elapsed() < Duration::from_secs(5)
+        {
+            return Some(*ok);
+        }
+        let ok = pedguard::has(ped, &pedguard::TASKS);
+        if self.task_part.len() > 256 {
+            self.task_part.clear();
+        }
+        if let Some(ok) = ok {
+            self.task_part.insert(ped, (ok, Instant::now()));
+        }
+        ok
+    }
+
+    /// TASK_SHOOT_WITH_WEAPON with a parameter block (see `shoot`).
+    fn weapon_task(&mut self, ped: GameRef, mode: u32, at: [f32; 3], duration_ms: i32, pattern: u32) -> bool {
+        let mut block = shoot::params(mode, at, duration_ms, pattern);
+        let p = block.as_mut_ptr() as u64;
+        self.n.call_hash(shoot::TASK_SHOOT_WITH_WEAPON, &[ped[0], ped[1], p]).is_some()
+    }
+
+    /// Copies' gadget use, applied at most every [`gadget_use::APPLY_EVERY`] each: the
+    /// flashlight's light set on each new weapon object, the item state while one is wanted.
+    fn pump_gadget_use(&mut self) {
+        if self.gadget_copies.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let due: Vec<GameRef> = self.gadget_copies.iter().filter(|(_, c)| c.due(now)).map(|(p, _)| *p).collect();
+        for ped in due {
+            if !self.exists(ped) {
+                self.gadget_copies.remove(&ped);
+                continue;
+            }
+            let Some(mut c) = self.gadget_copies.get(&ped).copied() else { continue };
+            c.checked = Some(now);
+            if c.weapon == gadget::FLASHLIGHT
+                && let Some(o) = self.weapon_object(ped)
+            {
+                let was = self.n.call_hash(gadget_use::IS_LIGHT_ON, &[o[0], o[1]]).map(|r| r[0] & 0xFF != 0);
+                let first = c.light_to_set(o);
+                let drifted = c.drifted(o, was);
+                if let Some(on) = first.or(drifted.then_some(c.light)) {
+                    self.n.call_hash(gadget_use::SET_LIGHT, &[o[0], o[1], u64::from(on)]);
+                    let reads = self.n.call_hash(gadget_use::IS_LIGHT_ON, &[o[0], o[1]]).map(|r| r[0] & 0xFF != 0);
+                    c.lit_on = Some((o, on));
+                    if first.is_some() || !c.drift_told {
+                        c.drift_told |= first.is_none();
+                        ffi::log(&format!(
+                            "vimp: gadget use: a player's copy flashlight {}{} (weapon object {:#x}; reads {})",
+                            if on { "lit" } else { "dark" },
+                            if first.is_some() { "" } else { " again (the game had turned it back)" },
+                            o[0],
+                            reads.map_or("unknown", |r| if r { "lit" } else { "dark" })
+                        ));
+                    }
+                }
+            }
+            if c.item_pending(now) {
+                let running = self.n.call_hash(gadget_use::ITEM_RUNNING, &[ped[0], ped[1], 0]).is_some_and(|r| r[0] & 0xFF != 0);
+                if running {
+                    self.n.call_hash(gadget_use::SET_ITEM_STATE, &gadget_use::set_item_args(ped, c.item_state));
+                    let read = self.n.call_hash(gadget_use::ITEM_STATE, &[ped[0], ped[1]]).map_or(0, |r| r[0] as u32);
+                    c.item_applied = c.item_state;
+                    ffi::log(&format!(
+                        "vimp: gadget use: a player's copy item state {:#010x} applied (weapon {:#010x}; reads {read:#010x})",
+                        c.item_state, c.weapon
+                    ));
+                } else if !c.item_told {
+                    c.item_told = true;
+                    ffi::log(&format!(
+                        "vimp: gadget use: a player's copy runs no item interaction: item state {:#010x} not applied (weapon {:#010x})",
+                        c.item_state, c.weapon
+                    ));
+                }
+            } else if c.item_state == 0 {
+                c.item_applied = 0;
+            }
+            self.gadget_copies.insert(ped, c);
+        }
     }
 
     fn ped(&mut self) -> Option<GameRef> {
@@ -929,6 +1131,7 @@ impl LarpGame {
         self.pump_gives();
         self.pump_weapon_checks();
         self.pump_points();
+        self.pump_gadget_use();
         self.pump_jumps();
         self.pump_pending();
         self.pump_hits();
@@ -1795,6 +1998,7 @@ impl Game for LarpGame {
             flags: fl,
             weapon,
             aim,
+            item_state: if self.combat { self.gadget_local.now.item_state } else { 0 },
         };
         Some(LocalPlayer { ped, state, vehicle })
     }
@@ -1820,6 +2024,10 @@ impl Game for LarpGame {
     fn delete(&mut self, entity: GameRef) {
         // A copy removed takes its gadget prop along.
         self.with_gadgets(|p, g| p.drop_ped(g, entity, "the copy is removed"));
+        self.gadget_copies.remove(&entity);
+        self.aims.remove(&entity);
+        self.fired.remove(&entity);
+        self.task_part.remove(&entity);
         // A vehicle deleted while in the title's table of unfinished vehicles would stay listed.
         if self.kinds.get(&entity) == Some(&EntityKind::Vehicle) {
             self.fresh_cars.retain(|c| c.0 != entity);
@@ -2212,6 +2420,31 @@ impl Game for LarpGame {
         ));
     }
 
+    /// A copy's gadget use (see `gadget_use`): kept per copy and applied by `pump_gadget_use`
+    /// (the flashlight's object exists only once the give and draw are done).
+    fn ped_gadget(&mut self, ped: GameRef, weapon: u32, light: bool, item_state: u32) {
+        let now = Instant::now();
+        let quiet = !gadget::is_gadget(weapon) && item_state == 0;
+        match self.gadget_copies.get_mut(&ped) {
+            Some(c) => {
+                let was = (c.weapon, c.light, c.item_state);
+                c.want(weapon, light, item_state, now);
+                if was != (weapon, light, item_state) && !(quiet && !gadget::is_gadget(was.0) && was.2 == 0) {
+                    ffi::log(&format!("{} (received)", gadget_use::describe("a player's copy", weapon, gadget_use::Use { raised: false, light, item_state }, 0)));
+                }
+            }
+            None if quiet => return,
+            None => {
+                if self.gadget_copies.len() > 256 {
+                    self.gadget_copies.clear();
+                }
+                self.gadget_copies.insert(ped, gadget_use::Copy::new(weapon, light, item_state, now));
+                ffi::log(&format!("{} (received)", gadget_use::describe("a player's copy", weapon, gadget_use::Use { raised: false, light, item_state }, 0)));
+            }
+        }
+        self.pump_gadget_use();
+    }
+
     /// The pointing gesture ([`point_clip`]), upper body only, the arm turned to `at` by IK
     /// every frame while it points.
     fn ped_point(&mut self, ped: GameRef, at: Option<[f32; 3]>) {
@@ -2293,71 +2526,81 @@ impl Game for LarpGame {
         out
     }
 
-    /// SHOOT_SINGLE_BULLET_BETWEEN_COORDS(from, to, damage, 1, weapon, owner ped, 1, -1.0, 0):
-    /// the game's scripts (damage 1, weapon 0x3DB03763) and the 24 calls with
-    /// (100, 1, 0x2F824957, owner, 1, -1.0, 0). Damage 0 here: the hit is the shooter's.
+    /// A copy's shot: from the muzzle of the weapon in its hand (`copy_bullet`), damage 0 (the
+    /// hit is the shooter's to report). With `fire_task`, an aiming copy fires its own weapon
+    /// with the weapon task instead (one single shot), and vimp's bullet is left out.
     fn fire_shot(&mut self, shooter: GameRef, from: [f32; 3], to: [f32; 3], weapon: u32) {
-        let w = if weapon == 0 { 0x2F82_4957 } else { weapon };
-        self.n.call(
-            "SHOOT_SINGLE_BULLET_BETWEEN_COORDS",
-            &[pack_xy(from[0], from[1]), f2c(from[2]), pack_xy(to[0], to[1]), f2c(to[2]), 0, 1, u64::from(w), shooter[0], shooter[1], 1, f2c(-1.0), 0],
-        );
+        if self.fire_task && shooter != [0, 0] && self.aims.contains_key(&shooter) && self.has_task_part(shooter) != Some(false) {
+            if self.weapon_task(shooter, shoot::MODE_FIRE, to, shoot::FIRE_MS, shoot::SINGLE_SHOT) {
+                if self.fired.is_empty() {
+                    ffi::log("vimp: a player's copy fires its own weapon with the weapon task (fire_task)");
+                }
+                self.fired.insert(shooter, Instant::now());
+                return;
+            }
+        }
+        self.copy_bullet(shooter, from, to, weapon, 0);
     }
 
-    /// As [`Self::fire_shot`], with `damage` in the bullet (the scripts' calls pass 1 to 100).
+    /// As [`Self::fire_shot`]'s bullet, with `damage` in it (the game's own calls pass 1 to 100).
     fn fire_bullet(&mut self, shooter: GameRef, from: [f32; 3], to: [f32; 3], weapon: u32, damage: i32) {
-        let w = if weapon == 0 { 0x2F82_4957 } else { weapon };
-        self.n.call(
-            "SHOOT_SINGLE_BULLET_BETWEEN_COORDS",
-            &[pack_xy(from[0], from[1]), f2c(from[2]), pack_xy(to[0], to[1]), f2c(to[2]), damage.max(0) as u64, 1, u64::from(w), shooter[0], shooter[1], 1, f2c(-1.0), 0],
-        );
+        self.copy_bullet(shooter, from, to, weapon, damage);
     }
 
-    /// Turned to its aim; with `aim_pose`, also the aiming stance: this build has no aim-at-coord
-    /// task, so (after ReVIved-MP's A91/A105, DerpyLeader) the go-to-while-aiming task with a goal
-    /// 4 m along the aim and move ratio 0, which holds the stance standing. 13 cells: ped (2), goal
-    /// (xy, z), aim (xy, z), move ratio, stop radius, an int, flags, a hash (the firing pattern,
-    /// read only with flag 0x40), an entity the goal is relative to (2; zero: none). The title's
-    /// scripts pass e.g. 1.0, 0.5, 34, 132, 0xD6FF6D61, ped the game's scripts;
-    /// with the int, flags and hash 0 it aims without firing. Given again when the aim moves more
-    /// than 0.75 m or after 2 s; aiming over, CLEAR_PED_TASKS.
+    /// Turned to its aim, and with `aim_task` (default) raising what it holds at it: the weapon
+    /// task in aim mode, held (-1) until aiming ends (see `shoot`); given again when the aim
+    /// turns or now and then (`shoot::retask_due`), never during a fire task. Without it,
+    /// `aim_pose` gives the go-to-while-aiming task as before: 13 cells, ped (2), goal (xy, z),
+    /// aim (xy, z), move ratio 0, stop radius 0.5, then 0s (no firing), the goal 4 m along the aim.
+    /// Aiming over, CLEAR_PED_TASKS.
     fn ped_aim(&mut self, ped: GameRef, at: Option<[f32; 3]>, heading: f32) {
         let Some(at) = at else {
-            if self.aims.remove(&ped).is_some() && pedguard::has(ped, &pedguard::CLEAR_TASKS) != Some(false) {
+            if self.aims.remove(&ped).is_some() && self.has_task_part(ped) != Some(false) {
                 self.n.call("CLEAR_PED_TASKS", &[ped[0], ped[1], 1, 0]);
             }
             return;
         };
         self.set_heading(ped, heading);
-        if !self.aim_pose {
+        if !self.aim_task && !self.aim_pose {
             return;
         }
-        let due = self.aims.get(&ped).is_none_or(|(was, t)| {
-            let moved = ((was[0] - at[0]).powi(2) + (was[1] - at[1]).powi(2) + (was[2] - at[2]).powi(2)).sqrt();
-            moved > 0.75 || t.elapsed() >= Duration::from_secs(2)
-        });
-        if !due || pedguard::has(ped, &pedguard::TASKS) == Some(false) {
+        if self.fired.get(&ped).is_some_and(|t| t.elapsed() < shoot::FIRE_HOLD) {
             return;
         }
         let Some(pos) = self.entity_pos(ped) else { return };
-        let d = [at[0] - pos[0], at[1] - pos[1]];
-        let len = d[0].hypot(d[1]).max(0.01);
-        let goal = [pos[0] + d[0] / len * 4.0, pos[1] + d[1] / len * 4.0, pos[2]];
-        let mut a = [0u64; 13];
-        a[0] = ped[0];
-        a[1] = ped[1];
-        a[2] = pack_xy(goal[0], goal[1]);
-        a[3] = f2c(goal[2]);
-        a[4] = pack_xy(at[0], at[1]);
-        a[5] = f2c(at[2]);
-        a[6] = f2c(0.0);
-        a[7] = f2c(0.5);
-        if self.n.call("TASK_GO_TO_COORD_WHILE_AIMING_AT_COORD", &a).is_some() || !self.aims.contains_key(&ped) {
-            if self.aims.is_empty() {
+        let due = self.aims.get(&ped).is_none_or(|(was, t)| shoot::retask_due(*was, at, pos, t.elapsed()));
+        if !due || self.has_task_part(ped) == Some(false) {
+            return;
+        }
+        let given = if self.aim_task {
+            let ok = self.weapon_task(ped, shoot::MODE_AIM, at, -1, 0);
+            if ok && !self.aim_task_told {
+                self.aim_task_told = true;
+                ffi::log("vimp: a player's copy aims with the weapon task (aim_task)");
+            }
+            ok
+        } else {
+            let d = [at[0] - pos[0], at[1] - pos[1]];
+            let len = d[0].hypot(d[1]).max(0.01);
+            let goal = [pos[0] + d[0] / len * 4.0, pos[1] + d[1] / len * 4.0, pos[2]];
+            let mut a = [0u64; 13];
+            a[0] = ped[0];
+            a[1] = ped[1];
+            a[2] = pack_xy(goal[0], goal[1]);
+            a[3] = f2c(goal[2]);
+            a[4] = pack_xy(at[0], at[1]);
+            a[5] = f2c(at[2]);
+            a[6] = f2c(0.0);
+            a[7] = f2c(0.5);
+            let ok = self.n.call("TASK_GO_TO_COORD_WHILE_AIMING_AT_COORD", &a).is_some();
+            if ok && self.aims.is_empty() {
                 ffi::log("vimp: a player's copy takes the aiming stance (aim_pose)");
             }
-            self.aims.insert(ped, (at, Instant::now()));
-        }
+            ok
+        };
+        // Kept even when not given (the task missing from this build): asked again only as due.
+        let _ = given;
+        self.aims.insert(ped, (at, Instant::now()));
     }
 
     /// GET_CLOSEST_PED(xy, z, radius, 0, 1, &ped, 0, 1, 1, 0) -> bool:

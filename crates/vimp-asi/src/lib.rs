@@ -22,10 +22,12 @@ pub mod ini;
 pub mod look;
 mod bag;
 mod gadget;
+mod gadget_use;
 mod hitcheck;
 mod pedguard;
 mod pads;
 mod pending;
+mod shoot;
 mod vehctl;
 mod weapons;
 
@@ -413,6 +415,9 @@ fn run() {
     larp.bag_sync = cfg.appearance.enabled && (ini.get("bag_sync").is_empty() || ini.flag("bag_sync"));
     larp.npc_outfits = cfg.appearance.enabled && cfg.population.npc_outfits;
     larp.aim_pose = ini.flag("aim_pose");
+    larp.aim_task = ini.get("aim_task").is_empty() || ini.flag("aim_task");
+    larp.fire_task = ini.flag("fire_task");
+    ffi::log(&format!("vimp: copies aiming: aim_task {}, fire_task {}, aim_pose {}", u8::from(larp.aim_task), u8::from(larp.fire_task), u8::from(larp.aim_pose)));
     larp.car_fitted = ini.flag("car_fitted");
     larp.jack_guard = ini.get("jack_guard").is_empty() || ini.flag("jack_guard");
     larp.npc_scare = ini.get("npc_scare").is_empty() || ini.flag("npc_scare");
