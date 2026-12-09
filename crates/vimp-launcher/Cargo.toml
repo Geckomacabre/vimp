@@ -18,6 +18,8 @@ ureq = { version = "3", default-features = false, features = ["rustls-no-provide
 # ring, not aws-lc (aws-lc needs a C/asm toolchain on the player's build machine).
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
+# PNG: `--shot` screenshots of the window.
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 [dev-dependencies]
 vimp-server.workspace = true

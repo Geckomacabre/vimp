@@ -282,7 +282,7 @@ mod tests {
         assert_eq!(n, 4 + status::QUERY_PAD, "the query is padded");
         let challenge = status::parse_query(&String::from_utf8_lossy(&buf[4..n])).unwrap();
         let answer = |c: &str| {
-            let info = ServerInfo { hostname: "fake".into(), clients: 2, max_clients: 8, protocol: Some(6), challenge: c.into(), password: Some(false), version: "t".into() };
+            let info = ServerInfo { hostname: "fake".into(), clients: 2, max_clients: 8, protocol: Some(6), challenge: c.into(), password: Some(false), version: "t".into(), ..Default::default() };
             let mut pkt = OOB.to_vec();
             pkt.extend_from_slice(info.encode().as_bytes());
             fake.send_to(&pkt, back).unwrap();

@@ -7,11 +7,14 @@
 //! The pieces are here, testable without a window; `main.rs` is the egui front.
 
 pub mod browser;
+pub mod demo;
 pub mod dialog;
 pub mod launch;
+pub mod list;
 pub mod manifest;
 pub mod pack;
 pub mod query;
 pub mod saves;
 pub mod settings;
+pub mod theme;
 pub mod update;

@@ -451,6 +451,7 @@ impl Server {
                     challenge: vimp_proto::status::parse_query(&text).unwrap_or_default(),
                     password: Some(!self.cfg.password.is_empty()),
                     version: env!("CARGO_PKG_VERSION").to_string(),
+                    ..Default::default()
                 };
                 drop(w);
                 self.net.send_oob(from, info.encode().as_bytes());

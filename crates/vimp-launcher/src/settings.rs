@@ -4,6 +4,7 @@
 use std::path::Path;
 
 use crate::launch::{Console, KEEP_RAM_MAX};
+use crate::list::{Filters, SortBy};
 use crate::update::Token;
 
 pub const FILE: &str = "vimp-launcher.ini";
@@ -34,8 +35,10 @@ pub struct Settings {
     pub show_public: bool,
     /// Hosting: put this PC's server on that list (off by default).
     pub list_my_server: bool,
-    /// The list shown last (lan, favourites, recent).
+    /// The list shown last (all, public, lan, favourites, recent, home).
     pub tab: String,
+    /// The list's filters and sort (the search box is not saved).
+    pub filters: Filters,
     pub favourites: Vec<Saved>,
     pub recent: Vec<Saved>,
     /// `update_token`: overrides the update token built into the launcher. Kept as it is,
@@ -56,7 +59,8 @@ impl Default for Settings {
             port: 30120,
             show_public: false,
             list_my_server: false,
-            tab: "lan".into(),
+            tab: "all".into(),
+            filters: Filters::default(),
             favourites: Vec::new(),
             recent: Vec::new(),
             update_token: Token::default(),
@@ -101,6 +105,8 @@ impl Settings {
                 "show_public" => s.show_public = v == "1",
                 "list_my_server" => s.list_my_server = v == "1",
                 "tab" => s.tab = v.to_ascii_lowercase(),
+                "filters" => s.filters.set_flags(v),
+                "sort" => s.filters.sort = SortBy::parse(v),
                 "favourite" => s.favourites.extend(parse_saved(v)),
                 "recent" => s.recent.extend(parse_saved(v)),
                 "update_token" => s.update_token = Token::new(v),
@@ -125,6 +131,8 @@ impl Settings {
         t += &one("show_public", if self.show_public { "1" } else { "0" });
         t += &one("list_my_server", if self.list_my_server { "1" } else { "0" });
         t += &one("tab", &self.tab);
+        t += &one("filters", &self.filters.flags());
+        t += &one("sort", self.filters.sort.key());
         if !self.update_token.is_empty() {
             t += &one("update_token", self.update_token.expose());
         }
@@ -192,6 +200,7 @@ mod tests {
     #[test]
     fn round_trip() {
         let mut s = Settings { name: "Ann".into(), console: Console::SeriesS, keep_ram_gb: 0, run_world: true, port: 30121, rendezvous: "rv.example.net:30199".into(), ..Default::default() };
+        s.filters = Filters { hide_empty: true, same_protocol: true, sort: SortBy::Ping, ..Default::default() };
         s.toggle_favourite("10.0.0.2:30120", "Bob's | box\n");
         s.add_recent("ABC123", "");
         s.add_recent("10.0.0.2:30120", "Bob");
@@ -199,6 +208,10 @@ mod tests {
         assert_eq!(back, s);
         assert_eq!(back.favourites[0].name, "Bob's  box");
         assert_eq!(back.recent[0].target, "10.0.0.2:30120");
+        // The search box is not saved.
+        let mut searched = s.clone();
+        searched.filters.search = "drift".into();
+        assert_eq!(Settings::parse(&searched.to_text()), s);
     }
 
     #[test]

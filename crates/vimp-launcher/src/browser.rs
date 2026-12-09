@@ -120,6 +120,11 @@ impl Browser {
         Self { entries: Vec::new(), prober, error, default_port }
     }
 
+    /// A browser that asks nobody (the demo).
+    pub fn offline(default_port: u16) -> Self {
+        Self { entries: Vec::new(), prober: None, error: None, default_port }
+    }
+
     #[cfg(test)]
     fn with_prober(p: Prober, default_port: u16) -> Self {
         Self { entries: Vec::new(), prober: Some(p), error: None, default_port }
