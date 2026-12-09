@@ -1,9 +1,14 @@
 //! Starting the game: the pack's `play.ps1` with the launcher's settings as its parameters, and
 //! vimp's settings as `VIMP_<KEY>` environment variables (they override vimp.ini).
 //!
+//! Online play starts here only (as on FiveM): Connect and Host write a one-time session file
+//! (`vimp_proto::session`: what to join, or the server to host with its settings, a random token
+//! and an expiry) and pass `VIMP_SESSION` / `VIMP_SESSION_FILE`; the game reads it once and
+//! deletes it. Story mode passes none, and the game stays offline.
+//!
 //! play.ps1 is used as it is in the packs:
-//! - `-Join` is never passed: it adds `:30120` to anything without a colon, which breaks address
-//!   and room codes. `VIMP_JOIN` is set instead (play.ps1 only clears `LARP_*`).
+//! - `-Join` and `-HostGame` are never passed: the session does that (play.ps1 passes `VIMP_*`
+//!   through; it only clears `LARP_*`).
 //! - `-Name` is passed: play.ps1 sets `VIMP_NAME` from it.
 //! - `-GameDir` is passed, so the script never asks with `Read-Host` (there is no console).
 //! - It does not end with `exit $code`: larp's exit code and the log path are read from what it
@@ -14,6 +19,9 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 
 use vimp_proto::joincode::{JoinTarget, parse_join};
+use vimp_proto::session::{self, HostSession, Session, SessionMode};
+
+use crate::update::Token;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Console {
@@ -41,9 +49,9 @@ pub const KEEP_RAM_MAX: u8 = 28;
 pub enum Mode {
     /// Join `target` (`ip:port`, an IP, an address code or a room code).
     Join { target: String, password: String },
-    /// Start hosting at once (the game's listen server, `VIMP_HOST=1`).
+    /// Host: the game's listen server, with the spec's listing.
     Host,
-    /// Story mode: the game with vimp loaded, neither joining nor hosting (F7 still can).
+    /// Story mode: the game with vimp loaded and no session (it stays offline).
     Story,
 }
 
@@ -59,10 +67,16 @@ pub struct LaunchSpec {
     pub rendezvous: String,
     /// The UDP port this game hosts on, and the default port for a bare IP.
     pub port: u16,
-    /// Hosting: on the rendezvous service's public list (`VIMP_PUBLIC`).
+    /// Hosting: on the internet list (the master list with `license_key`, the rendezvous list
+    /// with a service).
     pub public: bool,
-    /// Hosting: what the browser shows about the server (`VIMP_SERVER_*`).
+    /// Hosting: what the browser shows about the server.
     pub listing: HostListing,
+    /// Hosting: the master list's listing key, another master (empty: vimp's) and the server's
+    /// password (empty: none).
+    pub license_key: Token,
+    pub master: String,
+    pub host_password: Token,
     pub mode: Mode,
 }
 
@@ -81,31 +95,6 @@ pub struct HostListing {
     pub max_players: u16,
 }
 
-impl HostListing {
-    /// The `VIMP_SERVER_*` variables for what is set.
-    pub fn env(&self) -> Vec<(String, String)> {
-        let one = |v: &str| v.chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>().trim().to_string();
-        let mut e = Vec::new();
-        for (k, v) in [
-            ("VIMP_SERVER_NAME", &self.name),
-            ("VIMP_SERVER_DESCRIPTION", &self.description),
-            ("VIMP_SERVER_TAGS", &self.tags),
-            ("VIMP_SERVER_GAMETYPE", &self.gametype),
-            ("VIMP_SERVER_ICON", &self.icon),
-            ("VIMP_SERVER_BANNER", &self.banner),
-        ] {
-            let v = one(v);
-            if !v.is_empty() {
-                e.push((k.to_string(), v));
-            }
-        }
-        if self.max_players != 0 {
-            e.push(("VIMP_SERVER_MAX_PLAYERS".into(), self.max_players.to_string()));
-        }
-        e
-    }
-}
-
 /// A player name as the server will take it: no control characters, 1..=32 characters; also
 /// no quotes and no leading `-` (it is a PowerShell argument).
 pub fn clean_name(name: &str) -> String {
@@ -114,7 +103,7 @@ pub fn clean_name(name: &str) -> String {
     if n.is_empty() { "player".into() } else { n.to_string() }
 }
 
-/// What `VIMP_JOIN` gets for what the user typed: an address as `ip:port`, a room code as itself
+/// What a join session names for what the user typed: an address as `ip:port`, a room code as itself
 /// (it needs a rendezvous service).
 pub fn join_value(text: &str, default_port: u16, rendezvous: &str) -> Result<String, String> {
     match parse_join(text, default_port) {
@@ -129,33 +118,41 @@ pub fn join_value(text: &str, default_port: u16, rendezvous: &str) -> Result<Str
 }
 
 impl LaunchSpec {
-    /// The `VIMP_*` variables the game gets. Every other inherited `VIMP_*` is removed, so only
-    /// these and vimp.ini count.
+    /// The `VIMP_*` variables the game gets besides the session's. Every other inherited `VIMP_*`
+    /// is removed, so only these and vimp.ini count.
     pub fn env(&self) -> Result<Vec<(String, String)>, String> {
         let mut e = vec![("VIMP_NAME".to_string(), clean_name(&self.name)), ("VIMP_PORT".to_string(), self.port.to_string())];
-        match &self.mode {
-            Mode::Join { target, password } => {
-                e.push(("VIMP_JOIN".into(), join_value(target, self.port, &self.rendezvous)?));
-                // vimp.ini may say host = 1, and the plugin checks host first.
-                e.push(("VIMP_HOST".into(), "0".into()));
-                e.push(("VIMP_PASSWORD".into(), password.clone()));
-            }
-            Mode::Host => {
-                e.push(("VIMP_HOST".into(), "1".into()));
-                e.push(("VIMP_JOIN".into(), String::new()));
-                e.push(("VIMP_PUBLIC".into(), if self.public && !self.rendezvous.trim().is_empty() { "1" } else { "0" }.into()));
-                e.extend(self.listing.env());
-            }
-            Mode::Story => {
-                // vimp.ini may say host = 1 or join = ...: both are cleared.
-                e.push(("VIMP_HOST".into(), "0".into()));
-                e.push(("VIMP_JOIN".into(), String::new()));
-            }
-        }
         if !self.rendezvous.trim().is_empty() {
             e.push(("VIMP_RENDEZVOUS".into(), self.rendezvous.trim().to_string()));
         }
         Ok(e)
+    }
+
+    /// The session the game gets (None: story mode); `now_s` 0: the clock.
+    pub fn session(&self, now_s: u64) -> Result<Option<Session>, String> {
+        let mode = match &self.mode {
+            Mode::Story => return Ok(None),
+            Mode::Join { target, password } => SessionMode::Join { target: join_value(target, self.port, &self.rendezvous)?, password: password.clone() },
+            Mode::Host => {
+                let l = &self.listing;
+                SessionMode::Host(HostSession {
+                    port: self.port,
+                    name: l.name.clone(),
+                    description: l.description.clone(),
+                    tags: l.tags.clone(),
+                    gametype: l.gametype.clone(),
+                    icon: l.icon.clone(),
+                    banner: l.banner.clone(),
+                    max_players: l.max_players,
+                    listed: self.public,
+                    license_key: self.license_key.expose().to_string(),
+                    master: self.master.trim().to_string(),
+                    password: self.host_password.expose().to_string(),
+                })
+            }
+        };
+        let now = if now_s == 0 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) } else { now_s };
+        Ok(Some(Session::new(mode, now)))
     }
 
     pub fn play_ps1(&self) -> PathBuf {
@@ -179,9 +176,15 @@ impl LaunchSpec {
         a
     }
 
-    /// The command, ready to spawn (no console window, stdin closed, output piped).
+    /// The command, ready to spawn (no console window, stdin closed, output piped); a session's
+    /// file is written to `session_dir()`.
     pub fn command(&self) -> Result<Command, String> {
-        let env = self.env()?;
+        let mut env = self.env()?;
+        if let Some(s) = self.session(0)? {
+            let file = write_session(&session_dir(), &s)?;
+            env.push((session::ENV_TOKEN.into(), s.token.clone()));
+            env.push((session::ENV_FILE.into(), file.display().to_string()));
+        }
         let mut c = Command::new(powershell());
         c.args(self.args()).current_dir(&self.pack_dir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         for (k, _) in std::env::vars_os() {
@@ -198,6 +201,27 @@ impl LaunchSpec {
         }
         Ok(c)
     }
+}
+
+/// Where session files go: the user's temp folder (never the pack, so a release never holds one).
+pub fn session_dir() -> PathBuf {
+    std::env::temp_dir().join("vimp-sessions")
+}
+
+/// Writes a session file (old ones left by games that never started are removed first).
+pub fn write_session(dir: &Path, s: &Session) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("cannot write the session: {e}"))?;
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for f in rd.flatten() {
+            let old = f.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a.as_secs() > session::TTL_S);
+            if old && f.file_name().to_string_lossy().starts_with("vimp-session-") {
+                let _ = std::fs::remove_file(f.path());
+            }
+        }
+    }
+    let file = dir.join(format!("vimp-session-{}.txt", &s.token[..s.token.len().min(12)]));
+    std::fs::write(&file, s.encode()).map_err(|e| format!("cannot write the session: {e}"))?;
+    Ok(file)
 }
 
 pub fn powershell() -> PathBuf {
@@ -364,6 +388,9 @@ mod tests {
             port: 30120,
             public: false,
             listing: HostListing::default(),
+            license_key: Token::default(),
+            master: String::new(),
+            host_password: Token::default(),
             mode,
         }
     }
@@ -372,69 +399,85 @@ mod tests {
         env.iter().find(|(a, _)| a == k).map(|(_, v)| v.as_str())
     }
 
+    fn join_of(s: &LaunchSpec) -> (String, String) {
+        match s.session(1_000).unwrap().unwrap().mode {
+            SessionMode::Join { target, password } => (target, password),
+            m => panic!("{m:?}"),
+        }
+    }
+
     #[test]
-    fn join_env() {
+    fn join_session() {
         let s = spec(Mode::Join { target: "10.0.0.5".into(), password: "pw".into() });
+        assert_eq!(join_of(&s), ("10.0.0.5:30120".into(), "pw".into()), "a bare IP gets the port");
         let e = s.env().unwrap();
-        assert_eq!(get(&e, "VIMP_JOIN"), Some("10.0.0.5:30120"), "a bare IP gets the port");
-        assert_eq!(get(&e, "VIMP_HOST"), Some("0"));
-        assert_eq!(get(&e, "VIMP_PASSWORD"), Some("pw"));
         assert_eq!(get(&e, "VIMP_NAME"), Some("Ann"));
         assert_eq!(get(&e, "VIMP_RENDEZVOUS"), None, "not set: vimp.ini's stays");
+        for gone in ["VIMP_JOIN", "VIMP_HOST", "VIMP_PASSWORD", "VIMP_PUBLIC"] {
+            assert_eq!(get(&e, gone), None, "{gone}: the session says it");
+        }
+        let sess = s.session(1_000).unwrap().unwrap();
+        assert_eq!(sess.expires, 1_000 + session::TTL_S);
+        assert_eq!(sess.token.len(), 32);
         // An address code is passed as the address it holds.
         let code = vimp_proto::joincode::encode_addr("192.168.1.9:30121".parse().unwrap());
-        let s = spec(Mode::Join { target: code, password: String::new() });
-        assert_eq!(get(&s.env().unwrap(), "VIMP_JOIN"), Some("192.168.1.9:30121"));
+        assert_eq!(join_of(&spec(Mode::Join { target: code, password: String::new() })).0, "192.168.1.9:30121");
         // A room code needs a rendezvous service.
         let mut s = spec(Mode::Join { target: "abc12o".into(), password: String::new() });
-        assert!(s.env().unwrap_err().contains("rendezvous"));
+        assert!(s.session(1).unwrap_err().contains("rendezvous"));
         s.rendezvous = " rv.example.net:30199 ".into();
-        let e = s.env().unwrap();
-        assert_eq!(get(&e, "VIMP_JOIN"), Some("ABC120"));
-        assert_eq!(get(&e, "VIMP_RENDEZVOUS"), Some("rv.example.net:30199"));
-        assert!(spec(Mode::Join { target: "nope!".into(), password: String::new() }).env().is_err());
-        assert!(spec(Mode::Join { target: "  ".into(), password: String::new() }).env().is_err());
+        assert_eq!(join_of(&s).0, "ABC120");
+        assert_eq!(get(&s.env().unwrap(), "VIMP_RENDEZVOUS"), Some("rv.example.net:30199"));
+        assert!(spec(Mode::Join { target: "nope!".into(), password: String::new() }).session(1).is_err());
+        assert!(spec(Mode::Join { target: "  ".into(), password: String::new() }).session(1).is_err());
     }
 
     #[test]
-    fn host_env() {
+    fn host_session() {
         let mut s = spec(Mode::Host);
         s.port = 30121;
-        let e = s.env().unwrap();
-        assert_eq!(get(&e, "VIMP_HOST"), Some("1"));
-        assert_eq!(get(&e, "VIMP_JOIN"), Some(""), "a join= in vimp.ini does not apply");
-        assert_eq!(get(&e, "VIMP_PORT"), Some("30121"));
-        assert_eq!(get(&e, "VIMP_PASSWORD"), None, "the host's own client keeps vimp.ini's password");
-        assert_eq!(get(&e, "VIMP_PUBLIC"), Some("0"), "not listed unless asked");
+        let host = |s: &LaunchSpec| match s.session(1_000).unwrap().unwrap().mode {
+            SessionMode::Host(h) => h,
+            m => panic!("{m:?}"),
+        };
+        let h = host(&s);
+        assert_eq!((h.port, h.listed, h.license_key.as_str(), h.password.as_str()), (30121, false, "", ""), "not listed unless asked");
         s.public = true;
-        assert_eq!(get(&s.env().unwrap(), "VIMP_PUBLIC"), Some("0"), "listing needs a rendezvous service");
-        s.rendezvous = "rv.example.net:30199".into();
-        assert_eq!(get(&s.env().unwrap(), "VIMP_PUBLIC"), Some("1"));
-        // The browser's details: only what is set (vimp.ini's, else server.cfg's, otherwise).
-        assert!(!s.env().unwrap().iter().any(|(k, _)| k.starts_with("VIMP_SERVER_")));
+        s.license_key = Token::new("vimp_key");
+        s.host_password = Token::new("secret");
+        s.master = " https://m.example.dev ".into();
         s.listing = HostListing { name: "Ann's\nserver".into(), tags: "drift, chill".into(), max_players: 12, ..Default::default() };
-        let e = s.env().unwrap();
-        assert_eq!(get(&e, "VIMP_SERVER_NAME"), Some("Ann's server"));
-        assert_eq!(get(&e, "VIMP_SERVER_TAGS"), Some("drift, chill"));
-        assert_eq!(get(&e, "VIMP_SERVER_MAX_PLAYERS"), Some("12"));
-        assert_eq!(get(&e, "VIMP_SERVER_DESCRIPTION"), None);
-        // Joining does not send them.
-        s.mode = Mode::Join { target: "10.0.0.5".into(), password: String::new() };
-        assert!(!s.env().unwrap().iter().any(|(k, _)| k.starts_with("VIMP_SERVER_")));
+        let h = host(&s);
+        assert_eq!((h.listed, h.license_key.as_str(), h.password.as_str(), h.master.as_str()), (true, "vimp_key", "secret", "https://m.example.dev"));
+        assert_eq!((h.name.as_str(), h.tags.as_str(), h.max_players), ("Ann's\nserver", "drift, chill", 12));
+        // In the file, one line each.
+        let back = Session::parse(&s.session(1_000).unwrap().unwrap().encode()).unwrap();
+        let SessionMode::Host(b) = back.mode else { panic!() };
+        assert_eq!(b.name, "Ann's server");
+        assert!(!format!("{s:?}").contains("vimp_key") && !format!("{s:?}").contains("secret"), "keys and passwords stay out of logs");
     }
 
     #[test]
-    fn story_mode_env() {
+    fn story_mode_has_no_session() {
         let mut s = spec(Mode::Story);
         s.public = true;
         s.rendezvous = "rv.example.net:30199".into();
         s.listing = HostListing { name: "Mine".into(), ..Default::default() };
-        let e = s.env().unwrap();
-        assert_eq!(get(&e, "VIMP_HOST"), Some("0"), "vimp.ini's host = 1 does not count");
-        assert_eq!(get(&e, "VIMP_JOIN"), Some(""), "nor its join");
-        assert_eq!(get(&e, "VIMP_PUBLIC"), None);
-        assert!(!e.iter().any(|(k, _)| k.starts_with("VIMP_SERVER_") || k == "VIMP_PASSWORD"));
-        assert_eq!(get(&e, "VIMP_NAME"), Some("Ann"));
+        assert_eq!(s.session(1).unwrap(), None, "the game stays offline");
+        let c = s.command().unwrap();
+        assert!(!c.get_envs().any(|(k, _)| k.to_string_lossy().starts_with("VIMP_SESSION")));
+        assert_eq!(get(&s.env().unwrap(), "VIMP_NAME"), Some("Ann"));
+    }
+
+    #[test]
+    fn session_files_are_written_and_old_ones_go() {
+        let dir = std::env::temp_dir().join(format!("vimp-launcher-sessions-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let s = spec(Mode::Join { target: "10.0.0.5".into(), password: String::new() }).session(1).unwrap().unwrap();
+        let f = write_session(&dir, &s).unwrap();
+        assert!(f.file_name().unwrap().to_string_lossy().starts_with("vimp-session-"));
+        assert_eq!(Session::parse(&std::fs::read_to_string(&f).unwrap()).unwrap(), s);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -455,7 +498,12 @@ mod tests {
         assert!(!s.args().contains(&"-RunWorld".to_string()));
         let c = s.command().unwrap();
         let envs: Vec<_> = c.get_envs().map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned()))).collect();
-        assert!(envs.contains(&("VIMP_HOST".into(), Some("1".into()))));
+        let file = envs.iter().find(|(k, _)| k == session::ENV_FILE).and_then(|(_, v)| v.clone()).expect("a host session");
+        let token = envs.iter().find(|(k, _)| k == session::ENV_TOKEN).and_then(|(_, v)| v.clone()).unwrap();
+        let back = Session::parse(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(back.token, token);
+        assert!(matches!(back.mode, SessionMode::Host(_)));
+        std::fs::remove_file(&file).unwrap();
     }
 
     /// The whole start path against a stub play.ps1 (in a temp folder; no game, no larp): the
@@ -470,7 +518,8 @@ mod tests {
 $ErrorActionPreference = 'Stop'
 if ($GameDir -eq 'THROW') { throw 'no game_scarlett_master.exe in THROW' }
 Write-Host "args $GameDir|$Name|$Console|$KeepRamGB|$RunWorld|$Join"
-Write-Host "env $env:VIMP_JOIN|$env:VIMP_HOST|$env:VIMP_PASSWORD|$env:VIMP_STRAY"
+Write-Host "env $env:VIMP_JOIN|$env:VIMP_HOST|$env:VIMP_STRAY"
+if ($env:VIMP_SESSION_FILE) { Get-Content $env:VIMP_SESSION_FILE | ForEach-Object { Write-Host "session $_" }; Remove-Item $env:VIMP_SESSION_FILE }
 Write-Host "larp ($Console), name $Name, log C:\stub\home\logs\play-1.log"
 Write-Host "larp exited with 3"
 "#;
@@ -496,7 +545,9 @@ Write-Host "larp exited with 3"
         let (o, out) = run(&s);
         let all = out.join("\n");
         assert!(all.contains(r"args D:\My Games\GTA VI|Ann Lee|series-s|28|True|"), "{all}");
-        assert!(all.lines().any(|l| l == "env ABCDEF|0|p w|"), "{all}");
+        assert!(all.lines().any(|l| l == "env ||"), "no old variables: {all}");
+        assert!(all.lines().any(|l| l == "session target = ABCDEF"), "{all}");
+        assert!(all.lines().any(|l| l == "session password = p w"), "{all}");
         assert!(!all.contains("leak"), "{all}");
         assert_eq!(o.larp, Some(3));
         assert_eq!(o.log, Some(PathBuf::from(r"C:\stub\home\logs\play-1.log")));

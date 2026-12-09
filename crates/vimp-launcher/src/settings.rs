@@ -1,5 +1,5 @@
 //! `vimp-launcher.ini` beside the launcher: the player's settings, favourite and recent servers.
-//! Passwords are not saved.
+//! Passwords of servers joined are not saved (the hosted server's own is, as server.cfg's is).
 
 use std::path::Path;
 
@@ -37,8 +37,10 @@ pub struct Settings {
     pub list_my_server: bool,
     /// The master list (`master_url`; empty: vimp's, `vimp_proto::master::DEFAULT_MASTER`).
     pub master_url: String,
-    /// Hosting: the listing key for the master list (`host_license_key`). Kept, never shown.
+    /// Hosting: the listing key for the master list (`host_license_key`) and the server's
+    /// password (`host_password`). Kept, never shown.
     pub license_key: Token,
+    pub host_password: Token,
     /// The launcher `vimp://` links were last registered for (registered again when it moves).
     pub url_scheme: String,
     /// Hosting: the server's name, description, tags... in the browser (empty: vimp.ini's).
@@ -71,6 +73,7 @@ impl Default for Settings {
             list_my_server: false,
             master_url: String::new(),
             license_key: Token::default(),
+            host_password: Token::default(),
             url_scheme: String::new(),
             host: HostListing::default(),
             tab: "all".into(),
@@ -121,6 +124,7 @@ impl Settings {
                 "list_my_server" => s.list_my_server = v == "1",
                 "master_url" => s.master_url = v.to_string(),
                 "host_license_key" => s.license_key = Token::new(v),
+                "host_password" => s.host_password = Token::new(v),
                 "url_scheme" => s.url_scheme = v.to_string(),
                 "host_name" => s.host.name = v.to_string(),
                 "host_description" => s.host.description = v.to_string(),
@@ -160,6 +164,9 @@ impl Settings {
         t += &one("master_url", &self.master_url);
         if !self.license_key.is_empty() {
             t += &one("host_license_key", self.license_key.expose());
+        }
+        if !self.host_password.is_empty() {
+            t += &one("host_password", self.host_password.expose());
         }
         t += &one("url_scheme", &self.url_scheme);
         t += &one("host_name", &self.host.name);
@@ -261,6 +268,7 @@ mod tests {
         let mut m = s.clone();
         m.master_url = "https://m.example.dev".into();
         m.license_key = Token::new("vimp_SENTINEL");
+        m.host_password = Token::new("pw_SENTINEL");
         m.url_scheme = r"D:\pack\vimp-launcher.exe".into();
         let back = Settings::parse(&m.to_text());
         assert_eq!(back, m);

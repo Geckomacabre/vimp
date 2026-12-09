@@ -761,6 +761,9 @@ impl App {
             port: self.settings.port,
             public: self.settings.list_my_server,
             listing: self.settings.host.clone(),
+            license_key: self.settings.license_key.clone(),
+            master: self.settings.master_url.clone(),
+            host_password: self.settings.host_password.clone(),
             mode,
         }
     }
@@ -863,7 +866,9 @@ impl App {
             return;
         }
         if self.start(Mode::Host) {
-            self.message = Some((format!("starting the game as host on UDP {}", self.settings.port), GREEN));
+            let unlisted = self.settings.list_my_server && self.settings.license_key.is_empty() && self.rendezvous().trim().is_empty();
+            let note = if unlisted { " (not on the internet list: Settings > Your server needs a listing key)" } else { "" };
+            self.message = Some((format!("starting the game as host on UDP {}{note}", self.settings.port), if unlisted { AMBER } else { GREEN }));
         }
     }
 
@@ -1745,7 +1750,7 @@ impl App {
                 match (self.page, self.source) {
                     (Page::Favourites, _) => ("No favourites yet", "Press the heart on a server to keep it here.".into()),
                     (Page::History, _) => ("Nothing played yet", "Servers you join show up here.".into()),
-                    (_, Source::Lan) => ("No servers on your network", "A game that hosts (F7 > Host, or Host a server on Home) shows up here.".into()),
+                    (_, Source::Lan) => ("No servers on your network", "A game that hosts (Host a server on Home) shows up here.".into()),
                     _ if self.master_error.is_some() => ("The internet list could not be read", self.master_error.clone().unwrap_or_default()),
                     _ if self.master_rx.is_some() => ("Reading the internet list...", "Servers show up as they answer.".into()),
                     _ => ("No servers listed right now", "Refresh in a moment, or host your own.".into()),
@@ -2297,7 +2302,7 @@ impl App {
         p.rect_filled(ib, CornerRadius::same(3), glass_hi(150));
         theme::icon(&p, ib.shrink(12.0), Icon::Host, TEXT);
         p.text(pos2(hr.left() + 105.0, hr.center().y - 12.0), Align2::LEFT_CENTER, "Host a server", font(22.0), TEXT);
-        let g = p.layout_job(single(format!("Start the game hosting on UDP {}; friends join with your code.", self.settings.port), 14.5, DIM, hr.right() - hr.left() - 120.0));
+        let g = p.layout_job(single(format!("Start the game hosting on UDP {}; friends find it on the LAN or Internet tab.", self.settings.port), 14.5, DIM, hr.right() - hr.left() - 120.0));
         p.galley(pos2(hr.left() + 105.0, hr.center().y + 8.0), g, DIM);
         if resp.clicked() && blocked.is_none() {
             self.host();
@@ -2308,7 +2313,7 @@ impl App {
         for (ic, label, w) in [(Icon::Story, "Story mode", 140.0), (Icon::Saves, "Saves", 112.0)] {
             let b = Rect::from_min_size(pos2(x, by), vec2(w, bottom_btn_h));
             let r = theme::flat_button(ui, b, ("bottom", label), Some(ic), label, None, 15.0, true);
-            let r = if label == "Story mode" { r.on_hover_text("Start the game without joining or hosting (F7 can still do both)") } else { r };
+            let r = if label == "Story mode" { r.on_hover_text("Start the game offline: online play starts here (Connect or Host a server)") } else { r };
             if r.clicked() {
                 if label == "Saves" {
                     self.set_page(Page::Saves);
@@ -2729,19 +2734,7 @@ impl App {
                     ui.label("Internet list");
                     changed |= ui.checkbox(&mut app.settings.show_public, "also show the rendezvous service's public list").changed();
                     ui.end_row();
-                    ui.label("");
-                    changed |= ui.checkbox(&mut app.settings.list_my_server, "when I host, put my server on the internet list (anyone can see its name and address)").changed();
-                    ui.end_row();
-                    ui.label("Listing key");
-                    ui.vertical(|ui| {
-                        let mut k = app.settings.license_key.expose().to_string();
-                        if ui.add(egui::TextEdit::singleline(&mut k).hint_text("vimp_... (from the master list's page)").password(true).desired_width(300.0)).changed() {
-                            app.settings.license_key = Token::new(&k);
-                            changed = true;
-                        }
-                        ui.label(RichText::new("Needed to be on the internet list, as FiveM's sv_licenseKey. Keep it secret.").color(FAINT).size(12.0));
-                    });
-                    ui.end_row();
+
                 });
             });
             ui.add_space(12.0);
@@ -2763,7 +2756,7 @@ impl App {
         theme::card(ui, |ui| {
             ui.set_width(ui.available_width());
             theme::section(ui, "Your server");
-            ui.label(RichText::new("What the server browser shows when you host. Empty: the pack's vimp.ini (server_name, server_tags...), else the listen server's server.cfg.").color(FAINT).size(12.0));
+            ui.label(RichText::new("What you host with Host a server, and what the server browser shows. Empty: the pack's vimp.ini (server_name, server_tags...), else the listen server's server.cfg.").color(FAINT).size(12.0));
             ui.add_space(8.0);
             let h = &mut self.settings.host;
             egui::Grid::new("s-host").num_columns(2).spacing([24.0, 10.0]).min_col_width(150.0).show(ui, |ui| {
@@ -2796,6 +2789,32 @@ impl App {
             if h.description.contains(['\r', '\n']) {
                 h.description = h.description.replace(['\r', '\n'], " ");
             }
+            egui::Grid::new("s-host-list").num_columns(2).spacing([24.0, 10.0]).min_col_width(150.0).show(ui, |ui| {
+                let s = &mut self.settings;
+                ui.label("Password");
+                ui.vertical(|ui| {
+                    let mut pw = s.host_password.expose().to_string();
+                    if ui.add(egui::TextEdit::singleline(&mut pw).hint_text("none").password(true).desired_width(240.0)).changed() {
+                        s.host_password = Token::new(&pw);
+                        changed = true;
+                    }
+                    ui.label(RichText::new("Players need it to join (empty: anyone; server.cfg's sv_password otherwise).").color(FAINT).size(12.0));
+                });
+                ui.end_row();
+                ui.label("Internet list");
+                changed |= ui.checkbox(&mut s.list_my_server, "listed: on the Internet tab (anyone can see its name and address)").changed();
+                ui.end_row();
+                ui.label("Listing key");
+                ui.vertical(|ui| {
+                    let mut k = s.license_key.expose().to_string();
+                    if ui.add(egui::TextEdit::singleline(&mut k).hint_text("vimp_... (from the master list's page)").password(true).desired_width(300.0)).changed() {
+                        s.license_key = Token::new(&k);
+                        changed = true;
+                    }
+                    ui.label(RichText::new("Needed to be listed, as FiveM's sv_licenseKey. Keep it secret.").color(FAINT).size(12.0));
+                });
+                ui.end_row();
+            });
             ui.add_space(10.0);
             theme::section(ui, "Preview");
             let h = self.settings.host.clone();
