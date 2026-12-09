@@ -261,6 +261,12 @@ pub trait Game {
     }
     /// The ped stops what it is doing (getting in, here).
     fn stop_tasks(&mut self, _ped: GameRef) {}
+    /// Another player's copy `from` fired at `at`: this game's own pedestrians on foot within
+    /// `radius` m run from it, as they would from the local player's gunfire (a scripted shot
+    /// raises nothing for the game's people). How many were told.
+    fn scare_peds(&mut self, _from: GameRef, _at: [f32; 3], _radius: f32) -> usize {
+        0
+    }
     // ---- time and weather (`world_sync = 1`). The defaults know nothing and do nothing.
 
     /// The game clock: hours, minutes, seconds.

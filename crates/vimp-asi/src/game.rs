@@ -311,6 +311,10 @@ pub struct LarpGame {
     pub jack_guard: bool,
     /// Health changes left out on peds without a health part (logged at 1, 2, 4, ...).
     no_health_part: u64,
+    /// `npc_scare` (on unless 0): [`Game::scare_peds`] tells peds to run; off, it does nothing.
+    pub npc_scare: bool,
+    /// Peds told to run lately, and when (each at most once in 15 s).
+    scared: HashMap<GameRef, Instant>,
     /// Copies holding the aiming task: where they aim and when it was given.
     aims: HashMap<GameRef, ([f32; 3], Instant)>,
     npc_outfit_off: bool,
@@ -450,6 +454,8 @@ impl LarpGame {
             aim_pose: false,
             jack_guard: true,
             no_health_part: 0,
+            npc_scare: true,
+            scared: HashMap::new(),
             aims: HashMap::new(),
             npc_outfit_off: false,
             npc_outfit_reads: 0,
@@ -2167,6 +2173,32 @@ impl Game for LarpGame {
         let r = self.n.call("GET_PED_IN_VEHICLE_SEAT", &[vehicle[0], vehicle[1], i64::from(seat) as u64])?;
         let p = [r[0], r[1]];
         (p != [0, 0]).then_some(p)
+    }
+
+    /// TASK_FLEE_PED(ped, from (2 cells), 0, 0) on the game's own peds on foot near `at` (listed
+    /// as population is, `ambient_near`: no copies, no players), up to 12 a shot and each at most
+    /// once in 15 s, with the task part checked first. ReVIved-MP (A116) found this build's people
+    /// don't react to a scripted shot, and calls the task so (its handler at RVA 0x44C5260 takes a
+    /// value and a flag word, both 0). Not yet seen in vimp: `npc_scare = 0` turns it off.
+    fn scare_peds(&mut self, from: GameRef, at: [f32; 3], radius: f32) -> usize {
+        if !self.npc_scare {
+            return 0;
+        }
+        let Some(peds) = self.ambient_near(EntityKind::Ped, &[at], radius) else { return 0 };
+        self.scared.retain(|_, t| t.elapsed() < Duration::from_secs(60));
+        let mut n = 0;
+        for p in peds {
+            if n >= 12 {
+                break;
+            }
+            if self.scared.get(&p).is_some_and(|t| t.elapsed() < Duration::from_secs(15)) || self.ped_vehicle(p).is_some() || pedguard::has(p, &pedguard::TASKS) != Some(true) {
+                continue;
+            }
+            self.n.call("TASK_FLEE_PED", &[p[0], p[1], from[0], from[1], 0, 0]);
+            self.scared.insert(p, Instant::now());
+            n += 1;
+        }
+        n
     }
 
     /// CLEAR_PED_TASKS(ped, 0, 0): the local player stops getting in (no copy here: a copy's

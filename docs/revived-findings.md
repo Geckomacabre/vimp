@@ -492,7 +492,7 @@ things a few times (A2, A106, A107, A119, A123, B102, B117); both are listed.
 | (none) | People held at gunpoint | to check |
 | (none) | Shot down stays down, killed stays dead | to check |
 | (none) | Clothing changes on players; a gun put away | to check |
-| (none) | Pedestrians flee a joiner's gunshots | to check |
+| (none) | Pedestrians flee a joiner's gunshots | taken (T15, unconfirmed); their second rule (people in front of a gun pointed their way) not taken |
 | (none) | Teleport menu with named places | to check |
 | (none) | Crash or rejoin under the same name; bad connections | rejoin taken (T4); bad connections equal (vimp-net: heartbeats, a 10 s timeout, interpolation that holds a frozen player still) |
 | (none) | Death slow motion stays local | to check |
@@ -876,3 +876,30 @@ a full server in a few hundred milliseconds.
 **Tests.** `coop_messages_have_a_budget_of_their_own` (vimp-server).
 
 **In game.** Nothing to see: wanted levels, quick chat and summons work as before.
+
+## T15. Pedestrians run from another player's gunfire (their A116 NPC scare)
+
+**What they found.** [ReVIved-MP](https://github.com/DerpyLeader/ReVIved-MP), A116 notes: the game's
+people don't react to another player's gunfire, because on each screen that player is a ped the mod
+made and its shots are scripted bullets; the game raises none of the events its own player's shots
+do. The world host gives the pedestrians on foot within 30 m of such a shot the game's flee task
+away from the shooter's body (TASK_FLEE_PED, up to 12 a shot, each at most once in 15 s); the
+others see them run through the copies. They do the same for the people in front of a gun another
+player points their way.
+
+**What vimp had.** Shots replayed from the shooter's copy, and nothing else: people stood around.
+
+**What we did.** When another player's shot is replayed, at most once a second for each shooter,
+this game's own pedestrians on foot within 30 m of the copy's muzzle are given TASK_FLEE_PED away
+from the copy (`LarpGame::scare_peds`: listed as population is, so never a copy or a player; up to
+12; each at most once in 15 s; the task part checked first, as for every task we give). It runs in
+every game, so with shared population the host's people run and the followers see their copies
+do so, and without it each game's own people run. The call is as theirs on this build, not yet seen
+in vimp: `npc_scare = 0` in vimp.ini turns it off. The pointed-gun rule is not taken (a cone test on
+every aim update; the gunfire rule covers the common case).
+
+**Tests.** `another_players_gunfire_sends_pedestrians_running` (loopback): a burst from Ann sends the
+pedestrian near her copy at Bob's running once; one 80 m off and one in a car are left alone.
+
+**In game.** Another player fires in a street: the people around them run off on your screen, as
+they would from your own shots.

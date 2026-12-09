@@ -1948,3 +1948,41 @@ fn getting_into_a_players_seat_takes_a_free_one() {
     assert_eq!(rig.g(b).local_entering, Some((cc, 1)));
     assert!(rig.g(b).boardings.iter().all(|(p, _)| *p != me), "{:?}", rig.g(b).boardings);
 }
+
+/// Ann fires: the pedestrians of Bob's own game near her copy are sent running from it, once a
+/// second at most (their A116 NPC scare); one far off and one in a car are left alone.
+#[test]
+fn another_players_gunfire_sends_pedestrians_running() {
+    let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
+    let a = rig.add("Ann", [100.0, 200.0, 30.0], "");
+    let b = rig.add("Bob", [110.0, 200.0, 30.0], "");
+    rig.until("both joined", |r| [a, b].iter().all(|i| r.c(*i).phase == Phase::Ready));
+    let ida = rig.c(a).me();
+    let copy = |r: &Rig| r.c(b).remote_peds().iter().find(|(id, _)| *id == ida).map(|p| p.1);
+    rig.until("Bob has Ann's copy", |r| copy(r).is_some());
+    let (near, far, driver) = {
+        let mut g = rig.g(b);
+        let near = g.make_ambient(EntityKind::Ped, 0x1234, [95.0, 205.0, 30.0]);
+        let far = g.make_ambient(EntityKind::Ped, 0x1234, [180.0, 200.0, 30.0]);
+        let car = g.make_ambient(EntityKind::Vehicle, CAR, [98.0, 195.0, 30.0]);
+        let driver = g.make_ambient(EntityKind::Ped, 0x1234, [98.0, 195.0, 30.0]);
+        g.entities.get_mut(&driver).unwrap().vehicle = Some((car, -1));
+        (near, far, driver)
+    };
+    {
+        let mut g = rig.g(a);
+        g.local.weapon = 0x1B06_D571;
+        g.local.flags |= vimp_proto::flags::AIMING;
+        g.local.aim = [100.0, 260.0, 30.5];
+        g.local.flags |= vimp_proto::flags::SHOOTING;
+    }
+    rig.run_for(300);
+    rig.g(a).local.flags &= !vimp_proto::flags::SHOOTING;
+    rig.until("the shots arrived", |r| copy(r).is_some_and(|p| !r.g(b).entities[&p].shots.is_empty()));
+    rig.run_for(100);
+    let c = copy(&rig).unwrap();
+    let scared = rig.g(b).scared.clone();
+    assert!(scared.contains(&(c, near)), "the one near runs from Ann's copy: {scared:?}");
+    assert!(!scared.iter().any(|(_, p)| *p == far || *p == driver), "{scared:?}");
+    assert_eq!(scared.len(), 1, "once for a burst, not a shot: {scared:?}");
+}

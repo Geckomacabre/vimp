@@ -111,6 +111,8 @@ pub struct StubGame {
     /// Peds get in and out of vehicles by task (`ped_enter` / `ped_leave`); the tasks given (the
     /// ped, the vehicle and seat getting in, None getting out). The test finishes them.
     pub board_tasks: bool,
+    /// Peds told to run from a copy (`scare_peds`): (copy, ped).
+    pub scared: Vec<(GameRef, GameRef)>,
     /// The local player is getting into this vehicle's seat (`entering`), until seated or stopped.
     pub local_entering: Option<(GameRef, i8)>,
     pub boardings: Vec<(GameRef, Option<(GameRef, i8)>)>,
@@ -734,6 +736,14 @@ impl Game for StubGame {
     }
     fn is_own_prop_near(&mut self, e: GameRef, at: [f32; 3], radius: f32) -> bool {
         self.own_props.contains(&e) && self.entities.get(&e).is_some_and(|x| ((x.pos[0] - at[0]).powi(2) + (x.pos[1] - at[1]).powi(2) + (x.pos[2] - at[2]).powi(2)).sqrt() <= radius)
+    }
+    fn scare_peds(&mut self, from: GameRef, at: [f32; 3], radius: f32) -> usize {
+        let near = |p: [f32; 3]| ((p[0] - at[0]).powi(2) + (p[1] - at[1]).powi(2) + (p[2] - at[2]).powi(2)).sqrt() <= radius;
+        let peds: Vec<GameRef> = self.entities.iter().filter(|(_, e)| e.ambient && e.kind == EntityKind::Ped && e.vehicle.is_none() && near(e.pos)).map(|(r, _)| *r).collect();
+        for p in &peds {
+            self.scared.push((from, *p));
+        }
+        peds.len()
     }
     fn entering(&mut self, ped: GameRef) -> Option<(GameRef, i8)> {
         if Some(ped) == self.player { self.local_entering } else { None }

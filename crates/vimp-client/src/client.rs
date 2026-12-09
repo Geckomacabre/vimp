@@ -199,6 +199,10 @@ struct Boarding {
 
 /// A remote ped this near its player's vehicle walks to it and gets in (m); further, or when it
 /// takes longer than [`ENTER_MS`] or the car goes [`BOARD_LOST_M`] away, it is put in its seat.
+/// Another player's gunfire sends this game's pedestrians within this many metres of the shooter
+/// running, at most once in [`SCARE_EVERY_MS`] for each shooter.
+const SCARE_RADIUS_M: f32 = 30.0;
+const SCARE_EVERY_MS: u64 = 1000;
 const BOARD_NEAR_M: f32 = 10.0;
 const BOARD_LOST_M: f32 = 15.0;
 const ENTER_MS: u64 = 6000;
@@ -339,6 +343,8 @@ pub struct Client {
     next_vehicle_warn_ms: u64,
     /// The next look at the seat the local player is getting into ([`Client::jack_guard`]).
     next_jack_check_ms: u64,
+    /// When each remote player's gunfire last sent this game's pedestrians running.
+    scared_by: HashMap<u16, u64>,
     /// States of the vehicle we sit in sent since the last report, and when the next report is.
     my_vehicle_sent: u32,
     /// The last cars the local player sat in: never removed to make room for a copy.
@@ -456,6 +462,7 @@ impl Client {
             remotes: BTreeMap::new(),
             next_vehicle_warn_ms: 0,
             next_jack_check_ms: 0,
+            scared_by: HashMap::new(),
             my_vehicle_sent: 0,
             used_vehicles: Vec::new(),
             next_vehicle_report_ms: 0,
@@ -2398,13 +2405,24 @@ impl Client {
             Some(Slot::Live { entity, .. }) => Some(*entity),
             _ => None,
         };
+        let now_ms = self.now_ms();
+        let scare = ped.is_some() && self.scared_by.get(&player).is_none_or(|t| now_ms >= t + SCARE_EVERY_MS);
         let mut g = self.game.borrow_mut();
         match ped {
             Some(p) => {
                 let at = g.entity_pos(p).map_or(from, |q| combat::muzzle(q, to));
                 g.fire_shot(p, at, to, weapon);
+                if scare {
+                    // The people around the shooter run, here as on its own screen (ReVIved-MP's A116).
+                    g.scare_peds(p, at, SCARE_RADIUS_M);
+                }
             }
             None => g.fire_shot([0, 0], from, to, weapon),
+        }
+        drop(g);
+        if scare {
+            self.scared_by.retain(|_, t| now_ms < *t + 60_000);
+            self.scared_by.insert(player, now_ms);
         }
     }
 
