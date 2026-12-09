@@ -49,6 +49,8 @@ pub mod flags {
     pub const RAGDOLL: u16 = 1024;
     /// Pointing (the point key held, on foot): copies play the pointing gesture.
     pub const POINTING: u16 = 2048;
+    /// Climbing or vaulting (the game's own reads): copies climb.
+    pub const CLIMBING: u16 = 4096;
 }
 
 /// [`EntityState::flags`].

@@ -98,3 +98,32 @@ the proto round trip, caps and refusals, and the fuzz generator.
 **In game:** both players on protocol 12. Get in a car with an unusual paint: the other player's
 `vimp.log` has "car look: a replica has its owner's N fitted items" and the colour matches on their
 screen. "items off after N passes" means some items did not take on that copy.
+
+## 4. Jump, climb, crouch, standing on things (their A102)
+
+**Their finding** ([a102 task](https://github.com/DerpyLeader/ReVIved-MP/blob/main/tasks/a102-jump-climb-vault-crouch-a-80f5.md),
+results in [a93-viewer-tests.md](https://github.com/DerpyLeader/ReVIved-MP/blob/main/docs/findings/a93-viewer-tests.md),
+"jump/climb/height"): they have no better jump command than vimp. They use the same TASK_JUMP and
+TASK_CLIMB, and how the jump looks on the copy was never checked. What made "standing on a car"
+match was a **height rule**: a copy more than 0.45 m above or below its player, within 3 m, for
+0.4 s while the player is not jumping, climbing or falling, is put at the player's spot; a second
+fix within 2 s pins it there while the player stands. A body on a car roof then matched its
+player's height. They also read **climbing or vaulting** as one flag and replay it with TASK_CLIMB,
+and hold a crouched, still body with a **timed duck** (2.6 s), given again every 2 s.
+
+**vimp:**
+- `motion::HeightRule` in `drive_on_foot` (remote players and ped clones), not while the copy is
+  down or mid-jump;
+- new state flag `CLIMBING` (IS_PED_CLIMBING or IS_PED_VAULTING on the sender); copies get
+  TASK_CLIMB on its rising edge and are not re-tasked for 1.5 s;
+- `ped_crouch` gives TASK_DUCK 2600 ms, and a crouched copy standing still gets it again every
+  2 s (a walk task had replaced the open-ended duck);
+- vimp already held off re-tasking for 0.8 s after a jump (what their copies also needed).
+
+**Tests:** `motion::tests::a_copy_off_its_players_height_is_put_there_then_pinned`,
+`gait_hold_tests::climbs_heights_and_ducks` (one climb per edge, the copy put on the roof after
+0.4 s, ducks at 0, 2 and 4 s).
+
+**In game:** stand on a car roof: the other player's copy of you is up there within half a second.
+Climb a wall or vault a fence: the copy climbs. With `stance_sync = 1`, crouch and stand still: the
+copy stays crouched. Jumps: still the open question vimp's log already tracks ("rose N m").

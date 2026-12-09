@@ -176,6 +176,55 @@ pub fn foot_plan(cfg: &MotionConfig, t: &PlayerState, cur: [f32; 3]) -> FootPlan
     FootPlan { behind, side, snap, blend }
 }
 
+/// A crouched copy standing still is told to duck for this long ...
+pub const DUCK_MS: u32 = 2600;
+/// ... again this often (a timed duck, re-issued, as ReVIved-MP's A102 holds a crouched body).
+pub const DUCK_EVERY_MS: u64 = 2000;
+
+/// A copy on foot at another height than its player (they stand on a car, a wall, a roof the copy
+/// walked around or under): put at its player's spot once it has been off for a while, and kept
+/// there while its player stands if that happens twice in a row (what it should stand on is not
+/// there in this game). After ReVIved-MP's A102 (DerpyLeader): 0.45 m for 0.4 s within 3 m,
+/// pinned on a second fix within 2 s; a body on a car roof then matched its player's height.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HeightRule {
+    off_since: Option<u64>,
+    last_fix: Option<u64>,
+    pub pinned: bool,
+}
+
+impl HeightRule {
+    pub const OFF_M: f32 = 0.45;
+    pub const OFF_MS: u64 = 400;
+    pub const NEAR_M: f32 = 3.0;
+    pub const AGAIN_MS: u64 = 2000;
+    /// A pinned copy is put back once this far off (m, height or ground).
+    pub const PIN_SLACK_M: f32 = 0.15;
+    pub const PIN_SLACK_GROUND_M: f32 = 0.3;
+
+    /// Whether to put the copy at its player's spot now. `airborne`: its player jumps, climbs or
+    /// falls; `speed`: its player's ground speed; `dz`, `ground`: the copy's height and ground
+    /// distance from its player.
+    pub fn update(&mut self, airborne: bool, speed: f32, dz: f32, ground: f32, now_ms: u64) -> bool {
+        if airborne || speed > 0.5 {
+            self.pinned = false;
+        }
+        if !airborne && dz > Self::OFF_M && ground < Self::NEAR_M {
+            self.off_since.get_or_insert(now_ms);
+        } else {
+            self.off_since = None;
+        }
+        let fix = self.off_since.is_some_and(|s| now_ms.saturating_sub(s) >= Self::OFF_MS);
+        if fix {
+            self.pinned = self.last_fix.is_some_and(|t| now_ms.saturating_sub(t) < Self::AGAIN_MS) && speed <= 0.5;
+            self.last_fix = Some(now_ms);
+            self.off_since = None;
+            return true;
+        }
+        self.pinned && (dz > Self::PIN_SLACK_M || ground > Self::PIN_SLACK_GROUND_M)
+    }
+}
+
 /// Sender side: a jump from the local player's motion (IS_PED_JUMPING never reads true on this
 /// build). The flag is held for `HOLD_MS` so a lost packet does not lose the jump.
 #[derive(Debug, Clone, Copy, Default)]
@@ -734,6 +783,31 @@ mod tests {
         let c = MotionConfig { lookahead_s: 0.5, ..Default::default() };
         let g = ped_goal(&c, &ps([4.0, -2.0, 3.0]));
         assert_eq!(g, [12.0, 19.0, 30.0]);
+    }
+
+    #[test]
+    fn a_copy_off_its_players_height_is_put_there_then_pinned() {
+        let mut h = HeightRule::default();
+        // On a roof 1.3 m up, standing: not at once, after 0.4 s.
+        assert!(!h.update(false, 0.0, 1.3, 0.5, 0));
+        assert!(!h.update(false, 0.0, 1.3, 0.5, 300));
+        assert!(h.update(false, 0.0, 1.3, 0.5, 400));
+        assert!(!h.pinned, "once: not pinned");
+        // Fell off again (nothing to stand on here): fixed again within 2 s, now pinned.
+        assert!(!h.update(false, 0.0, 1.3, 0.1, 500));
+        assert!(h.update(false, 0.0, 1.3, 0.1, 900));
+        assert!(h.pinned);
+        assert!(h.update(false, 0.0, 0.2, 0.0, 950), "pinned: kept at the spot");
+        assert!(!h.update(false, 0.0, 0.1, 0.1, 1000), "within the slack");
+        // Their player walks off or jumps: no longer pinned.
+        assert!(!h.update(false, 1.4, 0.2, 0.0, 1100));
+        assert!(!h.pinned);
+        // Not while airborne, nor far away (that is the snap's work).
+        let mut h = HeightRule::default();
+        assert!(!h.update(true, 0.0, 2.0, 0.0, 0));
+        assert!(!h.update(true, 0.0, 2.0, 0.0, 1000));
+        assert!(!h.update(false, 0.0, 2.0, 5.0, 2000));
+        assert!(!h.update(false, 0.0, 2.0, 5.0, 3000));
     }
 
     #[test]

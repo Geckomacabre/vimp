@@ -1293,6 +1293,10 @@ impl Game for LarpGame {
         if self.flag("IS_PED_JUMPING", ped) {
             fl |= flags::JUMPING;
         }
+        // Climbing and vaulting both play as a climb on copies (ReVIved-MP's A102 reads both).
+        if self.flag("IS_PED_CLIMBING", ped) || self.flag("IS_PED_VAULTING", ped) {
+            fl |= flags::CLIMBING;
+        }
         if self.flag("IS_ENTITY_DEAD", ped) {
             fl |= flags::DEAD;
         }
@@ -1453,14 +1457,20 @@ impl Game for LarpGame {
         }
     }
 
-    /// Crouch: TASK_DUCK(ped, -1) (open-ended, as the title's scripts pass it); stand: CLEAR_PED_TASKS
-    /// (the walk tasks take over again).
+    /// Crouch: TASK_DUCK(ped, ms) for a little longer than the client re-issues it while the copy
+    /// stands (a walk task replaces it, and it ends by itself when no longer asked for); stand:
+    /// CLEAR_PED_TASKS (the walk tasks take over again).
     fn ped_crouch(&mut self, ped: GameRef, on: bool) {
         if on {
-            self.n.call("TASK_DUCK", &[ped[0], ped[1], (-1i64) as u64]);
+            self.n.call("TASK_DUCK", &[ped[0], ped[1], u64::from(vimp_client::motion::DUCK_MS)]);
         } else {
             self.n.call("CLEAR_PED_TASKS", &[ped[0], ped[1], 1, 0]);
         }
+    }
+
+    /// TASK_CLIMB(ped, 0): the game's climb-or-vault, as for a jump (3 cells).
+    fn ped_climb(&mut self, ped: GameRef) {
+        self.n.call("TASK_CLIMB", &[ped[0], ped[1], 0]);
     }
 
     fn ped_face(&mut self, ped: GameRef, heading: f32) {

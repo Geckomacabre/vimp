@@ -23,6 +23,9 @@ pub struct StubEntity {
     pub task: Option<([f32; 3], f32)>,
     pub tasks: u32,
     pub jumps: u32,
+    /// Climbs (`ped_climb`) and ducks (`ped_crouch(true)`) it was told.
+    pub climbs: u32,
+    pub ducks: u32,
     /// Stance: knocked down (`ped_down`), how often, and crouched (`ped_crouch`).
     pub down: bool,
     pub downs: u32,
@@ -151,6 +154,8 @@ impl StubGame {
                 task: None,
                 tasks: 0,
                 jumps: 0,
+                climbs: 0,
+                ducks: 0,
                 down: false,
                 downs: 0,
                 crouched: false,
@@ -306,9 +311,15 @@ impl Game for StubGame {
             e.downs += u32::from(down);
         }
     }
+    fn ped_climb(&mut self, ped: GameRef) {
+        if let Some(e) = self.entities.get_mut(&ped) {
+            e.climbs += 1;
+        }
+    }
     fn ped_crouch(&mut self, ped: GameRef, on: bool) {
         if let Some(e) = self.entities.get_mut(&ped) {
             e.crouched = on;
+            e.ducks += u32::from(on);
         }
     }
     fn ped_face(&mut self, ped: GameRef, heading: f32) {

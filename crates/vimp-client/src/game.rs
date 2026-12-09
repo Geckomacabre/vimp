@@ -78,6 +78,8 @@ pub trait Game {
     }
     /// Makes a remote ped jump.
     fn ped_jump(&mut self, _ped: GameRef) {}
+    /// Makes a remote ped climb or vault what is in front of it.
+    fn ped_climb(&mut self, _ped: GameRef) {}
     /// Knocks a remote ped down (its player fell: ragdoll) or lets it get up again.
     fn ped_down(&mut self, _ped: GameRef, _down: bool) {}
     /// Makes a remote ped crouch, or stand again.

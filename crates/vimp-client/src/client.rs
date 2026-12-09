@@ -166,9 +166,15 @@ struct Foot {
     off_since: Option<u64>,
     was_jumping: bool,
     jump_until_ms: u64,
-    /// Stance (`stance_sync`): knocked down as its player fell, crouched.
+    /// The CLIMBING flag last seen.
+    was_climbing: bool,
+    /// Kept at its player's height (on a car, a wall: [`motion::HeightRule`]).
+    height: motion::HeightRule,
+    /// Stance (`stance_sync`): knocked down as its player fell, crouched; the next duck while it
+    /// stands crouched.
     down: bool,
     crouched: bool,
+    duck_next_ms: u64,
 }
 
 /// A remote player's ped getting into (`net` the vehicle's net id, `seat`) or out of (`leaving`)
@@ -244,6 +250,8 @@ impl Remote {
 
 /// A replayed jump is left alone this long (ms).
 const JUMP_PLAY_MS: u64 = 800;
+/// A climb or vault plays this long before the copy is re-tasked.
+const CLIMB_PLAY_MS: u64 = 1500;
 /// A moving ped changes gait (run <-> sprint, catch-up) only once the new one has been wanted this
 /// long: faster gaits after GAIT_UP_MS, slower ones after GAIT_HOLD_MS. Each change re-tasks it at another move blend, and the game starts the locomotion over:
 /// a runner trailing by about the catch-up distance flipped gait every few frames and stood still
@@ -2166,6 +2174,7 @@ impl Client {
                         if crouch != r.foot.crouched {
                             g.ped_crouch(entity, crouch);
                             r.foot.crouched = crouch;
+                            r.foot.duck_next_ms = now_ms + motion::DUCK_EVERY_MS;
                         }
                     }
                     // Pointing as its player does, on foot and up.
@@ -2981,6 +2990,9 @@ fn drive_on_foot(g: &mut dyn Game, mc: &MotionConfig, r: &mut Foot, ped: GameRef
     let jumping = t.has(flags::JUMPING);
     let jump_edge = mc.jumps && jumping && !r.was_jumping;
     r.was_jumping = jumping;
+    let climbing = t.has(flags::CLIMBING);
+    let climb_edge = mc.jumps && climbing && !r.was_climbing;
+    r.was_climbing = climbing;
     let in_jump = now_ms < r.jump_until_ms;
     let plan = cur.map(|c| motion::foot_plan(mc, t, c));
     let err = cur.map_or(f32::MAX, |c| dist(c, t.pos));
@@ -3006,6 +3018,12 @@ fn drive_on_foot(g: &mut dyn Game, mc: &MotionConfig, r: &mut Foot, ped: GameRef
         r.jump_until_ms = 0;
         return true;
     }
+    if climb_edge {
+        g.ped_climb(ped);
+        r.jump_until_ms = now_ms + CLIMB_PLAY_MS;
+        r.next_task_ms = 0;
+        return false;
+    }
     if jump_edge {
         g.ped_jump(ped);
         r.jump_until_ms = now_ms + JUMP_PLAY_MS;
@@ -3014,6 +3032,19 @@ fn drive_on_foot(g: &mut dyn Game, mc: &MotionConfig, r: &mut Foot, ped: GameRef
     }
     if in_jump {
         return false;
+    }
+    // At another height than its player for a moment (they stand on something): put there.
+    if let Some(c) = cur.filter(|_| !r.down) {
+        let airborne = jumping || climbing || t.vel[2].abs() > 1.5;
+        let ground = ((c[0] - t.pos[0]).powi(2) + (c[1] - t.pos[1]).powi(2)).sqrt();
+        if r.height.update(airborne, motion::horizontal_speed(t.vel), (c[2] - t.pos[2]).abs(), ground, now_ms) {
+            g.place_ped(ped, t);
+            r.moving = false;
+            r.blend = None;
+            r.pending = None;
+            r.next_task_ms = 0;
+            return true;
+        }
     }
     let mut blend = plan.and_then(|p| p.blend);
     match (blend, r.blend) {
@@ -3042,6 +3073,14 @@ fn drive_on_foot(g: &mut dyn Game, mc: &MotionConfig, r: &mut Foot, ped: GameRef
         Some(b) => g.ped_go(ped, motion::ped_goal(mc, t), b, t),
         // Just stopped, or standing off the spot: walk to exactly where they stand.
         None if r.moving || err > 0.6 => g.ped_go(ped, t.pos, motion::WALK, t),
+        // Crouched and still: a timed duck, again before it runs out (a walk task replaces it).
+        None if r.crouched && !r.down => {
+            if now_ms >= r.duck_next_ms {
+                g.ped_crouch(ped, true);
+                r.duck_next_ms = now_ms + motion::DUCK_EVERY_MS;
+            }
+            g.ped_face(ped, t.heading);
+        }
         None => g.ped_face(ped, t.heading),
     }
     r.moving = moving;
@@ -3341,6 +3380,39 @@ mod hide_tests {
 mod gait_hold_tests {
     use super::*;
     use crate::stub::StubGame;
+
+    /// A climb is replayed once on its rising edge; a copy below its player standing on a car is
+    /// put up there; a crouched copy standing still is told to duck again every DUCK_EVERY_MS.
+    #[test]
+    fn climbs_heights_and_ducks() {
+        let mut g = StubGame::new(5, [0.0; 3]);
+        let ped = g.player.unwrap();
+        let mc = MotionConfig::default();
+        let mut r = Foot { placed: true, ..Default::default() };
+        let climb = PlayerState { pos: [0.0, 0.0, 0.0], flags: flags::CLIMBING, ..Default::default() };
+        drive_on_foot(&mut g, &mc, &mut r, ped, &climb, Some([0.0, 0.0, 0.0]), 0);
+        drive_on_foot(&mut g, &mc, &mut r, ped, &climb, Some([0.0, 0.0, 0.0]), 100);
+        assert_eq!(g.entities[&ped].climbs, 1, "once per climb");
+        // On a car roof 1.3 m up, standing; the copy stays on the ground next to it.
+        let roof = PlayerState { pos: [0.0, 0.0, 1.3], ..Default::default() };
+        let snaps = g.entities[&ped].snaps;
+        let mut now = 2000;
+        let mut placed = false;
+        while now <= 2500 && !placed {
+            placed = drive_on_foot(&mut g, &mc, &mut r, ped, &roof, Some([0.3, 0.0, 0.0]), now);
+            now += 50;
+        }
+        assert!(placed && now > 2400, "put up there after 0.4 s (at {now})");
+        assert_eq!(g.entities[&ped].snaps, snaps + 1);
+        assert_eq!(g.entities[&ped].pos[2], 1.3);
+        // Crouched and still.
+        let mut r = Foot { placed: true, crouched: true, ..Default::default() };
+        let still = PlayerState { pos: [0.0, 0.0, 0.0], ..Default::default() };
+        for t in (0..=4100).step_by(100) {
+            drive_on_foot(&mut g, &mc, &mut r, ped, &still, Some([0.0, 0.0, 0.0]), 10_000 + t);
+        }
+        assert_eq!(g.entities[&ped].ducks, 3, "at 0, 2 and 4 s");
+    }
 
     /// A runner whose copy hovers around the catch-up distance keeps one gait: a change is made
     /// only after it has been wanted for GAIT_HOLD_MS.
