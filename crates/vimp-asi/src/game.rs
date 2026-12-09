@@ -1588,6 +1588,10 @@ impl gadget::PropGame for LarpGame {
         e != [0, 0] && self.flag("DOES_ENTITY_EXIST", e)
     }
 
+    fn valid(&mut self, model: u64) -> Option<bool> {
+        self.n.call("IS_MODEL_VALID", &[model]).map(|r| r[0] & 0xFF != 0)
+    }
+
     /// An object at the copy (the attach moves it to the hand).
     fn make(&mut self, model: u64, at: GameRef) -> Ticket {
         let pos = self.coords(at).unwrap_or([0.0; 3]);

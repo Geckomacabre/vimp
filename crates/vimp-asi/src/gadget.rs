@@ -7,8 +7,8 @@
 //! goes when the held weapon changes, when the copy is removed or gone, and when vimp unloads.
 //!
 //! The objects come from vimp's spawn queue (the title's own object wrapper, which streams the
-//! model itself). Model keys: the 64-bit model key first; should the game refuse it, the name's
-//! joaat (the asset index's hash) once.
+//! model itself). Model keys: the 64-bit model key, else the name's joaat (the asset index's
+//! hash), whichever IS_MODEL_VALID accepts first; should the game still refuse it, the other once.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -46,6 +46,14 @@ pub fn prop_models(weapon: u32) -> Option<[u64; 2]> {
     prop_name(weapon).map(|n| [model_key(n), u64::from(joaat(n))])
 }
 
+const KEY_NAMES: [&str; 2] = ["model key", "joaat"];
+
+/// The first of `models` from `from` on that the game does not call invalid (unknown counts as
+/// worth a try).
+fn first_valid(g: &mut dyn PropGame, models: &[u64; 2], from: usize) -> Option<usize> {
+    (from..models.len()).find(|&i| g.valid(models[i]) != Some(false))
+}
+
 /// ATTACH_ENTITY_TO_ENTITY's 14 cells as the scripts pass them for a hand prop: the object (2),
 /// the ped (2), the bone index, the offset and the rotation (a Vector3 each, 2 cells, zero), then
 /// 0, 0, 0, 0 and rotation order 2.
@@ -61,6 +69,8 @@ pub fn collision_off_args(obj: GameRef) -> [u64; 5] {
 /// What the props need from the game.
 pub trait PropGame {
     fn exists(&mut self, e: GameRef) -> bool;
+    /// IS_MODEL_VALID(model); None: not known.
+    fn valid(&mut self, model: u64) -> Option<bool>;
     /// Asks for an object of `model` at the ped.
     fn make(&mut self, model: u64, at: GameRef) -> Ticket;
     /// None while it is being made; the object, or why there is none.
@@ -110,9 +120,18 @@ impl GadgetProps {
             g.log(&format!("vimp: gadget: no {} prop for a player's copy: {MAX_PROPS} copies have one already", what(weapon)));
             return true;
         }
-        let ticket = g.make(models[0], ped);
-        self.props.insert(ped, Prop { weapon, state: State::Making { ticket, model: 0 } });
-        g.log(&format!("vimp: gadget: making the {} prop ({:#x}) for a player's copy holding {weapon:#010x}", what(weapon), models[0]));
+        let Some(i) = first_valid(g, &models, 0) else {
+            g.log(&format!(
+                "vimp: gadget: the {} prop for a player's copy failed: no valid model ({:#x}, {:#x})",
+                what(weapon),
+                models[0],
+                models[1]
+            ));
+            return true;
+        };
+        let ticket = g.make(models[i], ped);
+        self.props.insert(ped, Prop { weapon, state: State::Making { ticket, model: i } });
+        g.log(&format!("vimp: gadget: making the {} prop ({:#x}, the {}) for a player's copy holding {weapon:#010x}", what(weapon), models[i], KEY_NAMES[i]));
         true
     }
 
@@ -153,10 +172,12 @@ impl GadgetProps {
             let name = what(p.weapon);
             match r {
                 Err(why) => {
-                    let next = model + 1;
-                    match prop_models(p.weapon).and_then(|m| m.get(next).copied()) {
-                        Some(key) if g.exists(ped) => {
-                            g.log(&format!("vimp: gadget: the {name} prop failed with model {:#x} ({why}); trying {key:#x}", prop_models(p.weapon).map_or(0, |m| m[model])));
+                    let models = prop_models(p.weapon).unwrap_or([0; 2]);
+                    let next = if g.exists(ped) { first_valid(g, &models, model + 1) } else { None };
+                    match next {
+                        Some(next) => {
+                            let key = models[next];
+                            g.log(&format!("vimp: gadget: the {name} prop failed with the {} {:#x} ({why}); trying the {} {key:#x}", KEY_NAMES[model], models[model], KEY_NAMES[next]));
                             let ticket = g.make(key, ped);
                             self.props.insert(ped, Prop { weapon: p.weapon, state: State::Making { ticket, model: next } });
                         }
@@ -236,6 +257,7 @@ mod tests {
         asked: Vec<(Ticket, u64)>,
         done: HashMap<Ticket, Result<GameRef, String>>,
         live: std::collections::HashSet<GameRef>,
+        invalid: std::collections::HashSet<u64>,
         attached: Vec<(GameRef, GameRef)>,
         removed: Vec<GameRef>,
         lines: Vec<String>,
@@ -244,6 +266,9 @@ mod tests {
     impl PropGame for Fake {
         fn exists(&mut self, e: GameRef) -> bool {
             self.live.contains(&e)
+        }
+        fn valid(&mut self, model: u64) -> Option<bool> {
+            Some(!self.invalid.contains(&model))
         }
         fn make(&mut self, model: u64, _at: GameRef) -> Ticket {
             self.next += 1;
@@ -357,6 +382,27 @@ mod tests {
         assert_eq!(g.asked.len(), 2, "not a third time");
         assert_eq!(p.len(), 0);
         assert!(g.lines.last().unwrap().contains("failed: refused"));
+    }
+
+    #[test]
+    fn the_first_valid_model_is_used() {
+        let mut g = Fake::default();
+        g.live.insert(PED);
+        let m = prop_models(BINOCULARS).unwrap();
+        g.invalid.insert(m[0]);
+        let mut p = GadgetProps::default();
+        p.set(&mut g, PED, BINOCULARS);
+        assert_eq!(g.asked, vec![(1, m[1])], "the model key invalid: joaat");
+        assert!(g.lines[0].contains("the joaat"));
+        // Refused anyway: nothing valid is left, so no third try.
+        g.done.insert(1, Err("refused".into()));
+        p.pump(&mut g, Instant::now());
+        assert_eq!(g.asked.len(), 1);
+        assert_eq!(p.len(), 0);
+        g.invalid.insert(m[1]);
+        assert!(p.set(&mut g, PED, BINOCULARS), "still a gadget");
+        assert_eq!(g.asked.len(), 1, "neither valid: nothing asked");
+        assert!(g.lines.last().unwrap().contains("no valid model"));
     }
 
     #[test]
