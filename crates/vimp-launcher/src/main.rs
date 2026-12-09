@@ -20,6 +20,7 @@ use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Rect, RichText, 
 use vimp_launcher::browser::{Browser, Status, Verdict, key_of, resolve};
 use vimp_launcher::launch::{Console, KEEP_RAM_MAX, LaunchSpec, Mode, Outcome, Running, Said, clean_name, newest_log, parse_line};
 use vimp_launcher::list::{self, Row, SortBy};
+use vimp_launcher::master;
 use vimp_launcher::pack::{self, PackReport};
 use vimp_launcher::query::TIMEOUT;
 use vimp_launcher::saves::{self, Found, Imported, Layout, When};
@@ -273,6 +274,12 @@ struct App {
     show_output: bool,
     /// A Connect waiting for the server's status: (target, since).
     pending: Option<(String, Instant)>,
+    /// The master list being read, when it was last asked for, and why it could not be read.
+    master_rx: Option<mpsc::Receiver<Result<Vec<vimp_proto::master::Listed>, String>>>,
+    master_read: Option<Instant>,
+    master_error: Option<String>,
+    /// A join link being looked up: (its id, the answer).
+    join_rx: Option<(String, mpsc::Receiver<Result<std::net::SocketAddrV4, String>>)>,
     upd: Upd,
     upd_rx: Option<mpsc::Receiver<UpdMsg>>,
     /// The newest release: version and protocol (once a check has read it).
@@ -328,6 +335,8 @@ struct Args {
     size: Option<[f32; 2]>,
     pos: Option<[f32; 2]>,
     after_update: Option<String>,
+    /// A `vimp://join/<id>` link (the launcher started from a browser).
+    link: Option<String>,
 }
 
 fn args() -> Args {
@@ -358,6 +367,7 @@ fn args() -> Args {
                 })
             }
             s if s == update::AFTER_UPDATE => a.after_update = Some(it.next().unwrap_or_default()),
+            s if master::link_arg(&[s.to_string()]).is_some() => a.link = master::link_arg(&[s.to_string()]),
             _ => {}
         }
     }
@@ -424,6 +434,10 @@ impl App {
             toast: None,
             show_output: false,
             pending: None,
+            master_rx: None,
+            master_read: None,
+            master_error: None,
+            join_rx: None,
             upd: if demo.is_some() { Upd::UpToDate } else { Upd::Checking("starting".into(), 0.0) },
             upd_rx: None,
             latest: None,
@@ -501,7 +515,119 @@ impl App {
             app.message = Some((format!("the launcher was updated (from {})", if from.is_empty() { "an older one" } else { from }), GREEN));
         }
         app.check_updates(a.after_update.is_some());
+        app.register_links();
+        if let Some(l) = &a.link {
+            app.page = Page::Servers;
+            app.open_link(l);
+        }
         app
+    }
+
+    /// `vimp://` links open this launcher (registered again when it has moved). Real starts only:
+    /// never the demo or a screenshot run.
+    fn register_links(&mut self) {
+        let Some(exe) = self.self_exe.clone() else { return };
+        let path = exe.display().to_string();
+        if self.demo.is_some() || self.settings.url_scheme == path {
+            return;
+        }
+        match master::register_url_scheme(&exe) {
+            Ok(()) => {
+                self.settings.url_scheme = path;
+                self.changed();
+            }
+            Err(e) => self.message = Some((e, AMBER)),
+        }
+    }
+
+    /// The master list's address (the setting, else vimp's).
+    fn master(&self) -> Result<String, String> {
+        master::master_url(&self.settings.master_url)
+    }
+
+    /// A join link's id, if `text` is one (`vimp://join/<id>` or this master's `/join/<id>`).
+    fn link_id(&self, text: &str) -> Option<String> {
+        vimp_proto::master::join_id(text, &self.master().ok()?)
+    }
+
+    /// Is `text` something Connect understands: an address, a code or a join link?
+    fn joinable(&self, text: &str) -> bool {
+        self.demo.is_some() || key_of(text, self.settings.port).is_some() || self.link_id(text).is_some()
+    }
+
+    /// Opens a join link: the listed server's address if it is known, else the master is asked.
+    fn open_link(&mut self, text: &str) {
+        let Some(id) = self.link_id(text) else {
+            self.message = Some(("not a vimp join link".into(), RED));
+            return;
+        };
+        if let Some(addr) = self.browser.by_join_id(&id).and_then(|e| e.addr) {
+            self.connect_to(&addr.to_string());
+            return;
+        }
+        match self.master() {
+            Ok(m) => {
+                self.message = Some(("looking up the join link...".into(), AMBER));
+                self.join_rx = Some((id.clone(), master::spawn_join(m, id)));
+            }
+            Err(e) => self.message = Some((e, RED)),
+        }
+    }
+
+    /// Reads the master list again if it is due (at most once a minute).
+    fn read_master(&mut self, force: bool) {
+        if self.demo.is_some() || self.master_rx.is_some() {
+            return;
+        }
+        if !force && self.master_read.is_some_and(|t| t.elapsed() < master::LIST_EVERY) {
+            return;
+        }
+        self.master_read = Some(Instant::now());
+        match self.master() {
+            Ok(m) => self.master_rx = Some(master::spawn_list(m)),
+            Err(e) => self.master_error = Some(e),
+        }
+    }
+
+    fn poll_master(&mut self) {
+        let now = Instant::now();
+        if let Some(rx) = &self.master_rx {
+            match rx.try_recv() {
+                Ok(r) => {
+                    self.master_rx = None;
+                    match r {
+                        Ok(list) => {
+                            self.master_error = None;
+                            let rv = resolve(&self.rendezvous());
+                            self.browser.set_master(list, rv, now);
+                        }
+                        Err(e) => self.master_error = Some(e),
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => self.master_rx = None,
+            }
+        }
+        if let Some((id, rx)) = &self.join_rx {
+            let id = id.clone();
+            match rx.try_recv() {
+                Ok(r) => {
+                    self.join_rx = None;
+                    match r {
+                        Ok(addr) => {
+                            self.browser.ensure(&addr.to_string());
+                            if let Some(e) = self.browser.entries.iter_mut().find(|e| e.target == addr.to_string()) {
+                                e.join_id = Some(id);
+                            }
+                            self.connect_to(&addr.to_string());
+                        }
+                        Err(e) => self.message = Some((format!("join link: {e}"), RED)),
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => self.join_rx = None,
+            }
+        }
     }
 
 
@@ -620,6 +746,7 @@ impl App {
         self.browser.default_port = self.settings.port;
         self.browser.refresh(rv, self.settings.show_public, &keep, Instant::now());
         self.refreshed = Some(Instant::now());
+        self.read_master(false);
     }
 
     fn spec(&self, mode: Mode) -> LaunchSpec {
@@ -750,6 +877,7 @@ impl App {
         }
         self.poll_updates();
         self.poll_saves();
+        self.poll_master();
         let now = Instant::now();
         if let Some(g) = self.game.as_mut()
             && let Some(mut o) = g.poll()
@@ -897,6 +1025,10 @@ impl App {
 
     /// Connect pressed on a server (or typed in Direct connect).
     fn connect_to(&mut self, target: &str) {
+        if self.demo.is_none() && key_of(target, self.settings.port).is_none() && self.link_id(target).is_some() {
+            self.open_link(target);
+            return;
+        }
         let key = if self.demo.is_some() { Some(target.trim().to_string()) } else { key_of(target, self.settings.port) };
         let Some(key) = key else {
             self.message = Some((format!("not an address or code: {}", target.trim()), RED));
@@ -1100,7 +1232,7 @@ impl App {
             ui.painter().rect_filled(card, CornerRadius::same(4), glass(245));
             let p = ui.painter().clone();
             p.text(card.min + vec2(32.0, 30.0), Align2::LEFT_TOP, "Direct connect", font(24.0), TEXT);
-            p.text(card.min + vec2(32.0, 66.0), Align2::LEFT_TOP, "An address (ip:port), an address code or a room code.", font(14.0), DIM);
+            p.text(card.min + vec2(32.0, 66.0), Align2::LEFT_TOP, "An address (ip:port), an address code, a room code or a join link.", font(14.0), DIM);
             let field = Rect::from_min_size(card.min + vec2(32.0, 100.0), vec2(card.width() - 64.0, 40.0));
             let resp = input_box(ui, field, &mut self.direct, "ip:port, address code or room code", self.settings.streamer, 16.0);
             if self.direct.is_empty() && !self.settings.streamer {
@@ -1109,7 +1241,7 @@ impl App {
             let pw = Rect::from_min_size(field.left_bottom() + vec2(0.0, 12.0), field.size());
             input_box(ui, pw, &mut self.password, "Password (if it has one)", true, 16.0);
             let typed = self.direct.trim().to_string();
-            let valid = !typed.is_empty() && (self.demo.is_some() || key_of(&typed, self.settings.port).is_some());
+            let valid = !typed.is_empty() && self.joinable(&typed);
             if !typed.is_empty() && !valid {
                 p.text(pos2(card.left() + 32.0, pw.bottom() + 14.0), Align2::LEFT_TOP, "not an address or code", font(13.5), AMBER);
             }
@@ -1324,7 +1456,7 @@ impl App {
         let resp = input_box(ui, search, &mut f.search, "Search or type > and enter an IP address", masked, 17.0);
         let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         if let Some(t) = list::direct_text(&self.settings.filters.search).map(str::to_string) {
-            let valid = !t.is_empty() && (self.demo.is_some() || key_of(&t, self.settings.port).is_some());
+            let valid = !t.is_empty() && self.joinable(&t);
             let hint = if t.is_empty() {
                 "type an address or code, then Enter"
             } else if valid {
@@ -1395,6 +1527,7 @@ impl App {
         for r in self.all_rows() {
             secrets.push(r.key.clone());
             secrets.extend(r.address.split_whitespace().map(str::to_string));
+            secrets.extend(r.join_id.clone());
         }
         secrets.extend(self.settings.favourites.iter().chain(self.settings.recent.iter()).map(|s| s.target.clone()));
         secrets.push(self.direct.clone());
@@ -1613,27 +1746,19 @@ impl App {
                     (Page::Favourites, _) => ("No favourites yet", "Press the heart on a server to keep it here.".into()),
                     (Page::History, _) => ("Nothing played yet", "Servers you join show up here.".into()),
                     (_, Source::Lan) => ("No servers on your network", "A game that hosts (F7 > Host, or Host a server on Home) shows up here.".into()),
-                    _ if !self.settings.show_public || self.rendezvous().trim().is_empty() => (
-                        "Internet servers are off",
-                        "The internet list comes from a rendezvous service: set one in Settings and turn on the public list.".into(),
-                    ),
+                    _ if self.master_error.is_some() => ("The internet list could not be read", self.master_error.clone().unwrap_or_default()),
+                    _ if self.master_rx.is_some() => ("Reading the internet list...", "Servers show up as they answer.".into()),
                     _ => ("No servers listed right now", "Refresh in a moment, or host your own.".into()),
                 }
             };
             ui.label(RichText::new(head).font(font(22.0)).color(TEXT));
             ui.add_space(6.0);
             ui.label(RichText::new(body).color(DIM).size(15.0));
-            if total == 0 && self.page == Page::Servers && self.source != Source::Lan && !self.settings.show_public {
+            if total == 0 && self.page == Page::Servers && self.source != Source::Lan && self.master_error.is_some() {
                 ui.add_space(14.0);
                 let (b, _) = ui.allocate_exact_size(vec2(240.0, 40.0), Sense::hover());
-                if theme::flat_button(ui, b, "show-internet", Some(Icon::Globe), "Show internet servers", Some(ACCENT), 15.0, true).clicked() {
-                    self.settings.show_public = true;
-                    self.changed();
-                    if self.rendezvous().trim().is_empty() {
-                        self.set_page(Page::Settings);
-                    } else {
-                        self.refresh();
-                    }
+                if theme::flat_button(ui, b, "retry-internet", Some(Icon::Globe), "Try again", Some(ACCENT), 15.0, true).clicked() {
+                    self.read_master(true);
                 }
             }
         });
@@ -1896,6 +2021,13 @@ impl App {
         if theme::flat_button(ui, copy, "copy", None, "Copy", None, 13.5, true).on_hover_text(tip).clicked() {
             ui.ctx().copy_text(key.clone());
             self.message = Some((if streamer { "copied (not shown: streamer mode)".into() } else { format!("copied {key}") }, GREEN));
+        }
+        if let (Some(id), Ok(m)) = (r.join_id.clone(), self.master()) {
+            let link = Rect::from_min_size(pos2(copy.right() + 8.0, cy - 14.0), vec2(96.0, 28.0));
+            if theme::flat_button(ui, link, "copy-link", None, "Copy link", None, 13.5, true).on_hover_text("Copy the server's join link (it opens the vimp launcher)").clicked() {
+                ui.ctx().copy_text(vimp_proto::master::join_url(&m, &id));
+                self.message = Some(("copied the join link".into(), GREEN));
+            }
         }
         let mut y = head.bottom() + 12.0;
         if let Verdict::Mismatch { server, ours } = v {
@@ -2588,11 +2720,27 @@ impl App {
                         ui.label(RichText::new("Empty: the pack's vimp.ini's. Room codes, hole punching and the internet list come from it.").color(FAINT).size(12.0));
                     });
                     ui.end_row();
+                    ui.label("Master list");
+                    ui.vertical(|ui| {
+                        changed |= ui.add(egui::TextEdit::singleline(&mut app.settings.master_url).hint_text(vimp_proto::master::DEFAULT_MASTER).desired_width(300.0)).changed();
+                        ui.label(RichText::new("The Internet tab's servers. Empty: vimp's.").color(FAINT).size(12.0));
+                    });
+                    ui.end_row();
                     ui.label("Internet list");
-                    changed |= ui.checkbox(&mut app.settings.show_public, "show the rendezvous service's public server list").changed();
+                    changed |= ui.checkbox(&mut app.settings.show_public, "also show the rendezvous service's public list").changed();
                     ui.end_row();
                     ui.label("");
-                    changed |= ui.checkbox(&mut app.settings.list_my_server, "when I host, put my server on that list (anyone can see its name and address)").changed();
+                    changed |= ui.checkbox(&mut app.settings.list_my_server, "when I host, put my server on the internet list (anyone can see its name and address)").changed();
+                    ui.end_row();
+                    ui.label("Listing key");
+                    ui.vertical(|ui| {
+                        let mut k = app.settings.license_key.expose().to_string();
+                        if ui.add(egui::TextEdit::singleline(&mut k).hint_text("vimp_... (from the master list's page)").password(true).desired_width(300.0)).changed() {
+                            app.settings.license_key = Token::new(&k);
+                            changed = true;
+                        }
+                        ui.label(RichText::new("Needed to be on the internet list, as FiveM's sv_licenseKey. Keep it secret.").color(FAINT).size(12.0));
+                    });
                     ui.end_row();
                 });
             });

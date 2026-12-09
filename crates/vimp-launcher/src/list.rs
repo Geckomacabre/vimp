@@ -45,6 +45,8 @@ pub struct Row {
     pub players: Vec<String>,
     /// The server's resources.
     pub mods: Vec<String>,
+    /// The master list's join id (`vimp://join/<id>`), if it is listed there.
+    pub join_id: Option<String>,
 }
 
 impl Row {
@@ -66,27 +68,46 @@ impl Row {
             (Some(code), Some(addr)) => format!("{code}  {addr}"),
             _ => e.target.clone(),
         };
-        let mut r = Row { key: e.target.clone(), address, state: Some(state), favourite, lan: e.lan, public: e.public, ..Default::default() };
+        let mut r = Row { key: e.target.clone(), address, state: Some(state), favourite, lan: e.lan, public: e.public, join_id: e.join_id.clone(), ..Default::default() };
+        // Not answered yet: what the master list says (no ping: it is not confirmed).
+        let master = match (&shown, &e.status, &e.listed) {
+            (None, Status::Asking | Status::NotAsked, Some(l)) => Some(l),
+            _ => None,
+        };
+        if let Some(i) = master {
+            r.fill(i);
+            if r.name.is_empty() {
+                r.name = saved.to_string();
+            }
+            return r;
+        }
         match shown {
             Some((i, ping)) => {
-                r.name = if i.hostname.is_empty() { saved.to_string() } else { i.hostname.clone() };
-                r.clients = i.clients;
-                r.max_clients = i.max_clients;
+                r.fill(i);
+                if i.hostname.is_empty() {
+                    r.name = saved.to_string();
+                }
                 r.ping_ms = Some(ping);
-                r.password = i.password;
-                r.protocol = i.protocol;
-                r.version = i.version.clone();
-                r.description = i.description.clone();
-                r.tags = i.tags.clone();
-                r.gametype = i.gametype.clone();
-                r.icon = i.icon.clone();
-                r.banner = i.banner.clone();
-                r.players = i.players.clone();
-                r.mods = i.mods.clone();
             }
-            None => r.name = saved.to_string(),
+            None => r.name = e.listed.as_ref().map(|l| l.hostname.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| saved.to_string()),
         }
         r
+    }
+
+    fn fill(&mut self, i: &ServerInfo) {
+        self.name = i.hostname.clone();
+        self.clients = i.clients;
+        self.max_clients = i.max_clients;
+        self.password = i.password;
+        self.protocol = i.protocol;
+        self.version = i.version.clone();
+        self.description = i.description.clone();
+        self.tags = i.tags.clone();
+        self.gametype = i.gametype.clone();
+        self.icon = i.icon.clone();
+        self.banner = i.banner.clone();
+        self.players = i.players.clone();
+        self.mods = i.mods.clone();
     }
 
     pub fn up(&self) -> bool {
@@ -117,7 +138,8 @@ impl Row {
         if !streamer {
             return Shown { title: self.title(), name, address: self.address.clone(), description: self.description.clone() };
         }
-        let secrets: Vec<&str> = std::iter::once(self.key.as_str()).chain(self.address.split_whitespace()).collect();
+        // A join id is looked up publicly to the address: hidden too.
+        let secrets: Vec<&str> = std::iter::once(self.key.as_str()).chain(self.address.split_whitespace()).chain(self.join_id.as_deref()).collect();
         let hide = |t: &str| crate::streamer::scrub(t, &secrets);
         Shown { title: hide(&self.title()), name: hide(&name), address: crate::streamer::HIDDEN.into(), description: hide(&self.description) }
     }
@@ -526,6 +548,28 @@ mod tests {
     #[test]
     fn ping_bar_steps() {
         assert_eq!([None, Some(10), Some(80), Some(150), Some(400)].map(ping_bars), [0, 4, 3, 2, 1]);
+    }
+
+    #[test]
+    fn master_rows_show_the_list_until_the_server_answers() {
+        let mut e = Entry::new("203.0.113.4:30120", 30120).unwrap();
+        e.public = true;
+        e.join_id = Some("5ar4hhx".into());
+        e.listed = Some(ServerInfo { hostname: "Listed Name".into(), clients: 3, max_clients: 8, protocol: Some(7), tags: vec!["rp".into()], ..Default::default() });
+        e.status = Status::Asking;
+        let r = Row::of(&e, None, "", false);
+        assert_eq!((r.name.as_str(), r.clients, r.ping_ms, r.join_id.as_deref()), ("Listed Name", 3, None, Some("5ar4hhx")));
+        assert!(!r.up(), "not confirmed until it answers");
+        e.status = Status::Up { info: ServerInfo { hostname: "Own Name".into(), clients: 4, max_clients: 8, ..Default::default() }, ping_ms: 20 };
+        let r = Row::of(&e, None, "", false);
+        assert_eq!((r.name.as_str(), r.clients, r.ping_ms), ("Own Name", 4, Some(20)));
+        e.status = Status::NoAnswer("no answer".into());
+        let r = Row::of(&e, None, "", false);
+        assert_eq!((r.name.as_str(), r.clients, r.up()), ("Listed Name", 0, false), "silent: its name, no players");
+        // Streamer mode hides the join id with the address.
+        let mut odd = r.clone();
+        odd.description = "join at vimp://join/5ar4hhx".into();
+        assert!(!odd.shown(true).description.contains("5ar4hhx"));
     }
 
     #[test]

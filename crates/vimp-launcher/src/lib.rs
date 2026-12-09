@@ -12,6 +12,7 @@ pub mod dialog;
 pub mod launch;
 pub mod list;
 pub mod manifest;
+pub mod master;
 pub mod pack;
 pub mod query;
 pub mod saves;

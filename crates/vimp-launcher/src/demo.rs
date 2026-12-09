@@ -90,6 +90,7 @@ pub fn rows() -> Vec<Row> {
                 banner: String::new(),
                 players: (0..shown).map(|k| NAMES[(i * 7 + k) % NAMES.len()].to_string()).collect(),
                 mods: if s.ping.is_some() { MODS.iter().take(6 + (i * 7) % 23).map(|m| m.to_string()).collect() } else { Vec::new() },
+                join_id: None,
             }
         })
         .collect()

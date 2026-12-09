@@ -33,8 +33,14 @@ pub struct Settings {
     pub port: u16,
     /// Show the rendezvous service's public server list (off by default).
     pub show_public: bool,
-    /// Hosting: put this PC's server on that list (off by default).
+    /// Hosting: put this PC's server on the internet list (off by default).
     pub list_my_server: bool,
+    /// The master list (`master_url`; empty: vimp's, `vimp_proto::master::DEFAULT_MASTER`).
+    pub master_url: String,
+    /// Hosting: the listing key for the master list (`host_license_key`). Kept, never shown.
+    pub license_key: Token,
+    /// The launcher `vimp://` links were last registered for (registered again when it moves).
+    pub url_scheme: String,
     /// Hosting: the server's name, description, tags... in the browser (empty: vimp.ini's).
     pub host: HostListing,
     /// The list shown last (all, public, lan, favourites, recent, home).
@@ -63,6 +69,9 @@ impl Default for Settings {
             port: 30120,
             show_public: false,
             list_my_server: false,
+            master_url: String::new(),
+            license_key: Token::default(),
+            url_scheme: String::new(),
             host: HostListing::default(),
             tab: "all".into(),
             filters: Filters::default(),
@@ -110,6 +119,9 @@ impl Settings {
                 "port" => s.port = v.parse().ok().filter(|p| *p != 0).unwrap_or(s.port),
                 "show_public" => s.show_public = v == "1",
                 "list_my_server" => s.list_my_server = v == "1",
+                "master_url" => s.master_url = v.to_string(),
+                "host_license_key" => s.license_key = Token::new(v),
+                "url_scheme" => s.url_scheme = v.to_string(),
                 "host_name" => s.host.name = v.to_string(),
                 "host_description" => s.host.description = v.to_string(),
                 "host_tags" => s.host.tags = v.to_string(),
@@ -145,6 +157,11 @@ impl Settings {
         t += &one("port", &self.port.to_string());
         t += &one("show_public", if self.show_public { "1" } else { "0" });
         t += &one("list_my_server", if self.list_my_server { "1" } else { "0" });
+        t += &one("master_url", &self.master_url);
+        if !self.license_key.is_empty() {
+            t += &one("host_license_key", self.license_key.expose());
+        }
+        t += &one("url_scheme", &self.url_scheme);
         t += &one("host_name", &self.host.name);
         t += &one("host_description", &self.host.description);
         t += &one("host_tags", &self.host.tags);
@@ -241,6 +258,13 @@ mod tests {
         assert_eq!(Settings::parse(&searched.to_text()), s);
         assert!(!Settings::default().streamer, "streamer mode is off by default");
         assert!(!Settings::parse(&Settings::default().to_text()).streamer);
+        let mut m = s.clone();
+        m.master_url = "https://m.example.dev".into();
+        m.license_key = Token::new("vimp_SENTINEL");
+        m.url_scheme = r"D:\pack\vimp-launcher.exe".into();
+        let back = Settings::parse(&m.to_text());
+        assert_eq!(back, m);
+        assert!(!format!("{back:?}").contains("SENTINEL"), "the listing key is not shown");
     }
 
     #[test]
