@@ -26,6 +26,7 @@ use crate::motion::{self, JumpDetector, MotionConfig, RemoteMotion};
 use crate::ui::{Status, Ui, UiAction};
 use crate::world::{ClientWorld, EntityInfo, PlayerInfo, ScriptRequest};
 use crate::look::{AppearanceConfig, LookSender, RemoteLook};
+use crate::loadout::{LoadoutConfig, LoadoutSender, RemoteLoadout};
 use crate::vehicle::{self as veh, RemoteVehicle, VehicleConfig};
 use crate::worldsync::{WorldClient, WorldConfig};
 
@@ -100,6 +101,11 @@ pub struct ClientConfig {
     pub vehicles: VehicleConfig,
     /// Co-op: compass, blips, shared wanted level, shared props, story co-op (vimp.ini).
     pub coop: CoopConfig,
+    /// Others' copies carry the weapons their players carry (vimp.ini: share_loadout).
+    pub loadout: LoadoutConfig,
+    /// Held on foot, the player points and others' copies of it too (a VK code; 0 off;
+    /// vimp.ini: point_key).
+    pub point_key: u32,
 }
 
 impl Default for ClientConfig {
@@ -120,6 +126,8 @@ impl Default for ClientConfig {
             appearance: AppearanceConfig::default(),
             vehicles: VehicleConfig::default(),
             coop: CoopConfig::default(),
+            loadout: LoadoutConfig::default(),
+            point_key: 0x42,
         }
     }
 }
@@ -197,6 +205,10 @@ struct Remote {
     boarding: Option<Boarding>,
     /// What the player wears, and the replica dressed in it.
     look: RemoteLook,
+    /// The weapons the player carries, and the copy given them.
+    loadout: RemoteLoadout,
+    /// The copy is shown pointing.
+    pointing: bool,
     /// Its replica seen gone: when, the last few times (a guard against making it again and again).
     lost_ms: std::collections::VecDeque<u64>,
 }
@@ -223,6 +235,8 @@ impl Remote {
             next_seat_check_ms: 0,
             boarding: None,
             look: RemoteLook::default(),
+            loadout: RemoteLoadout::default(),
+            pointing: false,
             lost_ms: std::collections::VecDeque::new(),
         }
     }
@@ -377,6 +391,12 @@ pub struct Client {
     pub sync: WorldClient,
     /// Appearance: our look as last sent.
     looks: LookSender,
+    /// Loadout: our carried weapons as last sent.
+    loadouts: LoadoutSender,
+    /// The point key is held (pressed while nothing else took the keyboard), and the local
+    /// player is pointing (the gesture started: sent as `flags::POINTING`).
+    point_down: bool,
+    pointing: bool,
     /// Co-op state (wanted levels, summons, votes, blips, props being looked through).
     coop: CoopState,
 }
@@ -440,6 +460,9 @@ impl Client {
             next_net_report_ms: 0,
             sync: WorldClient::new(),
             looks: LookSender::default(),
+            loadouts: LoadoutSender::default(),
+            point_down: false,
+            pointing: false,
             coop: CoopState::default(),
         }
     }
@@ -653,6 +676,7 @@ impl Client {
             self.sync.reset(&mut *g);
         }
         self.looks.reset();
+        self.loadouts.reset();
         self.coop_reset();
         self.pop_known.clear();
         self.pop_pending.clear();
@@ -670,6 +694,11 @@ impl Client {
 
     /// A key change from the game.
     pub fn key(&mut self, vk: u32, down: bool, shift: bool) -> Option<UiAction> {
+        if self.cfg.point_key != 0 && vk == self.cfg.point_key {
+            // Held only when pressed while no menu, chat or page takes the keyboard (typing a B
+            // in chat is not a point); let go, it stops.
+            self.point_down = down && (self.point_down || !(self.ui.wants_input() || self.scripts.wants_focus()));
+        }
         if self.scripts.wants_focus() && self.scripts.key(&self.world, vk, down, shift) {
             return None;
         }
@@ -1095,6 +1124,7 @@ impl Client {
             t = self.tick_times.part("send", t);
         }
         let _ = t;
+        self.point_tick();
         let chat = std::mem::take(&mut self.world.borrow_mut().chat);
         for (a, t, rgb) in chat {
             self.ui.add_chat(&a, &t, rgb, now_ms);
@@ -1408,6 +1438,11 @@ impl Client {
                     r.look.set(model, items);
                 }
             }
+            ServerMsg::Loadout { player, weapons } => {
+                if let Some(r) = self.remotes.get_mut(&player) {
+                    r.loadout.set(&weapons);
+                }
+            }
             ServerMsg::World { source, state, transition, forced } => {
                 if source != self.sync.source {
                     let me = self.world.borrow().me;
@@ -1564,6 +1599,33 @@ impl Client {
 
     // ---- the local player
 
+    /// The point key: while it is held on foot (no menu or chat open, alive), the local player
+    /// points; `local` sends it. Works in story mode too.
+    fn point_tick(&mut self) {
+        if !self.point_down && !self.pointing {
+            return;
+        }
+        let blocked = self.ui.wants_input() || self.scripts.wants_focus();
+        // Online the state was read this tick; offline it is read only while the key matters.
+        let local = if self.phase == Phase::Ready { self.world.borrow().local } else { self.game.borrow_mut().local_player() };
+        let mut g = self.game.borrow_mut();
+        let want = self.point_down
+            && !blocked
+            && local.is_some_and(|l| l.vehicle.is_none() && !l.state.has(flags::DEAD) && !l.state.has(flags::RAGDOLL))
+            && !g.other_menu_open();
+        if want == self.pointing {
+            return;
+        }
+        if let Some(l) = local {
+            g.ped_point(l.ped, want);
+        }
+        self.pointing = want;
+        if !want {
+            // Stopped by a menu, a vehicle or a fall: pressed again to point again.
+            self.point_down = self.point_down && !blocked;
+        }
+    }
+
     fn local(&mut self, now_ms: u64) {
         let local = self.game.borrow_mut().local_player();
         let me = self.world.borrow().me;
@@ -1579,7 +1641,18 @@ impl Client {
         if let Some((model, items)) = look {
             self.send(Channel::Reliable, &ClientMsg::Look { model, items });
         }
+        let loadout = {
+            let mut g = self.game.borrow_mut();
+            self.loadouts.poll(&mut *g, &self.cfg.loadout, local.ped, now_ms)
+        };
+        if let Some(weapons) = loadout {
+            self.send(Channel::Reliable, &ClientMsg::Loadout { weapons });
+        }
         let mut state = local.state;
+        state.flags &= !flags::POINTING;
+        if self.pointing {
+            state.flags |= flags::POINTING;
+        }
         state.vehicle = 0;
         if self.cfg.combat.combat {
             self.shots_out(&state, now_ms);
@@ -1911,8 +1984,9 @@ impl Client {
                     SpawnStatus::Done(e) => {
                         r.ped = Slot::Live { entity: e, model, ours: true };
                         r.foot.placed = false;
-                        // A new replica: dressed again.
+                        // A new replica: dressed and given its loadout again.
                         r.look.forget_replica();
+                        r.loadout.forget_copy();
                     }
                     SpawnStatus::Failed(why) => {
                         drop(g);
@@ -1930,6 +2004,7 @@ impl Client {
                         r.ped = Slot::None;
                         r.seated = None;
                         r.weapon = 0;
+                        r.pointing = false;
                         if gone {
                             r.lost_ms.push_back(now_ms);
                             while r.lost_ms.front().is_some_and(|&t| now_ms.saturating_sub(t) > LOST_WINDOW_MS) {
@@ -1949,6 +2024,16 @@ impl Client {
                         continue;
                     }
                     r.look.dress(&mut *g, &self.cfg.appearance, entity, model);
+                    if let Some(s) = r.loadout.stow(&mut *g, &self.cfg.loadout, entity) {
+                        let n = r.loadout.weapons.len();
+                        g.log(&format!(
+                            "vimp: player {id}'s copy: loadout of {n} weapon{} applied ({} given, {} had, {} failed)",
+                            if n == 1 { "" } else { "s" },
+                            s.given,
+                            s.had,
+                            s.failed
+                        ));
+                    }
                     let dead = target.has(flags::DEAD);
                     if cc.combat || cc.friendly_fire {
                         let out = r.health.update(&mut *g, &cc, entity, my_ped, my_vehicle, i32::from(target.health), dead, now_ms);
@@ -1962,6 +2047,7 @@ impl Client {
                             r.seated = None;
                             r.weapon = 0;
                             r.aiming = false;
+                            r.pointing = false;
                             continue;
                         }
                     }
@@ -2072,6 +2158,12 @@ impl Client {
                             g.ped_crouch(entity, crouch);
                             r.foot.crouched = crouch;
                         }
+                    }
+                    // Pointing as its player does, on foot and up.
+                    let point = target.has(flags::POINTING) && r.seated.is_none() && r.boarding.is_none() && !dead && !r.foot.down;
+                    if point != r.pointing {
+                        g.ped_point(entity, point);
+                        r.pointing = point;
                     }
                     if r.seated.is_none() && r.boarding.is_none() && !dead && !r.foot.down {
                         let cur = g.entity_pos(entity);

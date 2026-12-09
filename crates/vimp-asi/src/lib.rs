@@ -359,6 +359,8 @@ fn run() {
         appearance: appearance_config(&ini),
         coop: coop_config(&ini),
         vehicles: vehicle_config(&ini),
+        loadout: loadout_config(&ini),
+        point_key: ini::point_key(&ini),
         ..Default::default()
     };
     let mut larp = LarpGame::new();
@@ -451,6 +453,12 @@ fn population_config(ini: &Ini) -> PopulationConfig {
 fn world_config(ini: &Ini) -> WorldConfig {
     let d = WorldConfig::default();
     WorldConfig { enabled: if ini.get("world_sync").is_empty() { d.enabled } else { ini.flag("world_sync") } }
+}
+
+/// Loadout sync from vimp.ini (a missing key: on).
+fn loadout_config(ini: &Ini) -> vimp_client::LoadoutConfig {
+    let d = vimp_client::LoadoutConfig::default();
+    vimp_client::LoadoutConfig { enabled: if ini.get("share_loadout").is_empty() { d.enabled } else { ini.flag("share_loadout") }, ..d }
 }
 
 /// Appearance sync from vimp.ini (a missing key: on, every second).

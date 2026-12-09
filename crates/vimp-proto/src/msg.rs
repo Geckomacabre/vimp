@@ -14,7 +14,7 @@ use crate::vehicle::{VehicleDetail, read_details, write_details};
 
 macro_rules! protocol_version {
     () => {
-        10
+        11
     };
 }
 /// Bumped on every incompatible change; Hello carries it and the server refuses others.
@@ -26,6 +26,8 @@ pub const PROTOCOL_TAG: &str = concat!("vimp-protocol=", protocol_version!(), ";
 pub const SERVER_ID: u16 = 0xFFFF;
 /// Most appearance items (clothing, hair) in one look.
 pub const MAX_LOOK_ITEMS: usize = 64;
+/// Most weapons in one loadout.
+pub const MAX_LOADOUT: usize = 64;
 /// Largest file chunk sent in one message.
 pub const CHUNK: usize = 16 * 1024;
 
@@ -45,6 +47,8 @@ pub mod flags {
     pub const CROUCHING: u16 = 512;
     /// Down: ragdolling or falling over (sent with `stance_sync = 1`); cleared once up again.
     pub const RAGDOLL: u16 = 1024;
+    /// Pointing (the point key held, on foot): copies play the pointing gesture.
+    pub const POINTING: u16 = 2048;
 }
 
 /// [`EntityState::flags`].
@@ -404,6 +408,9 @@ pub enum ClientMsg {
     /// Vehicles this client owns: their detail (colours, damage, lock, health...), about twice
     /// a second each (see [`crate::vehicle`]).
     VehicleDetails(Vec<(u32, VehicleDetail)>),
+    /// The weapons this player carries (32-bit hashes, at most [`MAX_LOADOUT`]), sent when they
+    /// change (`share_loadout`): copies carry them too (stowed: a bag shows its body).
+    Loadout { weapons: Vec<u32> },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -454,6 +461,8 @@ pub enum ServerMsg {
     /// Vehicles' details from their owner (as [`ClientMsg::VehicleDetails`]); the last one is
     /// kept for players who see the vehicle later.
     VehicleDetails(Vec<(u32, VehicleDetail)>),
+    /// Another player's carried weapons (as [`ClientMsg::Loadout`]); kept for late joiners.
+    Loadout { player: u16, weapons: Vec<u32> },
 }
 
 fn write_look(w: &mut Writer, model: u64, items: &[u64]) {
@@ -474,6 +483,25 @@ fn read_look(r: &mut Reader) -> Result<(u64, Vec<u64>)> {
         items.push(r.u64()?);
     }
     Ok((model, items))
+}
+
+fn write_loadout(w: &mut Writer, weapons: &[u32]) {
+    w.var(weapons.len().min(MAX_LOADOUT) as u64);
+    for h in weapons.iter().take(MAX_LOADOUT) {
+        w.u32(*h);
+    }
+}
+
+fn read_loadout(r: &mut Reader) -> Result<Vec<u32>> {
+    let n = r.list_len()?;
+    if n > MAX_LOADOUT {
+        return Err(DecodeError::TooLong(n));
+    }
+    let mut v = Vec::with_capacity(n);
+    for _ in 0..n {
+        v.push(r.u32()?);
+    }
+    Ok(v)
 }
 
 fn write_states(w: &mut Writer, s: &[(u32, EntityState)]) {
@@ -571,6 +599,10 @@ impl ClientMsg {
                 w.u8(18).u16(*to);
                 msg.write(&mut w);
             }
+            ClientMsg::Loadout { weapons } => {
+                w.u8(19);
+                write_loadout(&mut w, weapons);
+            }
         }
         w.into_inner()
     }
@@ -607,6 +639,7 @@ impl ClientMsg {
             }
             17 => ClientMsg::VehicleDetails(read_details(&mut r)?),
             18 => ClientMsg::Coop { to: r.u16()?, msg: CoopMsg::read(&mut r)? },
+            19 => ClientMsg::Loadout { weapons: read_loadout(&mut r)? },
             t => return Err(DecodeError::BadTag("client message", u64::from(t))),
         };
         r.finish()?;
@@ -715,6 +748,10 @@ impl ServerMsg {
                 w.u8(23).u16(*from);
                 msg.write(&mut w);
             }
+            ServerMsg::Loadout { player, weapons } => {
+                w.u8(24).u16(*player);
+                write_loadout(&mut w, weapons);
+            }
         }
         w.into_inner()
     }
@@ -787,6 +824,7 @@ impl ServerMsg {
             }
             22 => ServerMsg::VehicleDetails(read_details(&mut r)?),
             23 => ServerMsg::Coop { from: r.u16()?, msg: CoopMsg::read(&mut r)? },
+            24 => ServerMsg::Loadout { player: r.u16()?, weapons: read_loadout(&mut r)? },
             t => return Err(DecodeError::BadTag("server message", u64::from(t))),
         };
         r.finish()?;

@@ -43,6 +43,9 @@ streamer_mode = 0
 ; Keys (VK names: F1..F12, or a letter).
 menu_key = F7
 chat_key = T
+; Point (as FiveM's B): hold it on foot and your character points; the others see it too.
+; Empty: off.
+point_key = B
 ; The listen server's server.cfg (its resources are in the folder beside it, resources/).
 ; Empty: vimp-server\\server.cfg beside vimp.asi.
 server_cfg =
@@ -111,6 +114,9 @@ world_sync = 1
 ; model's default look (0). Your worn items are read this often (ms).
 appearance = 1
 appearance_interval_ms = 1000
+; Loadout sync: others' copies of you carry every weapon you carry (stowed: holsters, a bag's
+; body), and yours theirs (1), or only the weapon in hand (0).
+share_loadout = 1
 ; Vehicle details: others' cars show their looks (paint, neon, tint, styling), lock, broken
 ; windows, open and broken doors, burst tyres and body/engine health as their owner's game does
 ; (1), or as made (0).
@@ -190,6 +196,14 @@ impl Ini {
     }
 }
 
+/// The point key: `point_key` (empty or unknown: off); an older vimp.ini without the key gets B.
+pub fn point_key(ini: &Ini) -> u32 {
+    match ini.values.get("point_key") {
+        None => 0x42,
+        Some(v) => vk_of(v).unwrap_or(0),
+    }
+}
+
 /// A key name (`F7`, `T`, `0x76`) as a VK code.
 pub fn vk_of(name: &str) -> Option<u32> {
     let n = name.trim().to_ascii_uppercase();
@@ -241,5 +255,18 @@ mod tests {
         assert_eq!(vk_of("t"), Some(0x54));
         assert_eq!(vk_of("0x77"), Some(0x77));
         assert_eq!(vk_of("F99"), None);
+    }
+
+    #[test]
+    fn point_key_and_loadout() {
+        let t = Ini::parse(TEMPLATE);
+        assert_eq!(point_key(&t), 0x42, "B");
+        assert!(t.flag("share_loadout"));
+        assert_eq!(point_key(&Ini::parse("point_key =
+")), 0, "empty: off");
+        assert_eq!(point_key(&Ini::parse("point_key = G
+")), 0x47);
+        assert_eq!(point_key(&Ini::parse("name = Ann
+")), 0x42, "an older vimp.ini points with B");
     }
 }

@@ -54,6 +54,11 @@ pub struct StubEntity {
     pub switches: (u16, u16),
     pub detail: Option<VehicleDetail>,
     pub vehicle_ops: Vec<VehicleOp>,
+    /// Weapons it carries (`carried_weapons`; given by `stow_weapons`), and whether it points
+    /// (`ped_point`) and how often it was told to start.
+    pub carried: Vec<u32>,
+    pub pointing: bool,
+    pub points: u32,
 }
 
 #[derive(Debug, Default)]
@@ -65,6 +70,8 @@ pub struct StubGame {
     /// Ticks a spawn takes.
     pub spawn_ticks: u32,
     pub fail_models: Vec<u64>,
+    /// Another plugin's menu (or the pause menu) is open (`other_menu_open`).
+    pub other_menu: bool,
     pub player: Option<GameRef>,
     pub local: PlayerState,
     pub local_vehicle: Option<GameRef>,
@@ -162,6 +169,9 @@ impl StubGame {
                 switches: (0, 0),
                 detail: None,
                 vehicle_ops: Vec::new(),
+                carried: Vec::new(),
+                pointing: false,
+                points: 0,
             },);
         r
     }
@@ -389,6 +399,34 @@ impl Game for StubGame {
         if let Some(e) = self.entities.get_mut(&ped) {
             e.weapon = weapon;
         }
+    }
+    fn carried_weapons(&mut self, ped: GameRef) -> Option<Vec<u32>> {
+        self.entities.get(&ped).map(|e| e.carried.clone())
+    }
+    fn stow_weapons(&mut self, ped: GameRef, weapons: &[u32]) -> crate::loadout::Stowed {
+        let mut s = crate::loadout::Stowed::default();
+        let Some(e) = self.entities.get_mut(&ped) else {
+            s.failed = weapons.len();
+            return s;
+        };
+        for &w in weapons {
+            if e.carried.contains(&w) {
+                s.had += 1;
+            } else {
+                e.carried.push(w);
+                s.given += 1;
+            }
+        }
+        s
+    }
+    fn ped_point(&mut self, ped: GameRef, on: bool) {
+        if let Some(e) = self.entities.get_mut(&ped) {
+            e.pointing = on;
+            e.points += u32::from(on);
+        }
+    }
+    fn other_menu_open(&mut self) -> bool {
+        self.other_menu
     }
     fn fire_shot(&mut self, shooter: GameRef, from: [f32; 3], to: [f32; 3], weapon: u32) {
         if let Some(e) = self.entities.get_mut(&shooter) {

@@ -37,6 +37,10 @@ pub struct Player {
     pub look: Option<(u64, Vec<u64>)>,
     pub look_sent_ms: u64,
     pub look_pending: bool,
+    /// The weapons it carries as last sent (`ClientMsg::Loadout`), passed on as looks are.
+    pub loadout: Option<Vec<u32>>,
+    pub loadout_sent_ms: u64,
+    pub loadout_pending: bool,
 }
 
 /// A player's looks are passed on at most this often (ms); the last one always goes.
@@ -391,6 +395,9 @@ mod tests {
                 look: None,
                 look_sent_ms: 0,
                 look_pending: false,
+                loadout: None,
+                loadout_sent_ms: 0,
+                loadout_pending: false,
             },
         );
     }

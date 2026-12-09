@@ -1132,7 +1132,7 @@ fn vehicle_details_reach_replicas_and_late_joiners() {
 fn old_protocol_is_refused_clearly() {
     use vimp_net::{Channel, Event};
     use vimp_proto::{ClientMsg, PROTOCOL_VERSION, ServerMsg};
-    assert_eq!(PROTOCOL_VERSION, 10);
+    assert_eq!(PROTOCOL_VERSION, 11);
     let mut rig = Rig::new(Box::new(OneResource { data: Vec::new(), lie: false }), ServerConfig::default());
     let mut old = vimp_net::Host::client("127.0.0.1:0".parse().unwrap()).unwrap();
     let conn = old.connect(rig.server.local_addr(), Instant::now());
@@ -1158,7 +1158,7 @@ fn old_protocol_is_refused_clearly() {
     }
     assert!(said, "connected");
     match answers.first() {
-        Some(Ok(ServerMsg::Reject { reason })) => assert!(reason.contains("protocol 8") && reason.contains("(10)"), "{reason}"),
+        Some(Ok(ServerMsg::Reject { reason })) => assert!(reason.contains("protocol 8") && reason.contains("(11)"), "{reason}"),
         other => panic!("expected a Reject, got {other:?}"),
     }
     assert!(rig.server.take_log().iter().all(|l| !l.contains("joined: Old")));
@@ -1388,4 +1388,115 @@ fn coop_story_status_and_skip_vote() {
     assert_eq!((rig.g(a).skips, rig.g(b).skips), (0, 0), "one of two is not more than half");
     rig.clients[b].0.chat("/skip");
     rig.until("both skip", |r| r.g(a).skips == 1 && r.g(b).skips == 1);
+}
+
+/// Loadout sync: the weapons Ann carries reach Bob's copy of her, none put in its hand; a new
+/// one is given once; a late joiner gets them with her; `share_loadout = 0` gives nothing. Ann
+/// putting her pistol away puts the copy's away too.
+#[test]
+fn loadouts_reach_copies_and_weapons_are_put_away() {
+    const PISTOL: u32 = 0x5875_B5DC;
+    const KNIFE: u32 = 0x6B99_2EEE;
+    const ROD: u32 = 0xCCCA_787D;
+    let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
+    let a = rig.add("Ann", [100.0, 200.0, 30.0], "");
+    {
+        let mut g = rig.g(a);
+        let me = g.player.unwrap();
+        g.entities.get_mut(&me).unwrap().carried = vec![KNIFE, PISTOL];
+    }
+    rig.until("Ann joined", |r| r.c(a).phase == Phase::Ready);
+    let ida = rig.c(a).me();
+    let b = rig.add("Bob", [110.0, 200.0, 30.0], "");
+    let copy_of_ann = |r: &Rig, i: usize| r.c(i).remote_peds().into_iter().find(|(id, _)| *id == ida).map(|p| p.1);
+    let carries = |r: &Rig, i: usize, want: &[u32]| {
+        copy_of_ann(r, i).is_some_and(|p| {
+            let g = r.g(i);
+            let mut have = g.entities.get(&p).map(|e| e.carried.clone()).unwrap_or_default();
+            have.sort_unstable();
+            let mut want = want.to_vec();
+            want.sort_unstable();
+            have == want
+        })
+    };
+    rig.until("Bob's copy of Ann carries her weapons", |r| carries(r, b, &[KNIFE, PISTOL]));
+    let ped = copy_of_ann(&rig, b).unwrap();
+    assert_eq!(rig.g(b).entities[&ped].weapon, 0, "none put in its hand");
+
+    // Ann draws her pistol, then puts it away: the copy follows both ways.
+    rig.g(a).local.weapon = PISTOL;
+    rig.until("the copy holds the pistol", |r| r.g(b).entities[&ped].weapon == PISTOL);
+    rig.g(a).local.weapon = 0;
+    rig.until("the copy puts it away", |r| r.g(b).entities[&ped].weapon == 0);
+
+    // Ann picks up a fishing rod: only it is given.
+    {
+        let mut g = rig.g(a);
+        let me = g.player.unwrap();
+        g.entities.get_mut(&me).unwrap().carried.push(ROD);
+    }
+    rig.until("the copy carries the rod too", |r| carries(r, b, &[KNIFE, PISTOL, ROD]));
+    assert_eq!(rig.g(b).entities[&ped].carried.len(), 3, "nothing given twice");
+
+    // A late joiner gets Ann's loadout with her.
+    let c = rig.add("Cat", [120.0, 200.0, 30.0], "");
+    rig.until("Cat's copy of Ann carries her weapons", |r| carries(r, c, &[KNIFE, PISTOL, ROD]));
+
+    // Dan has share_loadout = 0: his copy of Ann carries nothing.
+    let loadout = vimp_client::LoadoutConfig { enabled: false, ..Default::default() };
+    let d = rig.add_with(ClientConfig { name: "Dan".into(), loadout, ..Default::default() }, [130.0, 200.0, 30.0]);
+    rig.until("Dan sees Ann", |r| copy_of_ann(r, d).is_some());
+    rig.run_for(500);
+    assert!(carries(&rig, d, &[]));
+}
+
+/// The point key (B): held on foot, Ann points and Bob's copy of her too; let go, both stop.
+/// Not while chat is open (a typed B), another plugin's menu is open or she is in a vehicle.
+#[test]
+fn pointing_shows_on_copies() {
+    const B: u32 = 0x42;
+    let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
+    let a = rig.add("Ann", [100.0, 200.0, 30.0], "");
+    let b = rig.add("Bob", [110.0, 200.0, 30.0], "");
+    rig.until("both joined", |r| r.c(a).phase == Phase::Ready && r.c(b).phase == Phase::Ready);
+    let ida = rig.c(a).me();
+    rig.until("Bob has Ann's copy", |r| r.c(b).remote_peds().iter().any(|(id, _)| *id == ida));
+    let ped = rig.c(b).remote_peds().into_iter().find(|(id, _)| *id == ida).unwrap().1;
+    let me = rig.g(a).player.unwrap();
+    let ann_points = |r: &Rig| r.g(a).entities[&me].pointing;
+    let copy_points = |r: &Rig| r.g(b).entities[&ped].pointing;
+
+    rig.clients[a].0.key(B, true, false);
+    rig.until("Ann and her copy point", |r| ann_points(r) && copy_points(r));
+    rig.clients[a].0.key(B, false, false);
+    rig.until("both stop", |r| !ann_points(r) && !copy_points(r));
+
+    // Chat open: B is a letter.
+    rig.clients[a].0.key(0x54, true, false);
+    assert!(rig.c(a).ui.chat_open());
+    rig.clients[a].0.key(B, true, false);
+    rig.run_for(300);
+    assert!(!ann_points(&rig) && !copy_points(&rig), "typing a b does not point");
+    rig.clients[a].0.key(B, false, false);
+    rig.clients[a].0.key(0x1B, true, false);
+    assert!(!rig.c(a).ui.chat_open());
+
+    // Another plugin's menu open: nothing; closed while B is still held: she points.
+    rig.g(a).other_menu = true;
+    rig.clients[a].0.key(B, true, false);
+    rig.run_for(300);
+    assert!(!ann_points(&rig), "not under another menu");
+    rig.g(a).other_menu = false;
+    rig.until("points once the menu is closed", |r| ann_points(r) && copy_points(r));
+    rig.clients[a].0.key(B, false, false);
+    rig.until("both stop", |r| !ann_points(r) && !copy_points(r));
+
+    // In a vehicle: nothing.
+    let car = rig.g(a).make(EntityKind::Vehicle, CAR, [100.0, 202.0, 30.0], 0.0);
+    rig.g(a).local_vehicle = Some(car);
+    rig.clients[a].0.key(B, true, false);
+    rig.run_for(300);
+    assert!(!ann_points(&rig) && !copy_points(&rig), "not in a vehicle");
+    let points = rig.g(a).entities[&me].points;
+    assert_eq!(points, 2, "told to point twice in all");
 }

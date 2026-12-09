@@ -82,6 +82,13 @@ pub trait Game {
     fn ped_down(&mut self, _ped: GameRef, _down: bool) {}
     /// Makes a remote ped crouch, or stand again.
     fn ped_crouch(&mut self, _ped: GameRef, _on: bool) {}
+    /// Starts the pointing gesture on a ped (the local player's or a copy), or stops it.
+    fn ped_point(&mut self, _ped: GameRef, _on: bool) {}
+    /// A menu that is not vimp's is open (another plugin's, the game's pause menu): the point key
+    /// does nothing meanwhile.
+    fn other_menu_open(&mut self) -> bool {
+        false
+    }
     /// Turns a standing remote ped to `heading` (radians).
     fn ped_face(&mut self, _ped: GameRef, _heading: f32) {}
     /// Teleports a remote ped (tasks mode's snap): position and heading, no velocity.
@@ -148,8 +155,17 @@ pub trait Game {
     fn clear_damage(&mut self, _victim: GameRef) {}
     /// Applies damage someone did to an entity we own (our ped or an owned entity).
     fn apply_damage(&mut self, _entity: GameRef, _kind: EntityKind, _amount: i32, _attacker: GameRef, _weapon: u32) {}
-    /// Puts a weapon (32-bit hash; 0 unarmed) in a replica ped's hand.
+    /// Puts a weapon (32-bit hash; 0 unarmed: the weapon is put away) in a replica ped's hand.
     fn ped_weapon(&mut self, _ped: GameRef, _weapon: u32) {}
+    /// The weapons a ped carries (32-bit hashes, unarmed left out). None: not readable now.
+    fn carried_weapons(&mut self, _ped: GameRef) -> Option<Vec<u32>> {
+        None
+    }
+    /// Gives a copy these weapons to carry, none put in its hand (the one its player holds stays
+    /// there). Asynchronous: what was started.
+    fn stow_weapons(&mut self, _ped: GameRef, _weapons: &[u32]) -> crate::loadout::Stowed {
+        crate::loadout::Stowed::default()
+    }
     /// Replays a remote player's shot from its replica (a visual bullet: no damage).
     fn fire_shot(&mut self, _shooter: GameRef, _from: [f32; 3], _to: [f32; 3], _weapon: u32) {}
     /// A replica ped aims at a point (or stops, `None`).

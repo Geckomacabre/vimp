@@ -283,6 +283,19 @@ impl Server {
         for (player, model, items) in due {
             w.send(Target::AllExcept(player), ServerMsg::Look { player, model, items });
         }
+        let due: Vec<(u16, Vec<u32>)> = w
+            .players
+            .values_mut()
+            .filter(|p| p.loadout_pending && now_ms.saturating_sub(p.loadout_sent_ms) >= crate::world::LOOK_RELAY_MS)
+            .filter_map(|p| {
+                p.loadout_pending = false;
+                p.loadout_sent_ms = now_ms;
+                p.loadout.clone().map(|l| (p.id, l))
+            })
+            .collect();
+        for (player, weapons) in due {
+            w.send(Target::AllExcept(player), ServerMsg::Loadout { player, weapons });
+        }
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -798,6 +811,24 @@ impl Server {
                     p.look_pending = true;
                 }
             }
+            ClientMsg::Loadout { weapons } => {
+                // As looks: kept for late joiners, passed on at most every LOOK_RELAY_MS.
+                let mut w = self.world.borrow_mut();
+                let now_ms = w.now_ms;
+                let Some(p) = w.players.get_mut(&id) else { return };
+                if p.loadout.as_ref() == Some(&weapons) {
+                    return;
+                }
+                p.loadout = Some(weapons);
+                if now_ms.saturating_sub(p.loadout_sent_ms) >= crate::world::LOOK_RELAY_MS {
+                    p.loadout_sent_ms = now_ms;
+                    p.loadout_pending = false;
+                    let weapons = p.loadout.clone().unwrap_or_default();
+                    w.send(Target::AllExcept(id), ServerMsg::Loadout { player: id, weapons });
+                } else {
+                    p.loadout_pending = true;
+                }
+            }
             ClientMsg::Damage { victim, amount, weapon } => {
                 // FiveM's weapon damage event: the attacker's game saw the hit; the victim's owner
                 // applies it. Self-damage and damage to unowned entities go nowhere.
@@ -866,6 +897,9 @@ impl Server {
                 look: None,
                 look_sent_ms: 0,
                 look_pending: false,
+                loadout: None,
+                loadout_sent_ms: 0,
+                loadout_pending: false,
             },
         );
         self.conn_player.insert(conn, id);
@@ -945,6 +979,9 @@ impl Server {
                 msgs.push(ServerMsg::PlayerJoined { id: o.id, name: o.name.clone() });
                 if let Some((model, items)) = &o.look {
                     msgs.push(ServerMsg::Look { player: o.id, model: *model, items: items.clone() });
+                }
+                if let Some(weapons) = &o.loadout {
+                    msgs.push(ServerMsg::Loadout { player: o.id, weapons: weapons.clone() });
                 }
             }
             for (bag, entries) in &w.bags {
