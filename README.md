@@ -31,7 +31,8 @@ What was **seen in a real two-player game** is kept apart from what is only writ
 | ✅ | Explosions from others' rockets show and hurt you | Seen working |
 | ✅ | Collision with another player's parked bike | Seen working |
 | ✅ | Clothes on other players | Seen working: a copy wears its player's outfit (each item read back and put on again until it's on) |
-| 🔧 | Weapons in other players' hands | Were empty-handed; fixed in release w. The fishing rod is given to the copy; binoculars and the flashlight still don't show in a copy's hands (seen 2026-12-08) |
+| ✅ | Weapons in other players' hands | Seen working, the fishing rod included |
+| 🐞 | Binoculars and the flashlight in other players' hands | Don't show in a copy's hands (seen 2026-12-08) |
 | 🔧 | Jumping | Each jump is sent and the copy is told to jump; not yet seen on screen |
 | 🔧 | Running copies | Stopped for a moment and ran on; a copy now keeps its gait through short changes (next release) |
 | 🐞 | Backpacks and satchels on other players | Only the strap shows, and a dropped bag leaves the copy too (seen 2026-12-08) |
