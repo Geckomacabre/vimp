@@ -34,7 +34,8 @@ const CHECK_EVERY: Duration = Duration::from_secs(1);
 /// The prop model's name for a gadget.
 pub fn prop_name(weapon: u32) -> Option<&'static str> {
     match weapon {
-        ROD => Some("w_sports_fishingrod_01"),
+        // The whole rod (cork grip, blank, guides): the plain drawable showed only a short black stub (2026-12-09).
+        ROD => Some("w_sports_fishingrod_01_rod_01"),
         BINOCULARS => Some("w_kit_binoculars_01"),
         FLASHLIGHT => Some("w_kit_torch_01"),
         _ => None,
@@ -58,7 +59,18 @@ fn first_valid(g: &mut dyn PropGame, models: &[u64; 2], from: usize) -> Option<u
 /// the ped (2), the bone index, the offset and the rotation (a Vector3 each, 2 cells, zero), then
 /// 0, 0, 0, 0 and rotation order 2.
 pub fn attach_args(obj: GameRef, ped: GameRef, bone: u64) -> [u64; 14] {
-    [obj[0], obj[1], ped[0], ped[1], bone, 0, 0, 0, 0, 0, 0, 0, 0, 2]
+    attach_args_rot(obj, ped, bone, 0.0)
+}
+
+/// As [`attach_args`], turned `rot_x` degrees about X (a Vector3 is 2 cells: x and y in the first).
+/// The rod hung tip down with no turn (2026-12-09): it is turned 180.
+pub fn attach_args_rot(obj: GameRef, ped: GameRef, bone: u64, rot_x: f32) -> [u64; 14] {
+    [obj[0], obj[1], ped[0], ped[1], bone, 0, 0, u64::from(rot_x.to_bits()), 0, 0, 0, 0, 0, 2]
+}
+
+/// The turn a gadget's prop needs in the hand.
+pub fn turn_of(model: u64) -> f32 {
+    if model == model_key("w_sports_fishingrod_01_rod_01") || model == vimp_proto::model::joaat("w_sports_fishingrod_01_rod_01") as u64 { 180.0 } else { 0.0 }
 }
 
 /// SET_ENTITY_COLLISION(obj, 0, 0, 0): the scripts turn a prop's collision off before they attach it.
@@ -299,12 +311,12 @@ mod tests {
 
     #[test]
     fn models_and_layouts() {
-        assert_eq!(prop_name(ROD), Some("w_sports_fishingrod_01"));
+        assert_eq!(prop_name(ROD), Some("w_sports_fishingrod_01_rod_01"));
         assert_eq!(prop_name(BINOCULARS), Some("w_kit_binoculars_01"));
         assert_eq!(prop_name(FLASHLIGHT), Some("w_kit_torch_01"));
         assert_eq!(prop_name(0x241C_85A2), None, "a gun is not a gadget");
         let m = prop_models(ROD).unwrap();
-        assert_eq!(m[0], model_key("w_sports_fishingrod_01"));
+        assert_eq!(m[0], model_key("w_sports_fishingrod_01_rod_01"));
         assert_eq!(m[1], 0x522E_2E42, "the asset index's joaat");
         assert_eq!(prop_models(BINOCULARS).unwrap()[1], 0x3B7B_B91B);
         let a = attach_args([3, 4], [5, 6], 9);

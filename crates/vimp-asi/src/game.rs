@@ -1634,7 +1634,8 @@ impl gadget::PropGame for LarpGame {
         if bone < 0 {
             return Err("the copy has no right hand bone".into());
         }
-        if self.n.call("ATTACH_ENTITY_TO_ENTITY", &gadget::attach_args(obj, ped, bone as u64)).is_none() {
+        let turn = self.n.call("GET_ENTITY_MODEL", &[obj[0], obj[1]]).map_or(0.0, |r| gadget::turn_of(r[0]));
+        if self.n.call("ATTACH_ENTITY_TO_ENTITY", &gadget::attach_args_rot(obj, ped, bone as u64, turn)).is_none() {
             return Err("ATTACH_ENTITY_TO_ENTITY is not in this build".into());
         }
         if !self.flag("IS_ENTITY_ATTACHED", obj) {
@@ -3186,7 +3187,7 @@ mod tests {
         assert_eq!(g.gadgets.len(), 1);
         assert_eq!(g.spawns.len(), 1, "one prop asked for");
         assert_eq!(g.spawns[0].kind, EntityKind::Object);
-        assert_eq!(g.spawns[0].model, vimp_proto::model::model_key("w_sports_fishingrod_01"));
+        assert_eq!(g.spawns[0].model, vimp_proto::model::model_key("w_sports_fishingrod_01_rod_01"));
         g.ped_weapon([1, 2], gadget::ROD);
         assert_eq!(g.spawns.len(), 1, "the same gadget again asks nothing more");
         g.pump_spawns();
