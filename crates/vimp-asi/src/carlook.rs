@@ -21,8 +21,9 @@
 //! matched 52 of 52). The list is read from the car's appearance component (the title's lookup by
 //! object id at RVA 0x4E68150; u32 count at +0x304, a pointer at +0x308 to item pointers, each
 //! item's hash at +0x20, the list the add and remove natives search). An owner sends it whole; a
-//! replica has what it lacks added and what the owner's car lacks taken off, read back
-//! [`FIT_AGAIN`] later and worked on again while items are off, [`FIT_PASSES`] passes at most.
+//! replica has what it lacks added and what the owner's car lacks taken off, starting
+//! [`FIT_FIRST`] after the list arrives (a car just made settles first), read back [`FIT_AGAIN`]
+//! later and worked on again while items are off, [`FIT_PASSES`] passes at most.
 //! When the list is readable it replaces the per-category recipes above.
 
 use std::collections::HashMap;
@@ -77,6 +78,10 @@ const SEEDS: &[&str] = &[
 pub const FIT_AGAIN: Duration = Duration::from_secs(2);
 /// Passes at most for one wanted list.
 pub const FIT_PASSES: u32 = 4;
+/// The first pass waits this long after the list arrives.
+pub const FIT_FIRST: Duration = Duration::from_millis(1500);
+/// A car whose list cannot be read is tried this many times before it is left.
+const FIT_UNREADABLE: u32 = 5;
 /// Add and remove calls at most per tick, all replicas together.
 const FIT_CALLS_PER_TICK: usize = 40;
 
@@ -149,8 +154,8 @@ struct Fit {
     want: Vec<u32>,
     due: Instant,
     pass: u32,
-    /// Items off after the last pass (a pass must help to be followed by another).
-    off: usize,
+    /// Reads that failed in a row.
+    unread: u32,
 }
 
 /// Replicas being given their owner's fitted list.
@@ -169,14 +174,14 @@ impl Fits {
         if self.jobs.get(&v).is_some_and(|f| f.want == want) {
             return;
         }
-        self.jobs.insert(v, Fit { want, due: now, pass: 0, off: usize::MAX });
+        self.jobs.insert(v, Fit { want, due: now + FIT_FIRST, pass: 0, unread: 0 });
     }
 
     pub fn has(&self, v: GameRef) -> bool {
         self.jobs.contains_key(&v)
     }
 
-    /// Works the due replicas: `have(v)` reads a car's list (None: gone or unreadable).
+    /// Works the due replicas: `have(v)` reads a car's list (None: gone or not readable now).
     pub fn tick(&mut self, c: &mut dyn Calls, have: &mut dyn FnMut(GameRef) -> Option<Vec<u32>>, now: Instant) {
         let mut calls = 0;
         let due: Vec<GameRef> = self.jobs.iter().filter(|(_, f)| f.due <= now).map(|(v, _)| *v).collect();
@@ -184,14 +189,19 @@ impl Fits {
             if calls >= FIT_CALLS_PER_TICK {
                 break;
             }
+            let Some(f) = self.jobs.get_mut(&v) else { continue };
             let Some(h) = have(v) else {
-                self.jobs.remove(&v);
+                f.unread += 1;
+                f.due = now + FIT_AGAIN;
+                if f.unread >= FIT_UNREADABLE {
+                    self.jobs.remove(&v);
+                }
                 continue;
             };
-            let Some(f) = self.jobs.get_mut(&v) else { continue };
+            f.unread = 0;
             let (off, on) = fit_diff(&h, &f.want);
             let left = off.len() + on.len();
-            if left == 0 || f.pass >= FIT_PASSES || left >= f.off {
+            if left == 0 || f.pass >= FIT_PASSES {
                 let pass = f.pass;
                 self.jobs.remove(&v);
                 let line = if left == 0 {
@@ -215,7 +225,6 @@ impl Fits {
             }
             calls += left;
             f.pass += 1;
-            f.off = left;
             f.due = now + FIT_AGAIN;
         }
     }
@@ -440,6 +449,9 @@ mod tests {
             fits.tick(f, &mut |v| cars.get(&v).cloned(), at);
         };
         tick(&mut fits, &mut f, t);
+        assert_eq!(f.calls, 0, "a new car settles first");
+        let t = t + FIT_FIRST;
+        tick(&mut fits, &mut f, t);
         assert_eq!(f.cars[&car], vec![2, 3, 4, 5]);
         assert_eq!(f.calls, 3, "one off, two on");
         tick(&mut fits, &mut f, t + Duration::from_millis(500));
@@ -452,20 +464,29 @@ mod tests {
         tick(&mut fits, &mut f, t + FIT_AGAIN * 2);
         assert_eq!(f.calls, 3);
 
-        // Items that never take: one more pass is not tried when the last did not help.
+        // Items that never take: FIT_PASSES passes, then left.
         let mut f = FitFake { cars: HashMap::from([(car, vec![1])]), lazy: true, calls: 0, logs: Vec::new() };
         let mut fits = Fits::default();
         fits.set(car, vec![7, 8], t);
-        for i in 0..6 {
-            tick(&mut fits, &mut f, t + FIT_AGAIN * i);
+        for i in 0..8 {
+            tick(&mut fits, &mut f, t + FIT_FIRST + FIT_AGAIN * i);
         }
         assert!(!fits.has(car));
-        assert_eq!(f.calls, 3, "one pass");
-        assert!(f.logs[0].contains("3 items off"), "{:?}", f.logs);
-        // A car that is gone is dropped.
+        assert_eq!(f.calls, 3 * FIT_PASSES as usize, "every pass");
+        assert!(f.logs[0].contains("3 items off its owner's after 4 passes"), "{:?}", f.logs);
+        // A car not readable for a moment is tried again; one that stays so is left.
         fits.set([9, 9], vec![1], t);
-        tick(&mut fits, &mut f, t);
-        assert!(!fits.has([9, 9]));
+        tick(&mut fits, &mut f, t + FIT_FIRST);
+        assert!(fits.has([9, 9]), "tried again");
+        f.cars.insert([9, 9], vec![]);
+        f.lazy = false;
+        tick(&mut fits, &mut f, t + FIT_FIRST + FIT_AGAIN);
+        assert_eq!(f.cars[&[9, 9]], vec![1], "fitted once readable");
+        fits.set([8, 8], vec![1], t);
+        for i in 0..6 {
+            tick(&mut fits, &mut f, t + FIT_FIRST + FIT_AGAIN * i);
+        }
+        assert!(!fits.has([8, 8]), "never readable: left");
     }
 
     /// Cars and the recipe each wears per category; a change applies at once.

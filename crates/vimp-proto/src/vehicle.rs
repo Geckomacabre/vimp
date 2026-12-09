@@ -17,8 +17,9 @@ pub const MAX_MODS: usize = 64;
 pub const MAX_PLATE: usize = 16;
 /// Most look categories in one detail.
 pub const MAX_LOOKS: usize = 32;
-/// Most fitted items in one detail (GTA VI cars have 130-160).
-pub const MAX_FITTED: usize = 256;
+/// Most fitted items in one detail (GTA VI cars have 130-160), 4 bytes each: a detail with them
+/// still fits one unreliable packet.
+pub const MAX_FITTED: usize = 200;
 
 /// [`crate::EntityState::vehicle_flags`] bits: a vehicle's switches, sent with every update.
 /// [`crate::EntityState::vehicle_known`] has the same bits for those its owner's game could read.
@@ -244,7 +245,7 @@ impl VehicleDetail {
             let n = self.fitted.len().min(MAX_FITTED);
             w.var(n as u64);
             for item in self.fitted.iter().take(n) {
-                w.var(u64::from(*item));
+                w.u32(*item);
             }
         }
     }
@@ -312,8 +313,7 @@ impl VehicleDetail {
             }
             let mut fitted = Vec::with_capacity(n);
             for _ in 0..n {
-                let v = r.var()?;
-                fitted.push(u32::try_from(v).map_err(|_| DecodeError::BadTag("fitted item", v))?);
+                fitted.push(r.u32()?);
             }
             d.fitted = fitted;
         }
@@ -450,11 +450,12 @@ mod tests {
         let mut w = Writer::new();
         w.u8(17).var(1).var(1).var(u64::from(detail::FITTED)).var(MAX_FITTED as u64 + 1);
         for i in 0..=MAX_FITTED {
-            w.var(i as u64);
+            w.u32(i as u32);
         }
         assert!(matches!(ClientMsg::decode(&w.buf), Err(DecodeError::TooLong(_))));
-        let mut w = Writer::new();
-        w.u8(17).var(1).var(1).var(u64::from(detail::FITTED)).var(1).var(1 << 40);
-        assert!(ClientMsg::decode(&w.buf).is_err(), "past 32 bits");
+        // A full list with every other field still fits one unreliable packet (1136 bytes).
+        let mut big = full();
+        big.fitted = (0..MAX_FITTED as u32).map(|i| i.wrapping_mul(0x9E37_79B9) | 0x8000_0000).collect();
+        assert!(ServerMsg::VehicleDetails(vec![(u32::MAX, big)]).encode().len() <= 1136);
     }
 }

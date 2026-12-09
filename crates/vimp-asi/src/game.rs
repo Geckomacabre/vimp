@@ -163,6 +163,8 @@ enum Give {
     Off,
 }
 const HORN_MS: u64 = 1500;
+/// A car's unchanged fitted list goes in its detail again this often.
+const FITTED_RESEND: Duration = Duration::from_secs(5);
 const HORN_AGAIN: std::time::Duration = std::time::Duration::from_millis(1000);
 
 const DAMAGE_READERS: [&str; 4] = ["IS_VEHICLE_WINDOW_INTACT", "_IS_VEHICLE_DOOR_BROKEN", "IS_VEHICLE_DOOR_FULLY_OPEN", "IS_VEHICLE_TYRE_BURST"];
@@ -288,7 +290,12 @@ pub struct LarpGame {
     /// Fitted item lists: owned cars' as last read (read again after a few seconds), and replicas
     /// being fitted with their owner's.
     fitted_read: HashMap<GameRef, (Instant, Option<Vec<u32>>)>,
+    /// The list last put in a car's detail, and when: sent again only when it changed or every
+    /// [`FITTED_RESEND`] (it is ~650 bytes; a lost one is made good by the next).
+    fitted_sent: HashMap<GameRef, (Instant, Vec<u32>)>,
     fits: carlook::Fits,
+    /// The bag reading was found to have stopped the game last time (its marker file was left).
+    bag_off: bool,
     /// Replicas whose owner holds the horn: when it was last sounded.
     horns: HashMap<GameRef, Instant>,
     /// Weapons given to replica peds (a ped must own a weapon before it can hold it), and the
@@ -413,6 +420,8 @@ impl LarpGame {
             look_marker: None,
             car_looks: CarLooks::default(),
             fitted_read: HashMap::new(),
+            fitted_sent: HashMap::new(),
+            bag_off: false,
             fits: carlook::Fits::default(),
             horns: HashMap::new(),
             given: std::collections::HashSet::new(),
@@ -1610,8 +1619,9 @@ impl Game for LarpGame {
 
     /// HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY(victim, attacker, 1, 1): the game's scripts.
     fn damaged_by(&mut self, victim: GameRef, attacker: GameRef) -> bool {
-        // A simplified ped (far off) lacks the part the command reads unchecked (see `pedguard`).
-        if pedguard::has(victim, &pedguard::DAMAGE) == Some(false) {
+        // A simplified ped (far off) lacks the part the command reads unchecked (see `pedguard`);
+        // victim and attacker both, when peds.
+        if pedguard::has(victim, &pedguard::DAMAGE) == Some(false) || pedguard::has(attacker, &pedguard::DAMAGE) == Some(false) {
             return false;
         }
         self.n.call("HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY", &[victim[0], victim[1], attacker[0], attacker[1], 1, 1]).is_some_and(|r| r[0] & 0xFF != 0)
@@ -2096,8 +2106,13 @@ impl Game for LarpGame {
             self.fitted_read.insert(v, (now, carlook::fitted(v)));
         }
         if let Some(items) = self.fitted_read.get(&v).and_then(|(_, f)| f.clone()) {
-            d.has |= detail::FITTED;
-            d.fitted = items;
+            let due = self.fitted_sent.get(&v).is_none_or(|(at, sent)| *sent != items || now.duration_since(*at) >= FITTED_RESEND);
+            if due {
+                self.fitted_sent.retain(|_, (at, _)| now.duration_since(*at) < Duration::from_secs(60));
+                self.fitted_sent.insert(v, (now, items.clone()));
+                d.has |= detail::FITTED;
+                d.fitted = items;
+            }
         } else if let Some(looks) = self.car_looks.read(&mut self.n, v, now) {
             d.has |= detail::LOOKS;
             d.looks = looks;
@@ -2227,10 +2242,25 @@ impl Game for LarpGame {
     /// CLEAR_OVERRIDE_WEATHER(), _SET_WEATHER_TYPE_FROZEN(0) the game's scripts.
     fn worn_look(&mut self, ped: GameRef) -> Option<Vec<u64>> {
         let mut items = self.read_worn(ped)?;
-        if self.bag_sync {
+        if self.bag_sync && !self.bag_off {
             if self.bag_read.is_none_or(|(t, _)| t.elapsed() >= bag::READ_EVERY) {
-                // The last asset reference: the player's own outfit has none on foot; a carried bag is one.
-                let r = bag::read_refs(ped).and_then(|refs| refs.last().copied());
+                // A marker file is kept while the first read runs: found at the next start, that
+                // read stopped the game, and bags are not read again.
+                let marker = self.look_marker.as_ref().map(|m| m.with_file_name("vimp-bag-check.tmp"));
+                let first = self.bag_read.is_none();
+                if first && let Some(m) = &marker {
+                    if m.exists() {
+                        self.bag_off = true;
+                        let _ = std::fs::remove_file(m);
+                        ffi::log("vimp: bags: reading your bag stopped the game last time; carried bags are not sent this session");
+                        return Some(items);
+                    }
+                    let _ = std::fs::write(m, b"vimp was reading your outfit's assets\n");
+                }
+                let r = bag::read_refs(ped).and_then(|refs| bag::carried(&refs));
+                if first && let Some(m) = &marker {
+                    let _ = std::fs::remove_file(m);
+                }
                 if r != self.bag_read.and_then(|b| b.1) {
                     ffi::log(&match r {
                         Some(r) => format!("vimp: bags: you carry {:08x}.{:08x}.{:08x}; others will see it", r[0], r[1], r[2]),

@@ -7,7 +7,7 @@
 //! +0x3290: `u32 capacity, u32 count, u32 ids[100]` (an id is the vehicle object's +0x9C). The
 //! insert has no bounds check and the next field is a lock word, so the 101st entry deadlocks the
 //! game. The post-create step is run by the title's vehicle spawner for each request it made; the
-//! only maker of vehicles from parameters is that spawner, and vimp's cars come from the title's
+//! only caller of the title's create-from-parameters found is that spawner, and vimp's cars come from the title's
 //! own async create command, so they should leave the table by themselves. This module checks
 //! that rather than trusting it:
 //! - no new vehicle is asked for while the table holds [`MAX_PENDING`] or more;
@@ -35,8 +35,9 @@ pub const CAPACITY: u32 = 100;
 pub const MAX_PENDING: u32 = 60;
 /// A car of ours still listed this long after it appeared has not been finished by the title.
 pub const SETTLE: std::time::Duration = std::time::Duration::from_secs(3);
-/// Object listings are skipped above this share of the reference pool in use.
-pub const REF_POOL_MAX_USE: f32 = 0.5;
+/// Object listings are skipped above this share of the reference pool in use (larp itself stops
+/// making object references at half; this leaves the game's scripts more).
+pub const REF_POOL_MAX_USE: f32 = 0.25;
 
 /// The vehicle table: count and ids (only the first `count`, at most the capacity).
 #[derive(Debug, Clone, PartialEq, Eq)]

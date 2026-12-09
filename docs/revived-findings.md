@@ -5,6 +5,11 @@ free-roam mod on larp. Its author offered to collaborate. vimp uses its **findin
 game tables, commands, argument layouts, limits and orders of operations), written again in vimp's
 own code. No ReVIved code is copied.
 
+A second source: some addresses and command layouts ReVIved uses come from the
+[viper](https://github.com/viper-community/viper) layout tables (GPL-3.0) it builds on: the outfit
+commands' hashes, the outfit lookup and lock, the asset streamer's arguments. vimp uses those
+facts too (item 2), checked against the game's code bytes; no viper code is copied either.
+
 Addresses are RVAs of build b99f876b from the image's preferred base 0x140000000. Every call into
 the title's own code checks the code bytes there first and does nothing on a mismatch.
 
@@ -18,8 +23,8 @@ game. Their cars were made by a direct engine call that skips the post-create st
 filled on busy roads.
 
 **vimp:** vimp's cars come from the title's async create command (through larp's vehicle wrapper),
-not from a direct engine call. The title's only maker of vehicles from parameters is its vehicle
-spawner, which runs the post-create step for each request it made, so vimp's cars should leave the
+not from a direct engine call. The only caller of the title's create-from-parameters found is its
+vehicle spawner, which runs the post-create step for each request it made, so vimp's cars should leave the
 table by themselves. Rather than trust that, `crates/vimp-asi/src/pending.rs`:
 - reads the table; no new vehicle is asked for while 60 or more are listed (a log line says so);
 - checks each car vimp made 3 s after it appeared, and before vimp deletes one: if it is still
@@ -29,11 +34,12 @@ table by themselves. Rather than trust that, `crates/vimp-asi/src/pending.rs`:
 
 **Their second limit** (README "Achievements log", 0.0.70 to 0.0.71): asking for a script reference
 for every nearby object filled a fixed pool and the title stopped itself. vimp's `share_props`
-lists every object through larp's `world_get_all`, which makes a reference per object. larp's walk
-already keeps a reserve of that pool (half of it for objects), and some larp builds cannot list at
-all, so vimp cannot run it dry; but the references stay until the objects go. vimp now reads the
-pool (pointer at 0x98F84A0, capacity +0x0C, in use +0x10) and skips object listings while more than
-half of it is in use (one log line). Population scans list peds and vehicles only, as before.
+lists every object through larp's `world_get_all`, which makes a reference per object. larp
+already bounds this (it stops making object references at half the pool, and some larp builds
+cannot list at all), so vimp cannot run it dry; but the references stay until the objects go.
+vimp now reads the pool (pointer at 0x98F84A0, capacity +0x0C, in use +0x10) and skips object
+listings while more than a quarter of it is in use, leaving the game's own scripts more room (one
+log line). Population scans list peds and vehicles only, as before.
 
 **Tests:** `pending::tests` (the table read from bytes, bounded at its capacity, an overrun
 reported full, another layout refused; the pool header read).
@@ -55,8 +61,10 @@ not shared by them either (their A122 is open): no finding to use for that half.
 
 **vimp** (`crates/vimp-asi/src/bag.rs`, `bag_sync = 1`, on with `appearance`):
 - every 3 s the local player's outfit is captured into an appearance request and its asset
-  references are read from the request's entry under the title's outfit lock; the last one is the
-  bag (the player's own outfit has none on foot);
+  references are read from the request's entry under the title's outfit lock; the bag is the last
+  one that is not a body (a body's ends in kind 4: a player on an NPC model has one, a story
+  player on foot none). As with the worn-list read, a marker file is kept while the first read
+  runs; found at the next start, bags are not read that session;
 - it rides in the look's item list as three tagged keys, so no protocol change: an older vimp finds
   no slot for them and leaves them off;
 - on a copy, once its clothes are on and checked, the asset is streamed with the title's streamer,
@@ -64,7 +72,7 @@ not shared by them either (their A122 is open): no finding to use for that half.
   new dressing (a dressing replaces the bag); taken off with the next look that has no bag.
 
 **Tests:** `bag::tests` (a reference through the look and back in any order, partial tags ignored;
-references parsed and capped; a bag waits while the copy is being dressed and goes with the copy).
+references parsed and capped, bodies not taken for bags; a bag waits while the copy is being dressed and goes with the copy).
 
 **In game:** carry the stash bag. Your `vimp.log`: "bags: you carry …". The other player's log:
 "bags: a player's bag put on their copy (ok, …)", and on their screen the bag on your back with the
@@ -85,15 +93,19 @@ The natives only queue the change; the car's component applies it a moment later
 
 **vimp** (`crates/vimp-asi/src/carlook.rs`):
 - owners read their car's whole list (every 3 s per car) and send it as a new `VehicleDetail`
-  field (`fitted`, up to 256 hashes; protocol 11 -> **12**); when the list cannot be read, the old
+  field (`fitted`, up to 200 hashes of 4 bytes, so a detail still fits one packet; protocol
+  11 -> **12**) when it changed, and every 5 s anyway; when the list cannot be read, the old
   per-category recipes go instead;
-- a replica gets the difference: what it lacks added, what the owner's car lacks taken off, at
-  most 40 calls a tick; read back 2 s later and worked on again while a pass helps (4 passes at
-  most); one log line per car says how it ended.
+- a replica gets the difference 1.5 s after the list arrives (a car just made settles first):
+  what it lacks added, what the owner's car lacks taken off, at most 40 calls a tick; read back
+  2 s later and worked on again, 4 passes at most (their order); a car not readable for a moment
+  is tried again; one log line per car says how it ended.
 
 **Tests:** `carlook::tests` (the list read from memory and its diff; a replica fitted in passes; a
-list that never takes stops after one pass), `vehicle::tests::fitted_items_go_as_one_list_when_they_change`,
-the proto round trip, caps and refusals, and the fuzz generator.
+list that never takes stops after one pass), `vehicle::tests::fitted_items_go_as_one_list_when_they_change`, the proto round trip, caps,
+refusals and the one-packet size, the fuzz generator, and the loopback test
+`fitted_item_lists_reach_every_copy` (five cars of 160 items, through the server, to a second
+player and a late joiner).
 
 **In game:** both players on protocol 12. Get in a car with an unusual paint: the other player's
 `vimp.log` has "car look: a replica has its owner's N fitted items" and the colour matches on their
@@ -113,7 +125,8 @@ and hold a crouched, still body with a **timed duck** (2.6 s), given again every
 
 **vimp:**
 - `motion::HeightRule` in `drive_on_foot` (remote players and ped clones), not while the copy is
-  down or mid-jump;
+  down or mid-jump, and only while its player stands (a copy trailing on stairs or a slope is
+  lower by itself);
 - new state flag `CLIMBING` (IS_PED_CLIMBING or IS_PED_VAULTING on the sender); copies get
   TASK_CLIMB on its rising edge and are not re-tasked for 1.5 s;
 - `ped_crouch` gives TASK_DUCK 2600 ms, and a crouched copy standing still gets it again every
@@ -121,7 +134,7 @@ and hold a crouched, still body with a **timed duck** (2.6 s), given again every
 - vimp already held off re-tasking for 0.8 s after a jump (what their copies also needed).
 
 **Tests:** `motion::tests::a_copy_off_its_players_height_is_put_there_then_pinned`,
-`gait_hold_tests::climbs_heights_and_ducks` (one climb per edge, the copy put on the roof after
+(including a runner on a slope left alone), `gait_hold_tests::climbs_heights_and_ducks` (one climb per edge, the copy put on the roof after
 0.4 s, ducks at 0, 2 and 4 s).
 
 **In game:** stand on a car roof: the other player's copy of you is up there within half a second.
@@ -143,7 +156,8 @@ HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY (the last two named with their lookups).
 (adopted game peds included), and CLEAR_PED_TASKS_IMMEDIATELY when a copy leaves a car.
 `crates/vimp-asi/src/pedguard.rs` looks the component up first with the title's own lookup
 (0x4F03110 and 0x4E59150, by the ped object's id at +0x9C, which the title's own callers pass) and
-skips the command for a ped without it. vimp does not call the other three.
+skips the command for a ped without it; for the damage query both the victim and the attacker, as
+they check both. vimp does not call the other three.
 
 **Tests:** `pedguard::tests` (ped ids by their type bits). The lookups themselves need the game.
 

@@ -1058,6 +1058,38 @@ fn looks_reach_replicas() {
 /// Detailed vehicle sync (RageCoop's design): a VI Menu spawn's lock, damage, health and
 /// switches show on Bob's copy; nothing is re-applied while nothing changes; a change is applied
 /// once; a player who joins later sees the car as it is now, from the server's copy of its detail.
+/// GTA VI cars' whole fitted lists (160 items each, every detail carrying them) reach another
+/// player's copies and a late joiner's, several cars at once: the detail still fits a packet.
+#[test]
+fn fitted_item_lists_reach_every_copy() {
+    use vimp_proto::{VehicleDetail, detail};
+    let mut rig = Rig::new(Box::new(OneResource { data: b"print('hi')".to_vec(), lie: false }), ServerConfig::default());
+    let a = rig.add("Ann", [100.0, 200.0, 30.0], "");
+    let b = rig.add("Bob", [110.0, 200.0, 30.0], "");
+    let mut cars = Vec::new();
+    for i in 0..5u32 {
+        let car = rig.g(a).make(EntityKind::Vehicle, CAR, [100.0 + 4.0 * i as f32, 205.0, 30.0], 0.0);
+        let mut fitted: Vec<u32> = (0..160u32).map(|k| (k + 1000 * i).wrapping_mul(0x9E37_79B9) | 0x8000_0000).collect();
+        fitted.sort_unstable();
+        let d = VehicleDetail { has: detail::FITTED | detail::LOCK | detail::BODY_HEALTH, fitted, lock: 1, body_health: 0.9, ..Default::default() };
+        rig.g(a).entities.get_mut(&car).unwrap().detail = Some(d.clone());
+        cars.push((car, d));
+    }
+    rig.until("both joined", |r| r.c(a).phase == Phase::Ready && r.c(b).phase == Phase::Ready);
+    for (car, _) in &cars {
+        assert!(rig.clients[a].0.network_entity(*car, EntityKind::Vehicle));
+    }
+    let shows_all = |r: &Rig, i: usize| {
+        cars.iter().all(|(car, d)| {
+            let Some(net) = r.c(a).entity_refs().into_iter().find(|(_, _, g)| *g == Some(*car)).map(|e| e.0) else { return false };
+            r.c(i).entity_refs().into_iter().find(|(id, _, _)| *id == net).and_then(|e| e.2).is_some_and(|c| r.g(i).entities.get(&c).is_some_and(|e| e.detail.as_ref() == Some(d)))
+        })
+    };
+    rig.until("Bob's copies have every car's list", |r| shows_all(r, b));
+    let c = rig.add("Cat", [104.0, 210.0, 30.0], "");
+    rig.until("Cat's copies too", |r| r.c(c).phase == Phase::Ready && shows_all(r, c));
+}
+
 #[test]
 fn vehicle_details_reach_replicas_and_late_joiners() {
     use vimp_client::VehicleOp;

@@ -209,7 +209,8 @@ impl HeightRule {
         if airborne || speed > 0.5 {
             self.pinned = false;
         }
-        if !airborne && dz > Self::OFF_M && ground < Self::NEAR_M {
+        // Only while its player stands: a copy trailing on stairs or a slope is lower by itself.
+        if !airborne && speed <= 0.5 && dz > Self::OFF_M && ground < Self::NEAR_M {
             self.off_since.get_or_insert(now_ms);
         } else {
             self.off_since = None;
@@ -808,6 +809,11 @@ mod tests {
         assert!(!h.update(true, 0.0, 2.0, 0.0, 1000));
         assert!(!h.update(false, 0.0, 2.0, 5.0, 2000));
         assert!(!h.update(false, 0.0, 2.0, 5.0, 3000));
+        // Running up a slope, the copy 1.5 m behind and 0.6 m lower: left to its walk.
+        let mut h = HeightRule::default();
+        for t in (0..3000).step_by(50) {
+            assert!(!h.update(false, 5.0, 0.6, 1.5, t), "at {t}");
+        }
     }
 
     #[test]

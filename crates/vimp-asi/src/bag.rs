@@ -9,7 +9,8 @@
 //! - Read (the local player, every [`READ_EVERY`]): a new appearance request filled with what the
 //!   ped wears (`_0xB50C7619AE6B8700(ped, req)`), its asset references read from the request's
 //!   entry (the title's lookup at RVA 0x2772490 under the outfit lock at 0x7895AB8: count u32 at
-//!   +0x6C, a pointer at +0x70 to 12-byte references), the request released.
+//!   +0x6C, a pointer at +0x70 to 12-byte references), the request released. The bag is the last
+//!   reference that is not a body ([`carried`]).
 //! - Sent inside the look's item list as three tagged keys (no protocol change; a vimp that does
 //!   not know them finds no slot for them and leaves them off).
 //! - Put on (a copy, once its clothes are on and checked): the asset is streamed (the title's own
@@ -87,6 +88,12 @@ pub fn parse_refs(count: u32, bytes: &[u8]) -> Vec<AssetRef> {
         .map(|c| [0, 4, 8].map(|o| u32::from_le_bytes([c[o], c[o + 1], c[o + 2], c[o + 3]])))
         .filter(|r| r[0] != 0)
         .collect()
+}
+
+/// The bag among a ped's asset references: the last one that is not a body (a body's ends in
+/// kind 4, `..04`; a player on an NPC model has one, a story player on foot none).
+pub fn carried(refs: &[AssetRef]) -> Option<AssetRef> {
+    refs.iter().rev().copied().find(|r| r[2] & 0xF != 4)
 }
 
 /// The request id cells of a reference (lo: words 0 and 1, hi: word 2).
@@ -292,6 +299,11 @@ mod tests {
         assert_eq!(parse_refs(1, &b), vec![[1, 2, 3]]);
         assert_eq!(parse_refs(99, &b).len(), 2, "never past the bytes");
         assert_eq!(id_cells([0x38c6_b1c7, 0x44e2_1c90, 0xff0f_0401]), (0x44e2_1c90_38c6_b1c7, 0xff0f_0401));
+        let (body, bag) = ([1, 2, 0xff07_0404], [3, 4, 0xff0f_0401]);
+        assert_eq!(carried(&[body, bag]), Some(bag));
+        assert_eq!(carried(&[bag, body]), Some(bag), "a body after it is skipped");
+        assert_eq!(carried(&[body]), None, "an NPC model's own body is no bag");
+        assert_eq!(carried(&[]), None);
     }
 
     #[test]
