@@ -236,6 +236,11 @@ fn main() {
     let mut their_last_vehicle = 0u32;
     let mut last_frame = Instant::now();
     let mut holding = false;
+    // Parking sense (2026-12-09: its car drove into theirs where they had parked). Driving to where
+    // they parked, it parks its own car short of theirs, leaves it there (`left_car`) and walks over to
+    // their path: `walk_over` is how far it is off that path then, and over how long that shrinks to 0.
+    let mut left_car: Option<vimp_client::GameRef> = None;
+    let mut walk_over: Option<([f32; 2], Instant, f32)> = None;
     loop {
         let frame = Instant::now();
         let dt = frame.duration_since(last_frame);
@@ -491,7 +496,10 @@ fn main() {
                     let flat = |p: [f32; 3]| ((p[0] - m.state.pos[0]).powi(2) + (p[1] - m.state.pos[1]).powi(2)).sqrt();
                     // The nearer of them and the vehicle they left, while they are still by it (a car they
                     // parked and walked away from must not keep the replay from parking there).
-                    let by_it = their_car_pos.filter(|v| (v[0] - live[0]).hypot(v[1] - live[1]) < 15.0);
+                    // Driving, their parked car counts however far they walked from it: the replay is
+                    // heading to park where it stands.
+                    let driving = ghost_has_car || m.car.is_some();
+                    let by_it = their_car_pos.filter(|v| !live_in_car && (driving || (v[0] - live[0]).hypot(v[1] - live[1]) < 15.0));
                     let d = by_it.map_or(flat(live), |v| flat(live).min(flat(v)));
                     // The car gap holds while the ghost still has its car (the replay stepping out of it
                     // near them dropped it to the 2 m walking gap and its boat drifted into theirs).
@@ -524,9 +532,52 @@ fn main() {
                 }
                 m
             });
+            // Held short of their parked car while the replay still drives: park here and skip to
+            // the moment they got out (once that is `delay` old), then walk over to their path.
+            if let (Some(cur), Some(p), Some((_, false))) = (blended.as_ref(), their_car_pos, live_now)
+                && cur.car.is_some()
+                && (p[0] - cur.state.pos[0]).hypot(p[1] - cur.state.pos[1]) < a.car_gap + 2.0
+                && let Some(exit) = seen.iter().find(|x| x.at > cur.at && x.car.is_none()).copied()
+                && let Some(hb) = now.checked_sub(a.delay).and_then(|t| t.checked_duration_since(exit.at))
+            {
+                let mut g = game.borrow_mut();
+                let here = g.local.pos;
+                let off = [here[0] - exit.state.pos[0], here[1] - exit.state.pos[1]];
+                let over = (off[0].hypot(off[1]) / 1.4).clamp(2.0, 12.0);
+                walk_over = Some((off, Instant::now(), over));
+                if let Some((_, r)) = car.take() {
+                    if let Some(v) = g.entities.get_mut(&r) {
+                        v.vel = [0.0; 3];
+                        v.pedals = Some([0.0, 1.0, 0.0]);
+                    }
+                    if let Some(old) = left_car.replace(r) {
+                        g.entities.remove(&old);
+                    }
+                }
+                g.local_vehicle = None;
+                held_back = hb;
+                holding = false;
+                say!("vimp-ghost: parked {:.0} m short of their car; walking over", off[0].hypot(off[1]));
+                drop(g);
+                sleep_frame(frame);
+                continue;
+            }
             if let Some(m) = blended {
                 let mut g = game.borrow_mut();
                 let mut s = m.state;
+                // Walking over from where it parked: off their path by `off`, shrinking to 0.
+                if let Some((off, t0, over)) = walk_over {
+                    let k = t0.elapsed().as_secs_f32() / over;
+                    if k >= 1.0 || m.car.is_some() {
+                        walk_over = None;
+                    } else {
+                        let f = 1.0 - k;
+                        s.pos[0] += off[0] * f;
+                        s.pos[1] += off[1] * f;
+                        s.vel[0] -= off[0] / over;
+                        s.vel[1] -= off[1] / over;
+                    }
+                }
                 s.vehicle = 0;
                 s.seat = 0;
                 g.local = PlayerState { time_ms: g.local.time_ms, ..s };
@@ -542,6 +593,9 @@ fn main() {
                             Some((cm, r)) if cm == model && g.entities.contains_key(&r) => r,
                             _ => {
                                 if let Some((_, old)) = car.take() {
+                                    g.entities.remove(&old);
+                                }
+                                if let Some(old) = left_car.take() {
                                     g.entities.remove(&old);
                                 }
                                 let r = g.make(EntityKind::Vehicle, model, s.pos, s.heading);
