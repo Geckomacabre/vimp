@@ -75,6 +75,8 @@ pub struct Boot {
     pub rendezvous: Option<String>,
     /// `sv_public 1`: list this server on the rendezvous service's public list (opt-in).
     pub public: bool,
+    /// The master list: `sv_master`, `sv_licenseKey`, `sv_listed` (see `master`).
+    pub master: crate::master::MasterListing,
     pub warnings: Vec<String>,
 }
 
@@ -171,6 +173,7 @@ impl Boot {
                     match arg(1).to_ascii_lowercase().as_str() {
                         "tags" => self.cfg.tags = vimp_proto::status::parse_tags(&arg(2)),
                         "gametype" => self.cfg.gametype = arg(2),
+                        "locale" => self.cfg.locale = vimp_proto::master::clean_locale(&arg(2)),
                         "sv_projectdesc" => self.cfg.description = arg(2),
                         "banner_detail" => self.url(&arg(2), "banner_detail", |c, u| c.banner = u),
                         _ => {}
@@ -180,6 +183,11 @@ impl Boot {
                 "rcon_password" => self.rcon_password = arg(1),
                 "sv_rendezvous" => self.rendezvous = Some(arg(1)).filter(|s| !s.is_empty()),
                 "sv_public" => self.public = matches!(arg(1).as_str(), "1" | "true" | "yes" | "on"),
+                // The master list (FiveM's names): where, the listing key, and whether to list.
+                "sv_master" | "sv_master1" => self.master.master = arg(1),
+                "sv_licensekey" => self.master.key = crate::master::LicenseKey::new(&arg(1)),
+                "sv_listed" => self.master.listed = Some(!matches!(arg(1).to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")),
+                "sv_locale" => self.cfg.locale = vimp_proto::master::clean_locale(&arg(1)),
                 "exec" => {
                     let p = dir.join(arg(1));
                     if let Err(e) = self.exec(&p, depth + 1) {
@@ -187,7 +195,7 @@ impl Boot {
                     }
                 }
                 "load_server_icon" => self.warnings.push("load_server_icon: not used by vimp (ignored; sv_icon takes an https address of a PNG)".into()),
-                "sv_licensekey" | "sv_scripthookallowed" | "sv_enforcegamebuild" | "onesync" => {
+                "sv_scripthookallowed" | "sv_enforcegamebuild" | "onesync" => {
                     self.warnings.push(format!("{cmd}: not used by vimp (ignored)"));
                 }
                 _ => self.lines.push(raw.trim().to_string()),
@@ -278,7 +286,8 @@ mod tests {
         assert_eq!(b.cfg.hostname, "My Server");
         assert_eq!(b.rcon_password, "pw");
         assert_eq!(b.lines, ["sv_hostname \"My Server\"", "ensure chat", "set foo bar"]);
-        assert_eq!(b.warnings.len(), 1);
+        assert!(b.warnings.is_empty(), "sv_licenseKey is vimp's too now: {:?}", b.warnings);
+        assert_eq!(b.master.key.expose(), "xyz");
         assert!(!b.public, "off unless asked");
         assert!(Boot::from_text("sv_rendezvous rv.example.net:30199
 sv_public 1

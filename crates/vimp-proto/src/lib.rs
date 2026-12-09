@@ -7,6 +7,7 @@
 pub mod codec;
 pub mod coop;
 pub mod joincode;
+pub mod master;
 pub mod model;
 pub mod msg;
 pub mod status;

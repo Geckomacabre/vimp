@@ -103,6 +103,8 @@ pub struct ServerConfig {
     pub gametype: String,
     pub icon: String,
     pub banner: String,
+    /// The players' language for the master list (`sets locale "en-US"`), empty if not set.
+    pub locale: String,
 }
 
 impl Default for ServerConfig {
@@ -131,6 +133,7 @@ impl Default for ServerConfig {
             gametype: String::new(),
             icon: String::new(),
             banner: String::new(),
+            locale: String::new(),
         }
     }
 }
@@ -160,6 +163,8 @@ pub struct Server {
     pub public: bool,
     rv_secret: String,
     rv_sent: Option<Instant>,
+    /// The master list this server is on (`sv_licenseKey`): its address and the heartbeat thread.
+    master: Option<(String, crate::master::Lister)>,
 }
 
 fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -202,6 +207,7 @@ impl Server {
                 format!("{:016x}", (t as u64) ^ (u64::from(std::process::id()) << 32) ^ 0x9E37_79B9_7F4A_7C15)
             },
             rv_sent: None,
+            master: None,
         };
         s.refresh_resources();
         Ok(s)
@@ -342,6 +348,7 @@ impl Server {
             let msg = format!("rv register {}{}", self.rv_secret, if self.public { " public" } else { "" });
             self.net.send_oob(rv, msg.as_bytes());
         }
+        self.master_pass(now);
         let now_ms = self.now_ms();
         self.scripts.tick(&self.world, now_ms);
         for m in self.scripts.take_resource_changes() {
@@ -394,6 +401,9 @@ impl Server {
     }
 
     pub fn shutdown(&mut self, reason: &str) {
+        if let Some((_, l)) = self.master.as_mut() {
+            l.bye();
+        }
         let ids: Vec<u16> = self.world.borrow().players.keys().copied().collect();
         for id in ids {
             self.drop_player(id, reason);
@@ -445,6 +455,59 @@ impl Server {
             for p in vimp_net::fit_unreliable(&others, |c| ServerMsg::Snapshot { time_ms, players: c.to_vec() }.encode()) {
                 self.net.send(conn, Channel::Unreliable, &p);
             }
+        }
+    }
+
+    /// Lists this server on `url` with `key` (a heartbeat now and every minute).
+    pub fn list_on(&mut self, url: &str, key: crate::master::LicenseKey) {
+        match crate::master::Lister::start(url, key) {
+            Ok(l) => {
+                self.print(format!("listing on the master list {url}"));
+                self.master = Some((url.to_string(), l));
+            }
+            Err(e) => self.print(format!("master list: cannot start ({e})")),
+        }
+    }
+
+    /// The join id the master list gave, once listed.
+    pub fn join_id(&self) -> Option<&str> {
+        self.master.as_ref().and_then(|(_, l)| l.id.as_deref())
+    }
+
+    /// What a heartbeat tells the master list (the same details as the status query).
+    pub fn heartbeat(&self) -> vimp_proto::master::Heartbeat {
+        let i = self.status_info("");
+        vimp_proto::master::Heartbeat {
+            port: self.local_addr().port(),
+            name: i.hostname,
+            description: i.description,
+            tags: i.tags,
+            gametype: i.gametype,
+            icon: i.icon,
+            banner: i.banner,
+            clients: i.clients,
+            max_clients: i.max_clients,
+            protocol: PROTOCOL_VERSION,
+            locale: if self.cfg.locale.is_empty() { self.world.borrow().convar("locale").unwrap_or("").to_string() } else { self.cfg.locale.clone() },
+            version: i.version,
+            password: !self.cfg.password.is_empty(),
+        }
+    }
+
+    fn master_pass(&mut self, now: Instant) {
+        let Some((_, l)) = self.master.as_ref() else { return };
+        if l.due(now) {
+            let hb = self.heartbeat();
+            if let Some((_, l)) = self.master.as_mut() {
+                l.send(hb, now);
+            }
+        }
+        let lines = match self.master.as_mut() {
+            Some((url, l)) => l.poll(url),
+            None => Vec::new(),
+        };
+        for line in lines {
+            self.print(line);
         }
     }
 
