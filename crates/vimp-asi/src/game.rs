@@ -1026,7 +1026,8 @@ impl Game for LarpGame {
     /// TASK_JUMP(ped, 0): the game's scripts (a ped by reference; a sequence at
     /// the game's scripts passes 1).
     fn ped_jump(&mut self, ped: GameRef) {
-        self.n.call("TASK_JUMP", &[ped[0], ped[1], 0]);
+        let r = self.n.call("TASK_JUMP", &[ped[0], ped[1], 0]);
+        ffi::log(&format!("vimp: a player's copy jumps (TASK_JUMP {})", if r.is_some() { "called" } else { "refused" }));
     }
 
     /// Down: SET_PED_CAN_RAGDOLL(ped, 1) (a copy is made with ragdoll off), then

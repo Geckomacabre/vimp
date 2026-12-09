@@ -327,6 +327,8 @@ pub struct Client {
     script_spawns: Vec<(Ticket, EntityKind, u64, [f32; 3], f32, u32, bool)>,
     /// The local player's jumps, sent as flags::JUMPING.
     jump: JumpDetector,
+    /// The jump being sent was logged (one line a jump).
+    jump_logged: bool,
     /// Entities other plugins made (VI Menu's spawns), to announce on the next tick.
     external: Vec<(GameRef, EntityKind)>,
     /// Those announced: deleted for everyone when they stop existing here.
@@ -409,6 +411,7 @@ impl Client {
             rv_sent_ms: 0,
             script_spawns: Vec::new(),
             jump: JumpDetector::default(),
+            jump_logged: false,
             external: Vec::new(),
             shared: HashSet::new(),
             last_shot_ms: None,
@@ -1560,8 +1563,12 @@ impl Client {
         }
         // Jumps from the motion (IS_PED_JUMPING does not read true on this build).
         if self.jump.update(&self.cfg.motion, state.vel, local.vehicle.is_some(), now_ms) {
+            if state.flags & flags::JUMPING == 0 && !self.jump_logged {
+                self.log(&format!("vimp: your jump is sent (upward {:.1} m/s)", state.vel[2]));
+            }
             state.flags |= flags::JUMPING;
         }
+        self.jump_logged = state.flags & flags::JUMPING != 0;
         if let Some(v) = local.vehicle {
             let known = self.world.borrow().net_id_of(v.entity);
             match known {
