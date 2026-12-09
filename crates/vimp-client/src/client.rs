@@ -107,6 +107,10 @@ pub struct ClientConfig {
     /// Held on foot, the player points and others' copies of it too (a VK code; 0 off;
     /// vimp.ini: point_key).
     pub point_key: u32,
+    /// The bug-report capture key (a VK code; 0 off; vimp.ini: capture_key) and the folder the
+    /// files go to (None: no captures).
+    pub capture_key: u32,
+    pub capture_dir: Option<std::path::PathBuf>,
 }
 
 impl Default for ClientConfig {
@@ -129,6 +133,8 @@ impl Default for ClientConfig {
             coop: CoopConfig::default(),
             loadout: LoadoutConfig::default(),
             point_key: 0x42,
+            capture_key: crate::capture::DEFAULT_KEY,
+            capture_dir: None,
         }
     }
 }
@@ -374,6 +380,7 @@ pub struct Client {
     /// else, the outfit each NPC copy should wear and the copy last dressed from it.
     outfit_reads: population::OutfitReads,
     npc_outfits: HashMap<u32, ([u32; 3], Option<GameRef>)>,
+    last_capture_ms: Option<u64>,
     /// Population: our role, our game's ambient entities found (by probing), those asked to be
     /// networked, those networked (net id -> entity), the probe cycle and the next selection.
     pub role: Role,
@@ -471,6 +478,7 @@ impl Client {
             police_bullets: 0,
             outfit_reads: population::OutfitReads::default(),
             npc_outfits: HashMap::new(),
+            last_capture_ms: None,
             role: Role::Solo,
             pop_known: HashMap::new(),
             pop_pending: HashSet::new(),
@@ -736,6 +744,15 @@ impl Client {
             self.point_down = down && (self.point_down || !(self.ui.wants_input() || self.scripts.wants_focus()));
         }
         if self.scripts.wants_focus() && self.scripts.key(&self.world, vk, down, shift) {
+            return None;
+        }
+        if self.cfg.capture_key != 0 && vk == self.cfg.capture_key && down && !self.ui.wants_input() {
+            let now = self.now_ms();
+            let line = match self.capture() {
+                Ok(name) => format!("capture saved: {name} (in the logs folder; Send-Logs takes it along)"),
+                Err(e) => format!("capture not saved: {e}"),
+            };
+            self.ui.add_chat("vimp", &line, 0x9FD8FF, now);
             return None;
         }
         self.ui.set_online(self.in_session());
@@ -2345,6 +2362,93 @@ impl Client {
             Value::Array(vec![Value::Int(vh), Value::Int(ah), Value::Int(0), Value::Int(0), Value::Int(0), Value::Bool(fatal), Value::Int(i64::from(weapon)), Value::Int(i64::from(amount))]),
         ];
         self.scripts.local_event(&self.world, "gameEventTriggered", args);
+    }
+
+    // ---- bug-report capture (`crate::capture`)
+
+    /// Writes a capture file; its name (no folder), or why not.
+    pub fn capture(&mut self) -> Result<String, String> {
+        let now_ms = self.now_ms();
+        if self.last_capture_ms.is_some_and(|t| now_ms.saturating_sub(t) < crate::capture::MIN_GAP_MS) {
+            return Err("one a second".into());
+        }
+        let Some(dir) = self.cfg.capture_dir.clone() else { return Err("no folder for it".into()) };
+        self.last_capture_ms = Some(now_ms);
+        let c = self.capture_now(now_ms);
+        let name = crate::capture::file_name(c.unix_s);
+        std::fs::create_dir_all(&dir).map_err(|e| e.kind().to_string())?;
+        std::fs::write(dir.join(&name), crate::capture::render(&c)).map_err(|e| e.kind().to_string())?;
+        self.log(&format!("vimp: capture saved: {name} ({} players, {} entities)", c.players.len(), c.entities.len()));
+        Ok(name)
+    }
+
+    fn capture_now(&mut self, now_ms: u64) -> crate::capture::Capture {
+        use crate::capture::{Capture, EntityRow, NEAREST, PlayerRow};
+        let slot_name = |s: &Slot| match s {
+            Slot::None => "not made",
+            Slot::Spawning { .. } => "being made",
+            Slot::Live { .. } => "live",
+            Slot::Retry { .. } => "failed, retrying",
+        };
+        let (me, local, names) = {
+            let w = self.world.borrow();
+            let names: Vec<(u16, String)> = w.players.iter().map(|(id, p)| (*id, p.name.clone())).collect();
+            (w.me, w.local, names)
+        };
+        let mut c = Capture {
+            unix_s: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
+            now_ms,
+            me,
+            protocol: vimp_proto::PROTOCOL_VERSION,
+            phase: format!("{:?}", self.phase),
+            role: format!("{:?}", self.role),
+            ..Default::default()
+        };
+        let mut wanted: Vec<(u16, u8)> = self.coop.wanted.iter().map(|(p, l)| (*p, *l)).collect();
+        wanted.sort_unstable();
+        c.wanted = wanted;
+        let mut g = self.game.borrow_mut();
+        for (id, name) in names {
+            let mut row = PlayerRow { id, name, ..Default::default() };
+            if id == me {
+                row.sent = local.map(|l| l.state);
+            } else if let Some(r) = self.remotes.get(&id) {
+                row.sent = r.buf.latest().copied();
+                row.slot = slot_name(&r.ped).into();
+                if let Slot::Live { entity, .. } = r.ped {
+                    row.here = g.entity_pos(entity);
+                    row.here_health = g.health(entity);
+                }
+            }
+            c.players.push(row);
+        }
+        let at = local.map_or([0.0; 3], |l| l.state.pos);
+        let mut ents: Vec<(f32, EntityRow)> = self
+            .ents
+            .iter()
+            .map(|(id, e)| {
+                let entity = if let Slot::Live { entity, .. } = e.slot { Some(entity) } else { None };
+                let here = entity.and_then(|x| g.entity_pos(x));
+                let sent = if e.owner == me { None } else { e.buf.latest().copied() };
+                let p = here.or(sent.map(|s| s.pos)).unwrap_or(e.spawn_pos);
+                let d = ((p[0] - at[0]).powi(2) + (p[1] - at[1]).powi(2) + (p[2] - at[2]).powi(2)).sqrt();
+                let row = EntityRow {
+                    net_id: *id,
+                    kind: e.kind,
+                    model: e.model,
+                    owner: e.owner,
+                    ours: e.owner == me,
+                    slot: slot_name(&e.slot).into(),
+                    here,
+                    here_health: entity.and_then(|x| g.health(x)),
+                    sent,
+                };
+                (d, row)
+            })
+            .collect();
+        ents.sort_by(|a, b| a.0.total_cmp(&b.0));
+        c.entities = ents.into_iter().take(NEAREST).map(|(_, r)| r).collect();
+        c
     }
 
     // ---- NPC outfits (ReVIved-MP's A115)

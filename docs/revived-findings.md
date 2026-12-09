@@ -331,3 +331,42 @@ protocol fuzz with the new message. The guard and the capture on NPCs need the g
 **In game.** Two PCs with `shared_population = 1`: NPC copies on the follower's screen should wear
 the same clothes, hair and body as on the host's. Watch the host's log for "reading an NPC's
 outfit stopped the game" after a crash, and for "the game did not take" lines on the follower.
+
+## R4. Tooling: F4 capture and Send-Logs
+
+**What they had.** [ReVIved-MP](https://github.com/DerpyLeader/ReVIved-MP): in a hand-played
+two-game run the tester presses F4 when something looks wrong, and both players' state and what the
+six nearest NPCs (and their copies on the other game) do are recorded, with a screenshot of both
+screens; `Send-Logs.cmd` in their kit zips what the game logged, and their crash reports of
+2026-12-08 were written from such ZIPs. The idea only; nothing of theirs was used. Ours records one
+game's view per press (each player presses F4 in their own game; both files go in the reports) and
+takes no screenshot.
+
+**What we did.**
+- **F4 capture** (`vimp-client/src/capture.rs`, `Client::capture`; `capture_key = F4` in vimp.ini,
+  empty turns it off). One text file, `vimp-capture-YYYYMMDD-HHMMSS.txt` (UTC), in the pack's
+  `home\logs` (else `vimp-captures` beside vimp.ini): protocol, our id, phase and population role,
+  everyone's wanted level; each player as their game last sent them (position, heading, velocity,
+  speed, health, flags by name, model, weapon, vehicle and seat, time) and, for the others, their
+  copy here (made or not, position, health, how far it is off); the 12 nearest networked entities
+  (net id, kind, model, owner, ours or not, made or not, position and health here, what the owner
+  last sent and how far off it is). A chat line names the file (no folder); one a second at most;
+  the key is not passed on while chat or a menu has the keyboard. No addresses or paths go in it.
+- **Send-Logs** (`tools/send-logs.ps1`): finds the pack at or above itself (or `-Pack`), takes
+  `home\logs\*.log` and the captures from the last 2 days (`-Days`), `shvi\scripts\vimp.ini`,
+  `vimp-server\server.cfg` and its logs, notes any crash markers (`vimp-*-check.tmp`) left behind,
+  and writes `vimp-logs-<time>.zip` to the Desktop with `ABOUT.txt` listing what is in it. Every
+  file is rewritten with IPv4/IPv6 addresses, address and room codes, password/token/licence-key
+  settings, the pack folder, user folders and the user and computer names replaced. Crash dumps are
+  left out (memory cannot be cleaned). It sends nothing: the player looks inside and passes it on.
+
+**Tests.** `capture::tests` (file names by date, leap day included; the text), the loopback test
+`f4_captures_both_players_and_the_nearest_npcs` (F4 at Ann's with Bob and a shared NPC: one file,
+both players, Bob's copy, the NPC as ours; a second press within a second makes none),
+`ini::tests` (the key: F4 by default, empty off). `send-logs.ps1 -SelfTest` checks the redaction
+on 13 lines (addresses, clock times kept, codes, secrets, paths, hex and version numbers kept); it
+was also run on a made-up pack folder here.
+
+**In game.** Press F4 while connected: the chat line names the file and it is in `home\logs`.
+Check F4 does nothing else in the game or in VI Menu. Run Send-Logs from the pack folder and look
+inside the ZIP.

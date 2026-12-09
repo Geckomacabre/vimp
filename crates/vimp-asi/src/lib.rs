@@ -366,6 +366,8 @@ fn run() {
         vehicles: vehicle_config(&ini),
         loadout: loadout_config(&ini),
         point_key: ini::point_key(&ini),
+        capture_key: ini::capture_key(&ini),
+        capture_dir: Some(capture_dir(&dir)),
         ..Default::default()
     };
     let mut larp = LarpGame::new();
@@ -441,6 +443,13 @@ fn combat_config(ini: &Ini) -> CombatConfig {
 /// Population settings from vimp.ini. Off unless `shared_population = 1`: an older vimp.ini says
 /// `population = 1` (that key is no longer read), and its `population_radius/peds/vehicles` were
 /// for the earlier design, so the shared area has keys of its own.
+/// Where F4 captures go: the pack's logs folder (`home\logs`, beside the plugin's `shvi\scripts`),
+/// so the Send-Logs script takes them along; else a `vimp-captures` folder beside vimp.ini.
+fn capture_dir(dir: &Path) -> PathBuf {
+    let logs = dir.parent().and_then(Path::parent).map(|p| p.join("home").join("logs"));
+    logs.filter(|l| l.is_dir()).unwrap_or_else(|| dir.join("vimp-captures"))
+}
+
 fn population_config(ini: &Ini) -> PopulationConfig {
     let d = PopulationConfig::default();
     let on = |k: &str, def: bool| if ini.get(k).is_empty() { def } else { ini.flag(k) };

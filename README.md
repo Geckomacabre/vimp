@@ -54,6 +54,7 @@ What was **seen in a real two-player game** is kept apart from what is only writ
 | 📝 | Entering and leaving cars with the game's animations | In the code, not yet confirmed |
 | 📝 | Riding as a passenger: others' copies sit in the seat they sit in; F7 > Co-op > "Get in a friend's car" (`/board`) puts you in a free seat of the nearest friend's car | In the code, not yet confirmed |
 | 📝 | Car paint, parts and styling: a GTA VI car's look is its list of fitted items (130-160), copied whole | New (protocol 12), not yet seen; found by [ReVIved-MP](https://github.com/DerpyLeader/ReVIved-MP) |
+| 📝 | Bug reports: F4 saves what your game knows about every player and the nearest NPCs and cars to `home\logs`; `tools\send-logs.ps1` zips your logs with addresses, codes, passwords and paths taken out | New, not yet used in a session |
 | ❌ | Plate text, indicators | No way found yet on this build |
 | ❌ | Custom streamed assets; HTML NUI | Not possible yet (see NUI-lite) |
 

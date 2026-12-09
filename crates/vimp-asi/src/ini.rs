@@ -46,6 +46,9 @@ chat_key = T
 ; Point (as FiveM's B): hold it on foot and your character points; the others see it too.
 ; Empty: off.
 point_key = B
+; Bug-report capture: saves what your game knows about every player and the nearest NPCs and
+; cars to a file in the logs folder (send it with Send-Logs). Empty: off.
+capture_key = F4
 ; The listen server's server.cfg (its resources are in the folder beside it, resources/).
 ; Empty: vimp-server\\server.cfg beside vimp.asi.
 server_cfg =
@@ -213,6 +216,14 @@ pub fn point_key(ini: &Ini) -> u32 {
     }
 }
 
+/// The bug-report capture key (F4 when not set; empty: off).
+pub fn capture_key(ini: &Ini) -> u32 {
+    match ini.values.get("capture_key") {
+        None => vimp_client::capture::DEFAULT_KEY,
+        Some(v) => vk_of(v).unwrap_or(0),
+    }
+}
+
 /// A key name (`F7`, `T`, `0x76`) as a VK code.
 pub fn vk_of(name: &str) -> Option<u32> {
     let n = name.trim().to_ascii_uppercase();
@@ -270,6 +281,9 @@ mod tests {
     fn point_key_and_loadout() {
         let t = Ini::parse(TEMPLATE);
         assert_eq!(point_key(&t), 0x42, "B");
+        assert_eq!(capture_key(&t), 0x73, "F4");
+        assert_eq!(capture_key(&Ini::parse("name = Ann\n")), 0x73, "not set: F4");
+        assert_eq!(capture_key(&Ini::parse("capture_key =\n")), 0, "empty: off");
         assert!(t.flag("share_loadout"));
         assert_eq!(point_key(&Ini::parse("point_key =
 ")), 0, "empty: off");
