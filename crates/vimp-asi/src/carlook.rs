@@ -9,10 +9,11 @@
 //! - 0x5F92584040AFFA8B(vehicle, category) is the recipe a car wears in a category, 0 none, -1 no
 //!   vehicle (0x4A82780; the game's scripts reads it like this before it swaps a recipe).
 //!
-//! The categories are joaat hashes of their names. The game's scripts pass these to the
-//! in-category native as constants ([`CATEGORIES`]): PAINT1_COLOUR and PAINT2_COLOUR (read
-//! together, each recipe then turned into its RGB to compare the two paints), PAINT3_COLOUR,
-//! PAINT1_TYPE and LIVERY (read, then taken off). They are always synced. Further categories are
+//! The categories are joaat hashes of their names, constants in the game's scripts
+//! ([`CATEGORIES`]): PAINT1_COLOUR and PAINT2_COLOUR (passed to the in-category native together,
+//! each recipe then turned into its RGB to compare the two paints) and LIVERY (read, then taken
+//! off); PAINT3_COLOUR and PAINT1_TYPE are compared with recipes' categories beside them. They
+//! are always synced. Further categories are
 //! looked up once from recipes the VI Menu research named (neons, tint, styling); in this build the
 //! game knows none of those names (all 20 come back -1), so those add nothing for now.
 //! An owner reads its car's recipe in each category (one car per frame at most, each car every few
@@ -67,16 +68,18 @@ const MAX_READ_LOG: u32 = 8;
 const SLOW_READ: Duration = Duration::from_millis(30);
 const SLOW_READS: u32 = 3;
 
-/// Look categories the game's scripts pass to the in-category native (joaat of the name; the
-/// constant the scripts use in brackets): synced whether or not the category native knows them.
+/// Look categories from the game's scripts (joaat of the name; the scripts' constant in the
+/// comments): synced whether or not the category native knows them.
 pub const CATEGORIES: &[&str] = &[
-    // 0xFDB508CB, 0x96853611: read together, then each recipe's RGB compared.
+    // 0xFDB508CB, 0x96853611: passed to the in-category native together, then each recipe's RGB
+    // compared.
     "PAINT1_COLOUR",
     "PAINT2_COLOUR",
-    // 0x5A3D8325, 0xC22B0BD3: in the same category switch as the two above.
+    // 0x5A3D8325, 0xC22B0BD3: not seen passed to it; compared, beside the paints and the livery,
+    // with the category the category native returns for a recipe.
     "PAINT3_COLOUR",
     "PAINT1_TYPE",
-    // 0x805D8F10: read for a model's livery, and taken off.
+    // 0x805D8F10: passed to it for a model's livery, and that recipe taken off.
     "LIVERY",
 ];
 
@@ -359,14 +362,8 @@ impl CarLooks {
                 let list: Vec<String> = looks.iter().map(|(k, r)| format!("{k:08X}={r:08X}")).collect();
                 c.log(&format!("vimp: car looks: an owned car wears {} ({} of {} categories readable, {} us)", list.join(" "), looks.len(), cats.len(), took.as_micros()));
             }
-            if took >= SLOW_READ {
-                self.slow += 1;
-                if self.slow >= SLOW_READS {
-                    self.stopped = true;
-                    self.cache.clear();
-                    c.log(&format!("vimp: car looks: {} reads took {} ms or more (the last {} ms); owned cars' looks are no longer read", self.slow, SLOW_READ.as_millis(), took.as_millis()));
-                    return None;
-                }
+            if self.read_took(c, took) {
+                return None;
             }
             if looks.is_empty() {
                 self.cache.remove(&v);
@@ -376,6 +373,24 @@ impl CarLooks {
             self.cache.retain(|_, (at, _)| now.duration_since(*at) < FORGET);
         }
         self.cache.get(&v).map(|(_, l)| l.clone())
+    }
+
+    /// Counts a read that took `took`: [`SLOW_READS`] slow ones in a row stop owners' reads for
+    /// the session (true then). A fast read resets the count, so a single hitch now and then
+    /// never does.
+    fn read_took(&mut self, c: &mut dyn Calls, took: Duration) -> bool {
+        if took < SLOW_READ {
+            self.slow = 0;
+            return false;
+        }
+        self.slow += 1;
+        if self.slow < SLOW_READS {
+            return false;
+        }
+        self.stopped = true;
+        self.cache.clear();
+        c.log(&format!("vimp: car looks: {} reads in a row took {} ms or more (the last {} ms); owned cars' looks are no longer read", self.slow, SLOW_READ.as_millis(), took.as_millis()));
+        true
     }
 
     /// Takes off what `v` wears in `category` and puts `recipe` on; false when it already wears it.
@@ -704,6 +719,28 @@ mod tests {
         let looks = l.read(&mut f, car, Instant::now()).unwrap();
         assert_eq!(looks.len(), 6);
         assert!(looks.contains(&(77, 0)));
+    }
+
+    #[test]
+    fn only_slow_reads_in_a_row_stop_reading() {
+        let mut f = fake();
+        let car = [5, 6];
+        f.cars.insert(car, HashMap::new());
+        let mut l = CarLooks::default();
+        let (slow, fast) = (SLOW_READ, Duration::from_micros(20));
+        for _ in 0..5 {
+            for _ in 1..SLOW_READS {
+                assert!(!l.read_took(&mut f, slow));
+            }
+            assert!(!l.read_took(&mut f, fast), "a fast read in between: still reading");
+        }
+        assert!(l.read(&mut f, car, Instant::now()).is_some());
+        for _ in 1..SLOW_READS {
+            assert!(!l.read_took(&mut f, slow));
+        }
+        assert!(l.read_took(&mut f, slow));
+        assert!(f.logs.last().unwrap().contains("in a row"), "{:?}", f.logs);
+        assert_eq!(l.read(&mut f, car, Instant::now() + READ_EVERY), None, "stopped");
     }
 
     #[test]

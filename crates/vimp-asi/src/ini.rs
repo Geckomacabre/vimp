@@ -61,7 +61,8 @@ fire_task = 0
 ; working, off by default).
 aim_pose = 0
 ; Send your car's full list of fitted items (1). Off by default: reading it takes the game's
-; script lock and froze the game for 0.5-1 s every 3 s while driving (2026-12-09).
+; script lock and froze the game for 0.5-1 s every 3 s while driving (2026-12-09). Paint and
+; livery are synced without it.
 car_fitted = 0
 ; Getting into a seat another player's copy sits in sends you to a free seat instead of pulling
 ; the copy out (0: off; not yet seen working here).
