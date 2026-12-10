@@ -159,6 +159,15 @@ pub fn log_report(victim: &str, out: &Outcome) -> Option<String> {
     Some(format!("vimp: {what}: {d} damage to {victim} (damage record named us: {}; report {n})", if out.recorded { "yes" } else { "no" }))
 }
 
+/// Owner's health sets that did not hold, told so far ([`tell_unheld`]).
+static UNHELD_TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Whether to log this owner's-health set that did not hold: the first 8, then every power of two.
+pub fn tell_unheld() -> bool {
+    let n = UNHELD_TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    n <= 8 || n.is_power_of_two()
+}
+
 /// What became of a replica this frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Outcome {
@@ -170,6 +179,8 @@ pub struct Outcome {
     pub recorded: bool,
     /// Remake it (dead here, alive at its owner's).
     pub respawn: bool,
+    /// Its owner's health was set on it and did not hold.
+    pub unheld: bool,
 }
 
 /// This frame's local player, as [`Blame::note`] takes it.
@@ -299,7 +310,12 @@ impl HealthTrack {
             let close = at.is_some_and(|p| me.within_reach(p));
             let weapon = shot || (by_ped && (!vehicle || close)) || (close && !vehicle);
             let rammed = !weapon && (by_car || at.is_some_and(|p| me.rammed(p, now_ms)));
-            if (weapon || rammed) && cfg.friendly_fire {
+            // A car copy wrecked here while its owner's lives: its death is its owner's to decide.
+            // Only our shots at it count (a crash is played in its owner's game too, and a copy
+            // pushed into place can take far more than the car did: 2026-12-09, 1433 reported for
+            // a crash and the owner's car blew up).
+            let wrecked = vehicle && !owner_dead && g.is_dead(e) && !shot;
+            if (weapon || rammed) && !wrecked && cfg.friendly_fire {
                 let d = (exp - h).max(1) as u32;
                 self.owed = self.owed.saturating_add(d);
                 if rammed {
@@ -341,7 +357,11 @@ impl HealthTrack {
             self.applied = Some(owner_health);
             self.retry_ms = now_ms + MIRROR_RETRY_MS;
             g.set_health(e, owner_health, [0, 0]);
-            here = g.health(e);
+            let now = g.health(e);
+            out.unheld = now.is_some_and(|h| h != owner_health);
+            // Never above the owner's: a set that lands late must not make its owner's own loss
+            // read as a drop of ours.
+            here = now.map(|h| h.min(owner_health));
         }
         self.expected = here;
         let dead_here = g.is_dead(e);
@@ -520,6 +540,32 @@ mod tests {
         }
         assert_eq!(g.entities[&rep].health, 160, "set again until it held");
         assert_eq!(sets, 1);
+    }
+
+    /// A car copy wrecked here by a crash, its owner's car alive: nothing sent (the crash is
+    /// played in its owner's game too). Our shot at it that wrecks it: sent.
+    #[test]
+    fn a_car_copy_wrecked_here_by_a_crash_is_not_reported() {
+        let mut g = StubGame::new(1, [0.0; 3]);
+        let mut me = me(&g);
+        let mine = g.make(EntityKind::Vehicle, 9, [0.0; 3], 0.0);
+        let rep = g.make(EntityKind::Vehicle, 2, [3.0, 0.0, 0.0], 0.0);
+        g.entities.get_mut(&rep).unwrap().health = 1000;
+        let cfg = CombatConfig::default();
+        let mut t = HealthTrack::default();
+        t.update(&mut g, &cfg, rep, true, &me, 1000, false, 0);
+        me.note(50, &Me { ped: me.ped, vehicle: Some(mine), driving: Some(([1.0, 0.0, 0.0], 12.0)), ..Me::default() });
+        g.hurt(rep, 1433, mine);
+        t.update(&mut g, &cfg, rep, true, &me, 1000, false, 100);
+        assert_eq!(t.update(&mut g, &cfg, rep, true, &me, 1000, false, 100 + HIT_SUM_MS).damage, None);
+        let rep = g.make(EntityKind::Vehicle, 2, [20.0, 0.0, 0.0], 0.0);
+        g.entities.get_mut(&rep).unwrap().health = 1000;
+        let mut t = HealthTrack::default();
+        t.update(&mut g, &cfg, rep, true, &me, 1000, false, 1000);
+        me.note(1050, &Me { ped: me.ped, weapon: PISTOL, shot: Some(shot_line([0.0; 3], 0.0, [20.0, 0.0, 0.5])), ..Me::default() });
+        g.hurt(rep, 1000, me.ped);
+        t.update(&mut g, &cfg, rep, true, &me, 1000, false, 1100);
+        assert_eq!(t.update(&mut g, &cfg, rep, true, &me, 1000, false, 1100 + HIT_SUM_MS).damage, Some(1000));
     }
 
     #[test]

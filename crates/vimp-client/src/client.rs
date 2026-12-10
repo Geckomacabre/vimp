@@ -2284,6 +2284,10 @@ impl Client {
                     let dead = target.has(flags::DEAD);
                     if cc.combat || cc.friendly_fire {
                         let out = r.health.update(&mut *g, &cc, entity, false, &blame, i32::from(target.health), dead, now_ms);
+                        if out.unheld && combat::tell_unheld() {
+                            let has = g.health(entity);
+                            g.log(&format!("vimp: player {id}'s copy: its player's health {} did not hold here (it has {has:?})", target.health));
+                        }
                         if let Some(a) = out.damage {
                             let weapon = if out.cause == combat::Cause::Car { 0 } else { my_weapon };
                             if let Some(line) = combat::log_report(&format!("player {id}'s copy"), &out) {
@@ -2933,6 +2937,10 @@ impl Client {
                     let Some(target) = e.buf.sample(now_ms) else { continue };
                     if (cc.combat || cc.friendly_fire) && e.kind != EntityKind::Object {
                         let out = e.health.update(&mut *g, &cc, entity, e.kind == EntityKind::Vehicle, &blame, i32::from(target.health), target.has(entity_flags::DEAD), now_ms);
+                        if out.unheld && combat::tell_unheld() {
+                            let has = g.health(entity);
+                            g.log(&format!("vimp: {:?} {id} of player {}: its owner's health {} did not hold here (it has {has:?})", e.kind, e.owner, target.health));
+                        }
                         if let Some(a) = out.damage {
                             let weapon = if out.cause == combat::Cause::Car { 0 } else { my_weapon };
                             if let Some(line) = combat::log_report(&format!("{:?} {id} of player {}", e.kind, e.owner), &out) {
