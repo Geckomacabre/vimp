@@ -1987,9 +1987,11 @@ fn soak_eight_players_coming_and_going() {
     println!("soak: {secs} s, {rejoins} rejoins, all eight in");
 }
 
-/// Bob goes for the driver's seat of Ann's car while her copy sits in it: he is sent to a free
-/// seat instead of pulling her copy out (their A111 jack guard). A seat with nobody in it, or an
-/// NPC, is left alone.
+/// Bob goes for the driver's seat of Ann's car while her copy sits in it: he is put in a free
+/// passenger seat instead of pulling her copy out (their A111 jack guard), once, with no get-in
+/// task that could jack her. As on a host's game, his game keeps saying he goes for her seat
+/// whatever is done: the first version re-sent him 23 times and she was pulled out in the end.
+/// A seat with nobody in it is left alone, and a full car only stops him.
 #[test]
 fn getting_into_a_players_seat_takes_a_free_one() {
     let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
@@ -2013,18 +2015,46 @@ fn getting_into_a_players_seat_takes_a_free_one() {
         r.g(b).entities[&p].vehicle == Some((cc, -1))
     });
     let cc = copy(&rig).unwrap();
-    rig.g(b).board_tasks = true;
+    let ann = ann_at_bobs(&rig).unwrap();
+    let me = rig.g(b).player.unwrap();
+    let guarded = |r: &Rig| r.g(b).logs.iter().filter(|l| l.contains("(jack guard)")).count();
+    {
+        let mut g = rig.g(b);
+        g.board_tasks = true;
+        g.stubborn_entering = true;
+        g.local_entering = Some((cc, -1));
+    }
+    rig.run_for(2000);
+    assert_eq!(rig.g(b).entities[&me].vehicle, Some((cc, 0)), "put in the first passenger seat");
+    assert_eq!(rig.g(b).entities[&ann].vehicle, Some((cc, -1)), "Ann's copy stays at the wheel");
+    assert!(rig.g(b).boardings.iter().all(|(p, _)| *p != me), "no get-in task: {:?}", rig.g(b).boardings);
+    assert_eq!(guarded(&rig), 1, "once: {:?}", rig.g(b).logs);
+    assert!(rig.g(b).logs.iter().any(|l| l.contains("(-1) has another player in it: seated in seat 0")), "{:?}", rig.g(b).logs);
+    // Out again, going for a free seat: left alone.
+    {
+        let mut g = rig.g(b);
+        g.entities.get_mut(&me).unwrap().vehicle = None;
+        g.local_vehicle = None;
+        g.local_seat = None;
+        g.local_entering = Some((cc, 1));
+    }
+    rig.run_for(1000);
+    assert_eq!(rig.g(b).local_entering, Some((cc, 1)));
+    assert_eq!(rig.g(b).entities[&me].vehicle, None);
+    assert_eq!(guarded(&rig), 1);
+    // No free seat: stopped, said once, never seated or tasked.
+    rig.g(b).passenger_seats.insert(cc, 0);
+    rig.g(b).local_entering = Some((cc, -1));
+    rig.run_for(2000);
+    assert_eq!(rig.g(b).entities[&me].vehicle, None);
+    assert_eq!(rig.g(b).entities[&ann].vehicle, Some((cc, -1)));
+    assert!(rig.g(b).boardings.iter().all(|(p, _)| *p != me), "{:?}", rig.g(b).boardings);
+    assert_eq!(guarded(&rig), 2, "{:?}", rig.g(b).logs);
+    // The same, with a game that stops getting in when told.
+    rig.g(b).stubborn_entering = false;
     rig.g(b).local_entering = Some((cc, -1));
     rig.run_for(400);
-    let me = rig.g(b).player.unwrap();
     assert_eq!(rig.g(b).local_entering, None, "the getting-in was stopped");
-    assert!(rig.g(b).boardings.contains(&(me, Some((cc, 0)))), "sent to the free seat: {:?}", rig.g(b).boardings);
-    // A free seat: left alone.
-    rig.g(b).boardings.clear();
-    rig.g(b).local_entering = Some((cc, 1));
-    rig.run_for(400);
-    assert_eq!(rig.g(b).local_entering, Some((cc, 1)));
-    assert!(rig.g(b).boardings.iter().all(|(p, _)| *p != me), "{:?}", rig.g(b).boardings);
 }
 
 /// Ann fires: the pedestrians of Bob's own game near her copy are sent running from it, once a
