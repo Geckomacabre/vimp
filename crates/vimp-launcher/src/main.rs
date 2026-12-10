@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::text::{LayoutJob, TextFormat, TextWrapping};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Rect, RichText, Sense, Stroke, StrokeKind, Vec2, pos2, vec2};
 use vimp_launcher::browser::{Browser, Status, Verdict, key_of, resolve};
+use vimp_launcher::game_settings::{self, GameSettings, Section};
 use vimp_launcher::launch::{Console, KEEP_RAM_MAX, LaunchSpec, Mode, Outcome, Running, Said, clean_name, newest_log, parse_line};
 use vimp_launcher::list::{self, Row, SortBy};
 use vimp_launcher::master;
@@ -312,6 +313,9 @@ struct App {
     shot: Option<Shot>,
     started: Instant,
     styled: bool,
+    /// larp's settings files of the pack (read when Settings opens) and the last write's note.
+    game_ini: Option<GameSettings>,
+    game_note: Option<(String, Color32)>,
 }
 
 fn exe_dir() -> PathBuf {
@@ -460,6 +464,8 @@ impl App {
             demo,
             shot: a.shot.clone().map(|path| Shot { path, asked: false, frames: 0, done: Default::default() }),
             started: Instant::now(),
+            game_ini: None,
+            game_note: None,
             styled: false,
         };
         for s in app.settings.favourites.iter().chain(app.settings.recent.iter()) {
@@ -894,6 +900,8 @@ impl App {
             self.message = Some((o.summary(), if o.ok() { GREEN } else { RED }));
             self.outcome = Some(o);
             self.game = None;
+            // larp's F10 menu may have changed its settings files: read again.
+            self.game_ini = None;
         }
         for (target, name) in self.browser.poll(now) {
             if self.settings.rename(&target, &name) {
@@ -988,6 +996,9 @@ impl App {
             return;
         }
         self.page = p;
+        if p == Page::Settings {
+            self.game_ini = None;
+        }
         self.filter_open = false;
         self.sort_open = false;
         self.remember_tab();
@@ -2665,6 +2676,7 @@ impl App {
 
     fn settings_page(&mut self, ui: &mut egui::Ui, full: Rect) {
         let mut changed = false;
+        self.load_game_settings();
         self.column_page(ui, full, "Settings", |app, ui| {
             let field_w = 420.0;
             if ui.button(RichText::new("Legal notices").size(14.0)).clicked() {
@@ -2673,14 +2685,11 @@ impl App {
             ui.add_space(8.0);
             theme::card(ui, |ui| {
                 ui.set_width(ui.available_width());
-                theme::section(ui, "Streamer mode");
+                let (label, help) = game_settings::launcher("streamer_mode");
+                theme::section(ui, label);
                 ui.add_space(6.0);
-                changed |= ui.checkbox(&mut app.settings.streamer, RichText::new("Streamer mode: hide every IP address, address code and room code").size(15.0)).changed();
-                ui.label(
-                    RichText::new("Server pages, history, Direct connect and the search box show \"hidden\" instead, and what you type there is masked. The game's online menu shows no address or code.")
-                        .color(DIM)
-                        .size(12.5),
-                );
+                changed |= ui.checkbox(&mut app.settings.streamer, RichText::new("Streamer mode: hide every IP address, address code and room code").size(15.0)).on_hover_text(help).changed();
+                ui.label(RichText::new(help).color(DIM).size(12.5));
             });
             ui.add_space(12.0);
             ui.horizontal_top(|ui| {
@@ -2704,9 +2713,7 @@ impl App {
                 theme::section(ui, "Player");
                 ui.add_space(6.0);
                 egui::Grid::new("s-player").num_columns(2).spacing([24.0, 10.0]).min_col_width(150.0).show(ui, |ui| {
-                    ui.label("Your name");
-                    changed |= ui.add(egui::TextEdit::singleline(&mut app.settings.name).desired_width(240.0)).changed();
-                    ui.end_row();
+                    changed |= launcher_row(ui, "name", |ui| ui.add(egui::TextEdit::singleline(&mut app.settings.name).desired_width(240.0)).changed());
                 });
             });
             ui.add_space(12.0);
@@ -2715,35 +2722,24 @@ impl App {
                 theme::section(ui, "Game and pack");
                 ui.add_space(6.0);
                 egui::Grid::new("s-game").num_columns(2).spacing([24.0, 10.0]).min_col_width(150.0).show(ui, |ui| {
-                    ui.label("Pack folder");
-                    ui.vertical(|ui| {
-                        changed |= ui.add(egui::TextEdit::singleline(&mut app.settings.pack_dir).hint_text(app.exe_dir.display().to_string()).desired_width(field_w)).changed();
-                        ui.label(RichText::new("The folder with play.bat and play.ps1. Empty: the launcher's own folder.").color(FAINT).size(12.0));
+                    let hint = app.exe_dir.display().to_string();
+                    changed |= launcher_row(ui, "pack_dir", |ui| ui.add(egui::TextEdit::singleline(&mut app.settings.pack_dir).hint_text(hint).desired_width(field_w)).changed());
+                    let hint = if app.pack.game_dir.as_os_str().is_empty() { "the folder with game_scarlett_master.exe".to_string() } else { app.pack.game_dir.display().to_string() };
+                    changed |= launcher_row(ui, "game_dir", |ui| ui.add(egui::TextEdit::singleline(&mut app.settings.game_dir).hint_text(hint).desired_width(field_w)).changed());
+                    changed |= launcher_row(ui, "console", |ui| {
+                        let before = app.settings.console;
+                        egui::ComboBox::from_id_salt("console").selected_text(app.settings.console.arg()).show_ui(ui, |ui| {
+                            ui.selectable_value(&mut app.settings.console, Console::SeriesX, "series-x (default)");
+                            ui.selectable_value(&mut app.settings.console, Console::SeriesS, "series-s (1080p, lighter)");
+                        });
+                        before != app.settings.console
                     });
-                    ui.end_row();
-                    ui.label("Game folder");
-                    ui.vertical(|ui| {
-                        let hint = if app.pack.game_dir.as_os_str().is_empty() { "the folder with game_scarlett_master.exe".to_string() } else { app.pack.game_dir.display().to_string() };
-                        changed |= ui.add(egui::TextEdit::singleline(&mut app.settings.game_dir).hint_text(hint).desired_width(field_w)).changed();
-                        ui.label(RichText::new("Empty: the folder play.bat remembered (game-dir.txt).").color(FAINT).size(12.0));
-                    });
-                    ui.end_row();
-                    ui.label("Console profile");
-                    let before = app.settings.console;
-                    egui::ComboBox::from_id_salt("console").selected_text(app.settings.console.arg()).show_ui(ui, |ui| {
-                        ui.selectable_value(&mut app.settings.console, Console::SeriesX, "series-x (default)");
-                        ui.selectable_value(&mut app.settings.console, Console::SeriesS, "series-s (1080p, lighter)");
-                    });
-                    changed |= before != app.settings.console;
-                    ui.end_row();
-                    ui.label("Keep RAM (GB)");
-                    changed |= ui.add(egui::DragValue::new(&mut app.settings.keep_ram_gb).range(0..=KEEP_RAM_MAX)).on_hover_text("0: no RAM floor (PCs with 16 GB)").changed();
-                    ui.end_row();
-                    ui.label("Shared world");
-                    changed |= ui.checkbox(&mut app.settings.run_world, "this PC runs the shared peds and traffic (-RunWorld)").changed();
-                    ui.end_row();
+                    changed |= launcher_row(ui, "keep_ram_gb", |ui| ui.add(egui::DragValue::new(&mut app.settings.keep_ram_gb).range(0..=KEEP_RAM_MAX)).changed());
+                    changed |= launcher_row(ui, "run_world", |ui| ui.checkbox(&mut app.settings.run_world, "this PC runs the shared peds and traffic (-RunWorld)").changed());
                 });
             });
+            ui.add_space(12.0);
+            app.game_settings_cards(ui);
             ui.add_space(12.0);
             theme::card(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -2751,32 +2747,17 @@ impl App {
                 ui.add_space(6.0);
                 let streamer = app.settings.streamer;
                 egui::Grid::new("s-net").num_columns(2).spacing([24.0, 10.0]).min_col_width(150.0).show(ui, |ui| {
-                    ui.label("Host port (UDP)");
-                    changed |= ui.add(egui::DragValue::new(&mut app.settings.port).range(1024..=65535)).changed();
-                    ui.end_row();
-                    ui.label("Rendezvous service");
-                    ui.vertical(|ui| {
-                        let hint = if streamer && !app.pack.ini_rendezvous.is_empty() {
-                            "hidden (streamer mode)".to_string()
-                        } else if app.pack.ini_rendezvous.is_empty() {
-                            "host:port, for room codes and the internet list".to_string()
-                        } else {
-                            app.pack.ini_rendezvous.clone()
-                        };
-                        changed |= ui.add(egui::TextEdit::singleline(&mut app.settings.rendezvous).hint_text(hint).password(streamer).desired_width(300.0)).changed();
-                        ui.label(RichText::new("Empty: the pack's vimp.ini's. Room codes, hole punching and the internet list come from it.").color(FAINT).size(12.0));
-                    });
-                    ui.end_row();
-                    ui.label("Master list");
-                    ui.vertical(|ui| {
-                        changed |= ui.add(egui::TextEdit::singleline(&mut app.settings.master_url).hint_text(vimp_proto::master::DEFAULT_MASTER).desired_width(300.0)).changed();
-                        ui.label(RichText::new("The Internet tab's servers. Empty: vimp's.").color(FAINT).size(12.0));
-                    });
-                    ui.end_row();
-                    ui.label("Internet list");
-                    changed |= ui.checkbox(&mut app.settings.show_public, "also show the rendezvous service's public list").changed();
-                    ui.end_row();
-
+                    changed |= launcher_row(ui, "port", |ui| ui.add(egui::DragValue::new(&mut app.settings.port).range(1024..=65535)).changed());
+                    let hint = if streamer && !app.pack.ini_rendezvous.is_empty() {
+                        "hidden (streamer mode)".to_string()
+                    } else if app.pack.ini_rendezvous.is_empty() {
+                        "host:port, for room codes and the internet list".to_string()
+                    } else {
+                        app.pack.ini_rendezvous.clone()
+                    };
+                    changed |= launcher_row(ui, "rendezvous", |ui| ui.add(egui::TextEdit::singleline(&mut app.settings.rendezvous).hint_text(hint).password(streamer).desired_width(300.0)).changed());
+                    changed |= launcher_row(ui, "master_url", |ui| ui.add(egui::TextEdit::singleline(&mut app.settings.master_url).hint_text(vimp_proto::master::DEFAULT_MASTER).desired_width(300.0)).changed());
+                    changed |= launcher_row(ui, "show_public", |ui| ui.checkbox(&mut app.settings.show_public, "also show the rendezvous service's public list").changed());
                 });
             });
             ui.add_space(12.0);
@@ -2789,6 +2770,195 @@ impl App {
             self.recheck_pack();
         }
     }
+
+    /// larp's settings files of the pack, read again when Settings opens or the pack moves.
+    fn load_game_settings(&mut self) {
+        let path = game_settings::settings_path(&self.pack.dir);
+        if self.game_ini.as_ref().is_none_or(|g| g.path != path) {
+            self.game_ini = Some(GameSettings::load(&self.pack.dir));
+            self.game_note = None;
+        }
+    }
+
+    /// Why larp's settings cannot be changed now.
+    fn game_settings_locked(&self) -> Option<&'static str> {
+        if self.demo.is_some() {
+            Some("Demo mode: the game's settings are shown, not saved.")
+        } else if self.game.is_some() {
+            Some("Close the game to change these here (larp's F10 menu changes them while it runs).")
+        } else {
+            None
+        }
+    }
+
+    /// The outcome of a write to larp's files, shown under the cards.
+    fn game_written(&mut self, r: std::io::Result<()>, what: &str) {
+        self.game_note = Some(match r {
+            Ok(()) => (format!("{what}: saved for the next start"), GREEN),
+            Err(e) => (format!("{what}: not saved ({e})"), RED),
+        });
+    }
+
+    /// Settings > Game start and Graphics: larp's own files (`game_settings`).
+    fn game_settings_cards(&mut self, ui: &mut egui::Ui) {
+        let Some(mut g) = self.game_ini.take() else { return };
+        let locked = self.game_settings_locked();
+        let mut set: Option<(&'static game_settings::Opt, Option<&'static str>)> = None;
+        let mut set_start: Option<(&'static game_settings::StartOpt, &'static str)> = None;
+        let mut reset: Option<Section> = None;
+        theme::card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            theme::section(ui, "Game start");
+            ui.label(RichText::new("larp reads these when the game starts (menu_style.ini beside the saves).").color(FAINT).size(12.0));
+            if let Some(why) = locked {
+                ui.label(RichText::new(why).color(AMBER).size(12.5));
+            }
+            ui.add_space(6.0);
+            ui.add_enabled_ui(locked.is_none(), |ui| {
+                egui::Grid::new("s-start").num_columns(2).spacing([24.0, 10.0]).min_col_width(150.0).show(ui, |ui| {
+                    for o in game_settings::START_OPTIONS {
+                        let now = g.start_value(o);
+                        help_row(ui, o.label, o.help, |ui| {
+                            let shown = o.values.iter().find(|(v, _)| *v == now).map_or(now, |(_, s)| s);
+                            egui::ComboBox::from_id_salt(("start", o.key)).width(220.0).selected_text(shown).show_ui(ui, |ui| {
+                                for (v, s) in o.values {
+                                    if ui.selectable_label(*v == now, *s).clicked() && *v != now {
+                                        set_start = Some((o, v));
+                                    }
+                                }
+                            });
+                            false
+                        });
+                    }
+                });
+            });
+        });
+        ui.add_space(12.0);
+        theme::card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            theme::section(ui, "Graphics");
+            ui.label(
+                RichText::new("larp's picture settings (settings.ini beside the saves), the same as its F10 menu in game. Default leaves larp's or the game's own value.")
+                    .color(FAINT)
+                    .size(12.0),
+            );
+            if let Some(why) = locked {
+                ui.label(RichText::new(why).color(AMBER).size(12.5));
+            }
+            ui.add_space(6.0);
+            ui.add_enabled_ui(locked.is_none(), |ui| {
+                egui::Grid::new("s-picture").num_columns(2).spacing([24.0, 10.0]).min_col_width(150.0).show(ui, |ui| {
+                    for o in game_settings::OPTIONS.iter().filter(|o| o.section == Section::Picture) {
+                        if let Some(v) = option_row(ui, o, g.value(o)) {
+                            set = Some((o, v));
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                if ui.button("Reset graphics to default").on_hover_text("Every option above back to Default").clicked() {
+                    reset = Some(Section::Picture);
+                }
+                ui.add_space(8.0);
+                egui::CollapsingHeader::new(RichText::new("More graphics options (untested)").size(14.0)).id_salt("s-untested").show(ui, |ui| {
+                    ui.label(
+                        RichText::new("The game's own options. It reads them, but their effect under larp has not been checked: change one at a time, and reset them if the game looks wrong or crashes.")
+                            .color(AMBER)
+                            .size(12.0),
+                    );
+                    ui.add_space(6.0);
+                    egui::Grid::new("s-untested-grid").num_columns(2).spacing([24.0, 10.0]).min_col_width(150.0).show(ui, |ui| {
+                        for o in game_settings::OPTIONS.iter().filter(|o| o.section == Section::Untested) {
+                            if let Some(v) = option_row(ui, o, g.value(o)) {
+                                set = Some((o, v));
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                    if ui.button("Reset untested options to default").clicked() {
+                        reset = Some(Section::Untested);
+                    }
+                });
+            });
+            if let Some((text, color)) = &self.game_note {
+                ui.add_space(6.0);
+                ui.label(RichText::new(text.as_str()).color(*color).size(12.5));
+            }
+            ui.label(RichText::new(format!("Kept in {}", g.path.display())).color(FAINT).size(12.0));
+        });
+        if locked.is_none() && (set.is_some() || set_start.is_some() || reset.is_some()) {
+            self.write_game_settings(&mut g, set, set_start, reset);
+        }
+        self.game_ini = Some(g);
+    }
+
+    /// Writes what was changed on the page, unless a larp runs (its F10 menu writes the same files).
+    fn write_game_settings(
+        &mut self,
+        g: &mut GameSettings,
+        set: Option<(&'static game_settings::Opt, Option<&'static str>)>,
+        set_start: Option<(&'static game_settings::StartOpt, &'static str)>,
+        reset: Option<Section>,
+    ) {
+        if let Some(why) = saves::game_running(&self.pack.dir) {
+            self.game_note = Some((format!("Not saved: {why}"), RED));
+            return;
+        }
+        if let Some((o, v)) = set {
+            let r = g.set(o, v);
+            self.game_written(r, o.label);
+        }
+        if let Some((o, v)) = set_start {
+            let r = g.set_start(o, v);
+            self.game_written(r, o.label);
+        }
+        if let Some(section) = reset {
+            let r = g.reset(section);
+            self.game_written(r, if section == Section::Picture { "Graphics" } else { "Untested options" });
+        }
+    }
+}
+
+/// A settings row: the label (its help as a tooltip), the widget, and the help under it.
+fn help_row(ui: &mut egui::Ui, label: &str, help: &str, add: impl FnOnce(&mut egui::Ui) -> bool) -> bool {
+    ui.label(label).on_hover_text(help);
+    let changed = ui
+        .vertical(|ui| {
+            ui.set_max_width(560.0);
+            let c = add(ui);
+            ui.label(RichText::new(help).color(FAINT).size(12.0));
+            c
+        })
+        .inner;
+    ui.end_row();
+    changed
+}
+
+/// A row of one of the launcher's own settings, with its help (`game_settings::LAUNCHER`).
+fn launcher_row(ui: &mut egui::Ui, key: &str, add: impl FnOnce(&mut egui::Ui) -> bool) -> bool {
+    let (label, help) = game_settings::launcher(key);
+    help_row(ui, label, help, add)
+}
+
+/// A row of larp's settings.ini: Default and the option's values. The new value when one is
+/// picked (`Some(None)`: back to Default).
+fn option_row(ui: &mut egui::Ui, o: &'static game_settings::Opt, now: Option<&str>) -> Option<Option<&'static str>> {
+    let mut out = None;
+    let default = format!("Default ({})", game_settings::default_text(o.key));
+    help_row(ui, o.label, o.help, |ui| {
+        let shown = now.map_or_else(|| default.clone(), game_settings::show);
+        egui::ComboBox::from_id_salt(("opt", o.key)).width(260.0).selected_text(shown).show_ui(ui, |ui| {
+            if ui.selectable_label(now.is_none(), default.as_str()).clicked() && now.is_some() {
+                out = Some(None);
+            }
+            for v in o.values {
+                if ui.selectable_label(now == Some(*v), game_settings::show(v)).clicked() && now != Some(*v) {
+                    out = Some(Some(*v));
+                }
+            }
+        });
+        false
+    });
+    out
 }
 
 /// Settings > Your server: what the browser shows when this PC hosts, with a preview.
@@ -2802,30 +2972,13 @@ impl App {
             ui.add_space(8.0);
             let h = &mut self.settings.host;
             egui::Grid::new("s-host").num_columns(2).spacing([24.0, 10.0]).min_col_width(150.0).show(ui, |ui| {
-                ui.label("Name");
-                ui.vertical(|ui| {
-                    changed |= ui.add(egui::TextEdit::singleline(&mut h.name).hint_text("e.g. ^5Vice ^7Nights").desired_width(420.0)).changed();
-                    ui.label(RichText::new("^1 to ^9 colour what follows (^7 back to white).").color(FAINT).size(12.0));
-                });
-                ui.end_row();
-                ui.label("Description");
-                changed |= ui.add(egui::TextEdit::multiline(&mut h.description).hint_text("What players find there").desired_rows(2).desired_width(420.0)).changed();
-                ui.end_row();
-                ui.label("Tags");
-                changed |= ui.add(egui::TextEdit::singleline(&mut h.tags).hint_text("racing, freeroam, eu").desired_width(420.0)).changed();
-                ui.end_row();
-                ui.label("Game mode");
-                changed |= ui.add(egui::TextEdit::singleline(&mut h.gametype).hint_text("Freeroam").desired_width(200.0)).changed();
-                ui.end_row();
-                ui.label("Icon");
-                changed |= ui.add(egui::TextEdit::singleline(&mut h.icon).hint_text("https://.../icon.png").desired_width(420.0)).changed();
-                ui.end_row();
-                ui.label("Banner");
-                changed |= ui.add(egui::TextEdit::singleline(&mut h.banner).hint_text("https://.../banner.png").desired_width(420.0)).changed();
-                ui.end_row();
-                ui.label("Max players");
-                changed |= ui.add(egui::DragValue::new(&mut h.max_players).range(0..=1024)).on_hover_text("0: server.cfg's sv_maxclients").changed();
-                ui.end_row();
+                changed |= launcher_row(ui, "host_name", |ui| ui.add(egui::TextEdit::singleline(&mut h.name).hint_text("e.g. ^5Vice ^7Nights").desired_width(420.0)).changed());
+                changed |= launcher_row(ui, "host_description", |ui| ui.add(egui::TextEdit::multiline(&mut h.description).hint_text("What players find there").desired_rows(2).desired_width(420.0)).changed());
+                changed |= launcher_row(ui, "host_tags", |ui| ui.add(egui::TextEdit::singleline(&mut h.tags).hint_text("racing, freeroam, eu").desired_width(420.0)).changed());
+                changed |= launcher_row(ui, "host_gametype", |ui| ui.add(egui::TextEdit::singleline(&mut h.gametype).hint_text("Freeroam").desired_width(200.0)).changed());
+                changed |= launcher_row(ui, "host_icon", |ui| ui.add(egui::TextEdit::singleline(&mut h.icon).hint_text("https://.../icon.png").desired_width(420.0)).changed());
+                changed |= launcher_row(ui, "host_banner", |ui| ui.add(egui::TextEdit::singleline(&mut h.banner).hint_text("https://.../banner.png").desired_width(420.0)).changed());
+                changed |= launcher_row(ui, "host_max_players", |ui| ui.add(egui::DragValue::new(&mut h.max_players).range(0..=1024)).changed());
             });
             // The descriptions are one line in the ini.
             if h.description.contains(['\r', '\n']) {
@@ -2833,29 +2986,23 @@ impl App {
             }
             egui::Grid::new("s-host-list").num_columns(2).spacing([24.0, 10.0]).min_col_width(150.0).show(ui, |ui| {
                 let s = &mut self.settings;
-                ui.label("Password");
-                ui.vertical(|ui| {
+                changed |= launcher_row(ui, "host_password", |ui| {
                     let mut pw = s.host_password.expose().to_string();
-                    if ui.add(egui::TextEdit::singleline(&mut pw).hint_text("none").password(true).desired_width(240.0)).changed() {
+                    let c = ui.add(egui::TextEdit::singleline(&mut pw).hint_text("none").password(true).desired_width(240.0)).changed();
+                    if c {
                         s.host_password = Token::new(&pw);
-                        changed = true;
                     }
-                    ui.label(RichText::new("Players need it to join (empty: anyone; server.cfg's sv_password otherwise).").color(FAINT).size(12.0));
+                    c
                 });
-                ui.end_row();
-                ui.label("Internet list");
-                changed |= ui.checkbox(&mut s.list_my_server, "listed: on the Internet tab (anyone can see its name and address)").changed();
-                ui.end_row();
-                ui.label("Listing key");
-                ui.vertical(|ui| {
+                changed |= launcher_row(ui, "list_my_server", |ui| ui.checkbox(&mut s.list_my_server, "listed: on the Internet tab (anyone can see its name and address)").changed());
+                changed |= launcher_row(ui, "host_license_key", |ui| {
                     let mut k = s.license_key.expose().to_string();
-                    if ui.add(egui::TextEdit::singleline(&mut k).hint_text("vimp_... (from the master list's page)").password(true).desired_width(300.0)).changed() {
+                    let c = ui.add(egui::TextEdit::singleline(&mut k).hint_text("vimp_... (from the master list's page)").password(true).desired_width(300.0)).changed();
+                    if c {
                         s.license_key = Token::new(&k);
-                        changed = true;
                     }
-                    ui.label(RichText::new("Needed to be listed, as FiveM's sv_licenseKey. Keep it secret.").color(FAINT).size(12.0));
+                    c
                 });
-                ui.end_row();
             });
             ui.add_space(10.0);
             theme::section(ui, "Preview");
@@ -2879,7 +3026,7 @@ impl App {
             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_PITCH), Sense::hover());
             paint_row(ui, r.shrink2(vec2(0.0, 1.0)), &preview, false, self.settings.streamer, self.ours());
             if !self.settings.list_my_server {
-                ui.label(RichText::new("Not on the internet list: turn on \"when I host, put my server on that list\" above. LAN players see it anyway.").color(FAINT).size(12.0));
+                ui.label(RichText::new("Not on the internet list: turn on \"List my server\" above. LAN players see it anyway.").color(FAINT).size(12.0));
             }
         });
         changed
