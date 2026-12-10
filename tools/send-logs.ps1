@@ -1,13 +1,16 @@
 # Packs vimp's logs into one ZIP for a bug report, with addresses, join codes, passwords and personal
 # paths taken out.
 #
-#   powershell -ExecutionPolicy Bypass -File tools\send-logs.ps1 [-Pack <pack folder>] [-Out <zip>] [-Days 2]
+#   powershell -ExecutionPolicy Bypass -File tools\send-logs.ps1 [-Pack <pack folder>] [-Out <zip>] [-Days 7] [-Open]
+#   (Send-Logs.bat in the pack runs it with -Open: the ZIP is shown in Explorer when done.)
 #   powershell -ExecutionPolicy Bypass -File tools\send-logs.ps1 -SelfTest
 #
 # Takes from the pack (the folder with home\ and shvi\; by default the one this script is in, or above it):
 #   home\logs\*.log and vimp-capture-*.txt (bug-report captures) from the last -Days days,
 #   shvi\scripts\vimp.ini, shvi\scripts\vimp-server\server.cfg and *.log there, and the names of any
-#   vimp-*-check.tmp crash markers (a marker left behind means that check stopped the game).
+#   vimp-*-check.tmp crash markers (a marker left behind means that check stopped the game),
+#   and SYSTEM.txt: Windows version, CPU, RAM, the page file and how much memory Windows allows in
+#   all (the commit limit), the graphics card(s) and driver, the displays and the pack drive's free space.
 # Every text file is copied with these replaced:
 #   IPv4 and IPv6 addresses (not 127.0.0.1 / 0.0.0.0)   -> <ip>
 #   address codes (XXXXX-XXXXX) and room codes            -> <code>
@@ -19,7 +22,8 @@
 param(
     [string]$Pack = '',
     [string]$Out = '',
-    [ValidateRange(1, 60)][int]$Days = 2,
+    [ValidateRange(1, 60)][int]$Days = 7,
+    [switch]$Open,
     [switch]$SelfTest
 )
 $ErrorActionPreference = 'Stop'
@@ -64,6 +68,41 @@ function Protect-Text {
     $t = [regex]::Replace($t, '(?i)(?<![\w-])[0-9A-HJKMNP-TV-Z]{5}-[0-9A-HJKMNP-TV-Z]{5}(?![\w-])', '<code>')
     $t = [regex]::Replace($t, '(?i)\b(room|rv lookup|code)([\s:="'']+)[0-9A-HJKMNP-TV-Z]{6}\b', '$1$2<code>')
     return $t
+}
+
+# What the PC is: no names, serials or addresses (the report still goes through Protect-Text).
+function Get-SystemReport {
+    param([string]$PackDir)
+    $o = New-Object System.Collections.Generic.List[string]
+    $try = { param($label, $block) try { & $block } catch { $o.Add("${label}: (could not read: $($_.Exception.Message))") } }
+    & $try 'Windows' {
+        $os = Get-CimInstance Win32_OperatingSystem
+        $o.Add("Windows: $($os.Caption) $($os.Version) build $($os.BuildNumber)")
+        $o.Add(('RAM: {0:N1} GB in all, {1:N1} GB free now' -f ($os.TotalVisibleMemorySize / 1MB), ($os.FreePhysicalMemory / 1MB)))
+        $o.Add(('Memory Windows allows in all (commit limit, RAM + page file): {0:N1} GB, {1:N1} GB of it free now' -f ($os.TotalVirtualMemorySize / 1MB), ($os.FreeVirtualMemory / 1MB)))
+    }
+    & $try 'CPU' { foreach ($c in Get-CimInstance Win32_Processor) { $o.Add("CPU: $($c.Name.Trim()) ($($c.NumberOfCores) cores, $($c.NumberOfLogicalProcessors) threads)") } }
+    & $try 'Page file' {
+        $auto = (Get-CimInstance Win32_ComputerSystem).AutomaticManagedPagefile
+        $o.Add("Page file managed by Windows: $auto")
+        foreach ($p in Get-CimInstance Win32_PageFileUsage) { $o.Add(('Page file {0}: {1:N1} GB now, peak use {2:N1} GB' -f $p.Name, ($p.AllocatedBaseSize / 1KB), ($p.PeakUsage / 1KB))) }
+        foreach ($p in Get-CimInstance Win32_PageFileSetting) { $o.Add(('Page file setting {0}: start {1} MB, max {2} MB (0 = Windows decides)' -f $p.Name, $p.InitialSize, $p.MaximumSize)) }
+    }
+    & $try 'Graphics' {
+        foreach ($g in Get-CimInstance Win32_VideoController) { $o.Add("Graphics: $($g.Name), driver version $($g.DriverVersion) ($($g.DriverDate)), $($g.CurrentHorizontalResolution)x$($g.CurrentVerticalResolution) @ $($g.CurrentRefreshRate) Hz") }
+        $smi = Join-Path $env:SystemRoot 'System32\nvidia-smi.exe'
+        if (Test-Path $smi) {
+            $q = & $smi --query-gpu=name,driver_version,memory.total,memory.used,pcie.link.gen.current,pcie.link.width.current --format=csv,noheader 2>$null
+            foreach ($l in $q) { $o.Add("NVIDIA: $l (name, driver, card memory, used now, PCIe gen, lanes)") }
+        }
+    }
+    & $try 'Pack drive' {
+        $root = [IO.Path]::GetPathRoot($PackDir)
+        $d = New-Object IO.DriveInfo $root
+        $o.Add(('Pack drive {0}: {1:N0} GB free of {2:N0} GB ({3})' -f $root, ($d.AvailableFreeSpace / 1GB), ($d.TotalSize / 1GB), $d.DriveFormat))
+    }
+    & $try 'Folder' { $o.Add("Pack folder name: $(Split-Path -Leaf $PackDir)") }
+    return ($o -join "`r`n") + "`r`n"
 }
 
 if ($SelfTest) {
@@ -153,6 +192,7 @@ try {
         'Files:'
     ) + ($listed | ForEach-Object { "  $_" })
     if ($markers) { $about += @('', 'Crash markers left (that check stopped the game last time):') + ($markers | ForEach-Object { "  $_" }) }
+    [IO.File]::WriteAllText((Join-Path $stage 'SYSTEM.txt'), (Protect-Text -Text (Get-SystemReport -PackDir $Pack) -PackDir $Pack), $utf8)
     [IO.File]::WriteAllText((Join-Path $stage 'ABOUT.txt'), ($about -join "`r`n") + "`r`n", $utf8)
     if (Test-Path $Out) { Remove-Item $Out -Force }
     Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $Out
@@ -160,3 +200,4 @@ try {
     Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
 }
 Write-Host "Wrote $Out ($($files.Count) files). Look inside before passing it on."
+if ($Open) { Start-Process explorer.exe "/select,`"$Out`"" }
