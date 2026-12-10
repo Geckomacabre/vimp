@@ -717,6 +717,125 @@ fn damage_from_a_car_reaches_its_victim() {
     rig.until("both are told Bob killed Ann", |r| said(r, a) && said(r, b));
 }
 
+/// 2026-12-09: the guest shot a traffic car and the host's own car blew up. Bob shoots at
+/// something else while the copy of Ann's car beside it is wrecked in his game (the game's record
+/// naming Bob): nothing is sent, Ann's car is untouched, and Bob's copy is made again. Bob then
+/// shoots at the copy itself: that damage reaches Ann's car.
+#[test]
+fn a_shot_at_something_else_does_not_hurt_another_players_car() {
+    use vimp_proto::flags;
+    const PISTOL: u32 = 0x1B06_D571;
+    let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
+    let a = rig.add("Ann", [100.0, 200.0, 30.0], "");
+    let b = rig.add("Bob", [110.0, 200.0, 30.0], "");
+    rig.until("both joined", |r| r.c(a).phase == Phase::Ready && r.c(b).phase == Phase::Ready);
+    let car = rig.g(a).make(EntityKind::Vehicle, CAR, [104.0, 200.0, 30.0], 0.0);
+    rig.g(a).entities.get_mut(&car).unwrap().health = 1000;
+    assert!(rig.clients[a].0.network_entity(car, EntityKind::Vehicle));
+    rig.until("the car is networked", |r| r.c(a).entity_refs().iter().any(|(_, _, g)| *g == Some(car)));
+    let net = rig.c(a).entity_refs().iter().find(|(_, _, g)| *g == Some(car)).unwrap().0;
+    let copy_of = |r: &Rig| r.c(b).entity_refs().iter().find(|(id, _, _)| *id == net).and_then(|e| e.2);
+    rig.until("Bob's copy has the car's health", |r| copy_of(r).is_some_and(|c| r.g(b).entities.get(&c).is_some_and(|e| e.health == 1000)));
+    let copy = copy_of(&rig).unwrap();
+    let bob = rig.g(b).player.unwrap();
+    // Bob fires up the road, away from Ann's car; the traffic car he hit blows up and wrecks
+    // the copy beside it in his game.
+    {
+        let mut g = rig.g(b);
+        g.local.weapon = PISTOL;
+        g.local.aim = [140.0, 230.0, 30.5];
+        g.local.flags |= flags::AIMING | flags::SHOOTING;
+    }
+    rig.run_for(200);
+    rig.g(b).hurt(copy, 1000, bob);
+    rig.run_for(200);
+    rig.g(b).local.flags &= !(flags::AIMING | flags::SHOOTING);
+    rig.run_for(800);
+    assert_eq!(rig.g(a).entities[&car].health, 1000, "nothing reached Ann's car");
+    assert!(rig.g(a).entities[&car].damage_taken.is_empty());
+    rig.until("Bob's copy is made again, whole", |r| copy_of(r).is_some_and(|c| c != copy && r.g(b).entities.get(&c).is_some_and(|e| e.health == 1000)));
+    // Bob fires at the copy itself: Ann's car takes it.
+    let copy = copy_of(&rig).unwrap();
+    {
+        let mut g = rig.g(b);
+        g.local.aim = [104.0, 200.0, 30.5];
+        g.local.flags |= flags::AIMING | flags::SHOOTING;
+    }
+    rig.run_for(100);
+    rig.g(b).hurt(copy, 50, bob);
+    rig.until("Ann's car took 50", |r| r.g(a).entities[&car].health == 950);
+    rig.g(b).local.flags &= !(flags::AIMING | flags::SHOOTING);
+}
+
+/// 2026-12-09: a car the game took away (a wreck cleared) still read, by its old reference, as a
+/// dead car at the origin, and was sent so: its copies blew up (the host's car, after it had passed
+/// to the guest) and were culled there. Now it is not sent, and once it stays gone it is let go
+/// for everyone; the copy never dies for it.
+#[test]
+fn a_car_gone_from_its_owners_game_is_let_go_not_blown_up() {
+    let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
+    let a = rig.add("Ann", [100.0, 200.0, 30.0], "");
+    let b = rig.add("Bob", [110.0, 200.0, 30.0], "");
+    rig.until("both joined", |r| r.c(a).phase == Phase::Ready && r.c(b).phase == Phase::Ready);
+    // Ann drives a car (networked as her vehicle, not a plugin's spawn) and gets out.
+    let spot = [104.0, 205.0, 30.0];
+    let car = {
+        let mut g = rig.g(a);
+        let c = g.make(EntityKind::Vehicle, CAR, spot, 0.0);
+        g.local_vehicle = Some(c);
+        c
+    };
+    rig.until("the car is networked", |r| r.c(a).entity_refs().iter().any(|(_, _, g)| *g == Some(car)));
+    let net = rig.c(a).entity_refs().iter().find(|(_, _, g)| *g == Some(car)).unwrap().0;
+    rig.g(a).local_vehicle = None;
+    let copy_of = |r: &Rig| r.c(b).entity_refs().iter().find(|(id, _, _)| *id == net).and_then(|e| e.2);
+    rig.until("Bob has a copy", |r| copy_of(r).is_some());
+    rig.run_for(300);
+    let copy = copy_of(&rig).unwrap();
+    // Ann's game takes the car away; its reference reads as a dead car at the origin.
+    {
+        let mut g = rig.g(a);
+        g.entities.remove(&car);
+        g.ghosts.insert(car);
+    }
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_millis(1500) {
+        rig.run_for(50);
+        let g = rig.g(b);
+        if let Some(e) = g.entities.get(&copy) {
+            assert!(e.health > 0, "the copy was not killed for it");
+            assert!(dist(e.pos, spot) < 1.0, "nor moved to the origin: {:?}", e.pos);
+        }
+    }
+    rig.until("let go for everyone", |r| !r.c(a).entity_refs().iter().any(|(id, _, _)| *id == net) && copy_of(r).is_none());
+    assert!(!rig.g(b).entities.contains_key(&copy), "the copy is removed");
+}
+
+/// 2026-12-09: a wreck's copy lay 18 m from where its owner's game had it (thrown by its own
+/// explosion, then left where it fell). It is put where its owner's wreck is.
+#[test]
+fn a_wrecks_copy_lies_where_its_owners_does() {
+    let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
+    let a = rig.add("Ann", [100.0, 200.0, 30.0], "");
+    let b = rig.add("Bob", [110.0, 200.0, 30.0], "");
+    rig.until("both joined", |r| r.c(a).phase == Phase::Ready && r.c(b).phase == Phase::Ready);
+    let car = rig.g(a).make(EntityKind::Vehicle, CAR, [104.0, 205.0, 30.0], 0.0);
+    assert!(rig.clients[a].0.network_entity(car, EntityKind::Vehicle));
+    rig.until("the car is networked", |r| r.c(a).entity_refs().iter().any(|(_, _, g)| *g == Some(car)));
+    let net = rig.c(a).entity_refs().iter().find(|(_, _, g)| *g == Some(car)).unwrap().0;
+    let copy_of = |r: &Rig| r.c(b).entity_refs().iter().find(|(id, _, _)| *id == net).and_then(|e| e.2);
+    rig.until("Bob has a copy", |r| copy_of(r).is_some());
+    let copy = copy_of(&rig).unwrap();
+    // It blows up in Ann's game and lands 18 m off.
+    {
+        let mut g = rig.g(a);
+        let e = g.entities.get_mut(&car).unwrap();
+        e.health = 0;
+        e.pos = [119.0, 215.0, 30.0];
+    }
+    rig.until("Bob's copy is a wreck where Ann's is", |r| r.g(b).entities.get(&copy).is_some_and(|e| e.health <= 0 && dist(e.pos, [119.0, 215.0, 30.0]) < 0.5));
+}
+
 /// Ann's game stops dead (no goodbye) and she joins again under her name from the same address:
 /// the server lets the new connection take her place at once, so Bob never sees two of her (it
 /// waited for the 10 s timeout before). Another name is not affected.

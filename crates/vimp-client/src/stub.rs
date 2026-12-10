@@ -150,6 +150,11 @@ pub struct StubGame {
     pub own_props: std::collections::HashSet<GameRef>,
     /// Vehicles made undamageable (`guard_replica`).
     pub guarded: std::collections::HashSet<GameRef>,
+    /// Entities whose health the game will not set (a ped without its health part).
+    pub no_set_health: std::collections::HashSet<GameRef>,
+    /// References gone from the game that still read, as the game's do, as a dead entity at the
+    /// origin.
+    pub ghosts: std::collections::HashSet<GameRef>,
     /// The maximum wanted level (`set_max_wanted`; None: not readable).
     pub max_wanted: Option<u8>,
 }
@@ -381,6 +386,9 @@ impl Game for StubGame {
         }
     }
     fn entity_state(&mut self, entity: GameRef) -> Option<EntityState> {
+        if self.ghosts.contains(&entity) && !self.entities.contains_key(&entity) {
+            return Some(EntityState { flags: vimp_proto::entity_flags::DEAD, ..Default::default() });
+        }
         self.entities.get(&entity).map(|e| EntityState {
             time_ms: 0,
             pos: e.pos,
@@ -421,6 +429,9 @@ impl Game for StubGame {
         self.entities.get(&entity).map(|e| e.health)
     }
     fn set_health(&mut self, entity: GameRef, health: i32, _killer: GameRef) {
+        if self.no_set_health.contains(&entity) {
+            return;
+        }
         if let Some(e) = self.entities.get_mut(&entity) {
             e.health = health;
         }
