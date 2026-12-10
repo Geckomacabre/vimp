@@ -69,6 +69,47 @@ What was **seen in a real two-player game** is kept apart from what is only writ
 
 <sub>✅ seen working · 🔧 fixed, waiting for a test · 🐞 seen broken · 🧪 testing, off by default · 📝 in the code, unconfirmed · ❌ not possible yet</sub>
 
+## ⚖️ How vimp compares
+
+These are the other GTA VI PC multiplayer projects listed on [PortWatch](https://portwatch-vi.xyz/mods/#cat=multiplayer), as of 2026-12-10. The other projects' features are taken from their own READMEs; we have not tested them.
+
+| | **vimp** | [Menyoo DX12 Online](https://github.com/joeplenty/menyoo-dx12) | [GotTwoApples](https://github.com/TideOPL/GotTwoApples) | [Kerosene Multi](https://github.com/Satanas1275/Kerosene-multiplayer) | [VI-MP](https://github.com/elaaabozak/VI-SP) | [4 Players Co-op](https://github.com/vyksav/4PlayersCoop) |
+|---|---|---|---|---|---|---|
+| What it is | FiveM-style multiplayer | Trainer with online co-op | Trainer with co-op (experimental) | Co-op addon for Kerosene | Launcher, lobby and chat | Same-screen co-op with AI clones |
+| Players see each other in the world, online | ✅ | ✅ | 🧪 under Testing | ✅ | ❌ not yet | ❌ (online by streaming the screen with Parsec) |
+| Players | Server setting, up to 1024 (tested with 2) | 2–16 | Not stated | Not stated | Lobby only | 1–4 on one PC |
+| A server of your own (in game or dedicated exe) | ✅ both | Rooms through relays | ✅ both | ❌ outside relay nodes | ✅ lobby server | ❌ |
+| Joining without port forwarding | ✅ join codes, NAT punch | ✅ regional relays | ✅ Cloudflare tunnel | ✅ outside relay nodes | — | — |
+| Server scripting | ✅ FiveM-style Lua 5.4 resources, sent to players on join | ❌ | ❌ | ❌ | ❌ | ❌ |
+| Launcher: server browser, updates | ✅ server browser, auto-update, save import | Installer, updater, public lobbies | Installer | Public lobby list | ✅ launcher, server list | ❌ |
+| Clothes and held weapons on other players | ✅ | ✅ | ✅ | ❌ | ❌ | n/a |
+| Gadgets (fishing rod, binoculars, flashlight) | ✅ held; using them 🔧 | ❌ not listed | ❌ not listed | ❌ | ❌ | n/a |
+| Cars: driving, passengers, paint | ✅ driving; passengers and paint 🔧 | ✅ | ✅ | Car follows its driver | ❌ | ✅ clones drive |
+| PvP and damage | 🔧 | ✅ with killfeed | ❌ not listed | Health only | ❌ | Friendly fire off |
+| Shared traffic and NPCs | 🧪 off by default | ✅ on by default | 🧪 | ✅ the host's nearest 24 | ❌ | n/a |
+| Time, weather, wanted level | 📝 time and weather; 🧪 wanted | ✅ time and weather | ✅ time and weather | ✅ all three | ❌ | n/a |
+| Story co-op | 📝 off by default | ✅ | ❌ | ❌ | ❌ | ✅ |
+| Works with other Script Hook VI plugins (VI Menu and others) | ✅ | Chains other `dxgi.dll` mods | Not stated (a `dxgi.dll` mod of its own) | Kerosene addons | ❌ | ✅ |
+| Bug-report tools | ✅ F9 capture, Send-Logs | ❌ | ❌ | ❌ | ❌ | ❌ |
+| Open source | ✅ GPL-3.0-or-later | Partly (core closed; protocol and relay MIT) | ✅ GPL-3.0 | ✅ | ✅ GPL-3.0 | ✅ |
+| Runs on | larp (Windows) | larp and other Windows runners | larp | VIctory (Linux) | VI-SP | larp |
+
+**Where vimp leads:**
+- It is the only one with server-side scripting: FiveM-style Lua resources, with events, exports, commands and state bags, downloaded by players on join.
+- It has a real server, run from your game or as `vimp-server.exe`, and a launcher that finds servers and keeps the pack up to date.
+- It is fully open source.
+- It syncs more of what other players carry: clothes, weapons and gadgets.
+- It runs any Script Hook VI plugin next to it.
+
+**Where vimp is behind (Menyoo DX12 Online):**
+- Regional relays, so nobody needs port forwarding or NAT punching.
+- Up to 16 players.
+- Shared traffic on by default.
+- Smoothing that adapts to lag.
+- A killfeed, scoreboard and party modes.
+
+These are on our list.
+
 ## 🎮 Quick start
 
 1. Download `VIMP-<version>.zip` from [Releases](https://github.com/Geckomacabre/vimp/releases), unpack it to its own folder and start **`vimp-launcher.exe`**.
