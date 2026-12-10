@@ -337,7 +337,14 @@ struct NetEnt {
     adopted: bool,
     /// One of our shared ambient entities: when its state is next sent (population `rate_ms`).
     next_pop_send_ms: u64,
+    /// Owned: since when its reference reads as gone from our game (see [`GONE_LET_GO_MS`]).
+    unread_since: Option<u64>,
 }
+
+/// An entity of ours whose reference reads as gone this long is let go (deleted for everyone).
+const GONE_LET_GO_MS: u64 = 3000;
+/// A wreck's copy farther than this (m) from its owner's is put where that is.
+const WRECK_SNAP_M: f32 = 2.0;
 
 struct Partial {
     resource: String,
@@ -370,6 +377,10 @@ pub struct Client {
     jack_entry: Option<(GameRef, bool)>,
     /// When each remote player's gunfire last sent this game's pedestrians running.
     scared_by: HashMap<u16, u64>,
+    /// Shots sent, players whose shots arrived, and damage reports applied here (for the log).
+    shots_sent: u32,
+    shots_seen: HashSet<u16>,
+    damage_in: u32,
     /// States of the vehicle we sit in sent since the last report, and when the next report is.
     my_vehicle_sent: u32,
     /// The last cars the local player sat in: never removed to make room for a copy.
@@ -490,6 +501,9 @@ impl Client {
             jack_entry: None,
             landing: None,
             scared_by: HashMap::new(),
+            shots_sent: 0,
+            shots_seen: HashSet::new(),
+            damage_in: 0,
             my_vehicle_sent: 0,
             used_vehicles: Vec::new(),
             next_vehicle_report_ms: 0,
@@ -1561,6 +1575,7 @@ impl Client {
                         twin_checked: false,
                         adopted: false,
                         next_pop_send_ms: 0,
+                        unread_since: None,
                     },
                 );
                 let game = if let Slot::Live { entity, .. } = slot { Some(entity) } else { None };
@@ -1608,6 +1623,10 @@ impl Client {
                     // Ours now: its detail goes out at once. Another's: its next is applied whole.
                     e.next_detail_ms = 0;
                     e.vehicle.new_owner();
+                    // Its health is looked at afresh: a drop from before (while ours) is not
+                    // taken for damage done to the new owner's.
+                    e.health = HealthTrack::default();
+                    e.unread_since = None;
                 }
                 if let Some(e) = self.world.borrow_mut().entities.get_mut(&net_id) {
                     e.owner = owner;
@@ -1615,6 +1634,12 @@ impl Client {
             }
             ServerMsg::EntityStates(states) => {
                 for (id, s) in states {
+                    if s.pos == [0.0; 3] {
+                        // A reference gone from its owner's game reads as a dead entity at the
+                        // origin; an older owner sends that. Not a state: its copy is neither
+                        // killed (a car blown up) nor moved there (and culled) for it.
+                        continue;
+                    }
                     self.net_stats.entities.entry(id).or_default().arrived(s.time_ms, now_ms);
                     if let Some(e) = self.ents.get_mut(&id) {
                         e.buf.push(s, now_ms);
@@ -1876,7 +1901,8 @@ impl Client {
         state.flags &= !flags::POINTING;
         state.vehicle = 0;
         let driving = local.vehicle.filter(|v| v.seat == -1).map(|_| (state.pos, state.speed));
-        self.blame.note(now_ms, local.ped, local.vehicle.map(|v| v.entity), state.has(flags::SHOOTING), driving);
+        let shot = state.has(flags::SHOOTING).then(|| combat::shot_line(state.pos, state.heading, state.aim));
+        self.blame.note(now_ms, &combat::Me { ped: local.ped, pos: state.pos, weapon: state.weapon, vehicle: local.vehicle.map(|v| v.entity), shot, driving });
         if self.cfg.combat.combat {
             self.shots_out(&state, now_ms);
         } else {
@@ -2008,12 +2034,22 @@ impl Client {
                         continue;
                     }
                 }
-                let Some(mut s) = g.entity_state(entity) else {
+                let Some(mut s) = g.entity_state(entity).filter(|s| s.pos != [0.0; 3]) else {
                     if Some(entity) == my_vehicle {
                         unread.push(*id);
+                    } else if !g.exists(entity) {
+                        // Gone from our game (a wreck cleared, a car the game took back): it read
+                        // as dead at the origin and was sent so, blowing its copies up
+                        // (2026-12-09). Not sent; let go once it stays gone (a reference can read
+                        // as gone for a moment).
+                        let since = *e.unread_since.get_or_insert(now_ms);
+                        if now_ms.saturating_sub(since) >= GONE_LET_GO_MS {
+                            gone.push((*id, entity));
+                        }
                     }
                     continue;
                 };
+                e.unread_since = None;
                 // Angular velocity from the rotation since the last sample sent.
                 if let Some((r0, t0)) = e.last_rot {
                     let dt = now_ms.saturating_sub(t0) as f32 / 1000.0;
@@ -2222,6 +2258,8 @@ impl Client {
                     SpawnStatus::Done(e) => {
                         r.ped = Slot::Live { entity: e, model, ours: true };
                         r.foot.placed = false;
+                        // A new copy: its health is looked at afresh (none of the old one's drops).
+                        r.health = HealthTrack::default();
                         // A new replica: dressed and given its loadout again.
                         r.look.forget_replica();
                         r.loadout.forget_copy();
@@ -2274,10 +2312,14 @@ impl Client {
                     }
                     let dead = target.has(flags::DEAD);
                     if cc.combat || cc.friendly_fire {
-                        let out = r.health.update(&mut *g, &cc, entity, &blame, i32::from(target.health), dead, now_ms);
+                        let out = r.health.update(&mut *g, &cc, entity, false, &blame, i32::from(target.health), dead, now_ms);
+                        if out.unheld && combat::tell_unheld() {
+                            let has = g.health(entity);
+                            g.log(&format!("vimp: player {id}'s copy: its player's health {} did not hold here (it has {has:?})", target.health));
+                        }
                         if let Some(a) = out.damage {
                             let weapon = if out.cause == combat::Cause::Car { 0 } else { my_weapon };
-                            if let Some(line) = combat::log_ram(&format!("player {id}'s copy"), &out) {
+                            if let Some(line) = combat::log_report(&format!("player {id}'s copy"), &out) {
                                 g.log(&line);
                             }
                             damage.push(ClientMsg::Damage { victim: Victim::Player(id), amount: a, weapon });
@@ -2478,14 +2520,12 @@ impl Client {
             return;
         }
         self.last_shot_ms = Some(now_ms);
-        let to = if s.aim == [0.0; 3] {
-            // No aim point: straight ahead along the heading.
-            let d = combat::direction(0.0, s.heading);
-            [s.pos[0] + d[0] * 30.0, s.pos[1] + d[1] * 30.0, s.pos[2] + 0.5]
-        } else {
-            s.aim
-        };
-        let from = combat::muzzle(s.pos, to);
+        // No aim point: straight ahead along the heading.
+        let (from, to) = combat::shot_line(s.pos, s.heading, s.aim);
+        if self.shots_sent == 0 {
+            self.log("vimp: your first shot is sent (the others' games replay it from your copy)");
+        }
+        self.shots_sent += 1;
         self.send(Channel::Unreliable, &ClientMsg::Shot { from, to, weapon: s.weapon });
     }
 
@@ -2500,6 +2540,9 @@ impl Client {
             _ => None,
         };
         let now_ms = self.now_ms();
+        if self.shots_seen.insert(player) {
+            self.log(&format!("vimp: player {player}'s shots arrive: replayed as bullets {}", if ped.is_some() { "from its copy" } else { "(no copy here yet)" }));
+        }
         let scare = ped.is_some() && self.scared_by.get(&player).is_none_or(|t| now_ms >= t + SCARE_EVERY_MS);
         let mut g = self.game.borrow_mut();
         match ped {
@@ -2539,11 +2582,21 @@ impl Client {
             Victim::Player(_) => None,
         };
         let Some((e, kind)) = target else { return };
-        let fatal = {
+        let (before, fatal) = {
             let mut g = self.game.borrow_mut();
+            let before = g.health(e);
             g.apply_damage(e, kind, i32::from(amount), by, weapon);
-            g.is_dead(e)
+            (before, g.is_dead(e))
         };
+        self.damage_in += 1;
+        let n = self.damage_in;
+        if n <= 16 || n.is_power_of_two() {
+            let what = match victim {
+                Victim::Player(_) => "you".to_string(),
+                Victim::Entity(id) => format!("your {kind:?} {id}"),
+            };
+            self.log(&format!("vimp: player {attacker} hurt {what}: {amount} (weapon {weapon:#010x}; health {before:?} before; dead now: {fatal}; report {n})"));
+        }
         // FiveM's client game event for it: gameEventTriggered('CEventNetworkEntityDamage',
         // {victim, attacker, ..., fatal, weapon}).
         let (vh, ah) = {
@@ -2856,8 +2909,9 @@ impl Client {
                     SpawnStatus::Pending => {}
                     SpawnStatus::Done(r) => {
                         e.slot = Slot::Live { entity: r, model, ours: true };
-                        // A new replica: its vehicle detail is applied whole.
+                        // A new replica: its vehicle detail is applied whole, its health looked at afresh.
                         e.vehicle.forget_replica();
+                        e.health = HealthTrack::default();
                         // Guarded (invincible here) only with friendly fire off: guarded, shots and rams
                         // never took health off it, so nothing reached its owner and others' cars
                         // could not be destroyed (2026-12-09). Unguarded, combat puts its health back
@@ -2911,10 +2965,14 @@ impl Client {
                     // A replica: follow the owner's stream.
                     let Some(target) = e.buf.sample(now_ms) else { continue };
                     if (cc.combat || cc.friendly_fire) && e.kind != EntityKind::Object {
-                        let out = e.health.update(&mut *g, &cc, entity, &blame, i32::from(target.health), target.has(entity_flags::DEAD), now_ms);
+                        let out = e.health.update(&mut *g, &cc, entity, e.kind == EntityKind::Vehicle, &blame, i32::from(target.health), target.has(entity_flags::DEAD), now_ms);
+                        if out.unheld && combat::tell_unheld() {
+                            let has = g.health(entity);
+                            g.log(&format!("vimp: {:?} {id} of player {}: its owner's health {} did not hold here (it has {has:?})", e.kind, e.owner, target.health));
+                        }
                         if let Some(a) = out.damage {
                             let weapon = if out.cause == combat::Cause::Car { 0 } else { my_weapon };
-                            if let Some(line) = combat::log_ram(&format!("entity {id}"), &out) {
+                            if let Some(line) = combat::log_report(&format!("{:?} {id} of player {}", e.kind, e.owner), &out) {
                                 g.log(&line);
                             }
                             damage.push(ClientMsg::Damage { victim: Victim::Entity(id), amount: a, weapon });
@@ -2941,7 +2999,13 @@ impl Client {
                             continue;
                         }
                         if target.has(entity_flags::DEAD) {
-                            // A wreck or a body: left where it fell.
+                            // A body: left where it fell. A wreck: where its owner's is (2026-12-09:
+                            // one lay 18 m from it, thrown by its own explosion here), then left be.
+                            if e.kind == EntityKind::Vehicle
+                                && g.entity_pos(entity).is_none_or(|p| dist(p, target.pos) > WRECK_SNAP_M)
+                            {
+                                g.drive_entity(entity, &EntityState { vel: [0.0; 3], ..target }, true);
+                            }
                             continue;
                         }
                     }
