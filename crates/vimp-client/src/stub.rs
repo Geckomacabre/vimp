@@ -123,6 +123,9 @@ pub struct StubGame {
     pub scared: Vec<(GameRef, GameRef)>,
     /// The local player is getting into this vehicle's seat (`entering`), until seated or stopped.
     pub local_entering: Option<(GameRef, i8)>,
+    /// The game keeps saying the local player goes for the seat in `local_entering` whatever is
+    /// done (stopped, tasked or seated), as a host's game did with the jack guard's first version.
+    pub stubborn_entering: bool,
     pub boardings: Vec<(GameRef, Option<(GameRef, i8)>)>,
     /// `closest_ambient` searches made.
     pub probes: u32,
@@ -378,6 +381,13 @@ impl Game for StubGame {
     fn seat_ped(&mut self, ped: GameRef, vehicle: Option<GameRef>, seat: i8) {
         if let Some(e) = self.entities.get_mut(&ped) {
             e.vehicle = vehicle.map(|v| (v, seat));
+        }
+        if Some(ped) == self.player {
+            self.local_vehicle = vehicle;
+            self.local_seat = vehicle.map(|_| seat);
+            if !self.stubborn_entering {
+                self.local_entering = None;
+            }
         }
     }
     fn entity_state(&mut self, entity: GameRef) -> Option<EntityState> {
@@ -774,7 +784,7 @@ impl Game for StubGame {
         self.entities.iter().find(|(_, e)| e.vehicle == Some((vehicle, seat))).map(|(r, _)| *r)
     }
     fn stop_tasks(&mut self, ped: GameRef) {
-        if Some(ped) == self.player {
+        if Some(ped) == self.player && !self.stubborn_entering {
             self.local_entering = None;
         }
     }

@@ -365,6 +365,9 @@ pub struct Client {
     landing: Option<u64>,
     /// The next look at the seat the local player is getting into ([`Client::jack_guard`]).
     next_jack_check_ms: u64,
+    /// The car the jack guard acted on during this getting-in, and whether it seated the player
+    /// there: once an entry, forgotten when the getting-in ends ([`Client::jack_guard`]).
+    jack_entry: Option<(GameRef, bool)>,
     /// When each remote player's gunfire last sent this game's pedestrians running.
     scared_by: HashMap<u16, u64>,
     /// States of the vehicle we sit in sent since the last report, and when the next report is.
@@ -484,6 +487,7 @@ impl Client {
             remotes: BTreeMap::new(),
             next_vehicle_warn_ms: 0,
             next_jack_check_ms: 0,
+            jack_entry: None,
             landing: None,
             scared_by: HashMap::new(),
             my_vehicle_sent: 0,
@@ -699,13 +703,22 @@ impl Client {
 
     /// The local player going for a seat where another player's copy sits would pull the copy out,
     /// and the copy is seated again a second later: a tug of war that throws both about. Four
-    /// times a second, while getting in: such a seat is given up for a free one in the same car.
+    /// times a second, while getting in: if the seat the game says the player goes for has a copy
+    /// in it, the getting-in is stopped and the player is put straight into a free passenger seat
+    /// of that car (SET_PED_INTO_VEHICLE; seat 0 up, never the driver's), or only stopped when
+    /// none is free. Once an entry: a get-in task sent to the free seat (the first version) left
+    /// the game still answering the copy's seat, 23 times in a row, and the driver was pulled out
+    /// in the end (host log, 2026-12-09); seating needs no task that could jack.
     fn jack_guard(&mut self, now_ms: u64) {
         if now_ms < self.next_jack_check_ms {
             return;
         }
         self.next_jack_check_ms = now_ms + 250;
         let Some(local) = self.world.borrow().local else { return };
+        if local.vehicle.is_some() {
+            self.jack_entry = None;
+            return;
+        }
         let copies: HashSet<GameRef> = self
             .remotes
             .values()
@@ -715,21 +728,37 @@ impl Client {
             })
             .collect();
         if copies.is_empty() {
+            self.jack_entry = None;
             return;
         }
         let mut g = self.game.borrow_mut();
-        let Some((vehicle, seat)) = g.entering(local.ped) else { return };
+        let Some((vehicle, seat)) = g.entering(local.ped) else {
+            drop(g);
+            self.jack_entry = None;
+            return;
+        };
         if !g.seat_occupant(vehicle, seat).is_some_and(|p| copies.contains(&p)) {
             return;
         }
+        match self.jack_entry {
+            // Seated already this entry: a late answer from the game, left alone.
+            Some((v, true)) if v == vehicle => return,
+            // No free seat this entry: kept from pulling the copy out, said once.
+            Some((v, false)) if v == vehicle => {
+                g.stop_tasks(local.ped);
+                return;
+            }
+            _ => {}
+        }
         g.stop_tasks(local.ped);
-        let free = g.free_seat(vehicle);
+        let free = g.free_seat(vehicle).filter(|s| *s >= 0);
         if let Some(s) = free {
-            g.ped_enter(local.ped, vehicle, s);
+            g.seat_ped(local.ped, Some(vehicle), s);
         }
         drop(g);
-        let to = free.map_or("no free seat: stopped".to_string(), |s| format!("sent to seat {s}"));
-        self.log(&format!("vimp: the seat you went for has another player in it: {to} (jack guard)"));
+        self.jack_entry = Some((vehicle, free.is_some()));
+        let to = free.map_or("no free seat: stopped".to_string(), |s| format!("seated in seat {s}"));
+        self.log(&format!("vimp: the seat you went for ({seat}) has another player in it: {to} (jack guard)"));
     }
 
     /// A goodbye the embedder keeps for when the game's process ends with no frame to come (see

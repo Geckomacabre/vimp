@@ -817,16 +817,32 @@ second ("thrown out, jacked, the car remade").
 
 **What we did** (`Client::jack_guard`, four times a second): if the local player is getting into a
 seat where a remote player's copy sits, the getting-in is stopped (CLEAR_PED_TASKS on the local
-player) and the player is sent to a free passenger seat of the same car (`free_seat`,
-TASK_ENTER_VEHICLE), or just stopped if there is none. Seats with nobody or an NPC in them are left
-alone (carjacking NPCs still works). The two queries are called as theirs are on this build, but
-not yet seen in vimp: `jack_guard = 0` in vimp.ini turns it off.
+player) and the player is put straight into a free passenger seat of the same car (`free_seat`, seat
+0 up, never the driver's; SET_PED_INTO_VEHICLE), or just stopped if there is none. Once a
+getting-in: it is not done again until the player is seated or stops getting in. Seats with nobody
+or an NPC in them are left alone (carjacking NPCs still works). `jack_guard = 0` in vimp.ini turns
+it off.
 
-**Tests.** `getting_into_a_players_seat_takes_a_free_one` (loopback): Bob going for the driver's seat
-of his copy of Ann's car is stopped and sent to seat 0; going for a free seat is left alone.
+**First version, failed in game (host log, 2026-12-09).** It sent the player to the free seat with
+TASK_ENTER_VEHICLE(seat 0) instead. The game kept answering the driver's seat (the copy's) four
+times a second, "sent to seat 0" was logged 23 times in a row, and the driver was pulled out in the
+end. The seat numbers were not the cause: the game's scripts number the get-in task's seats as the
+seat queries do (-1 the driver, 0 up the passengers; one sends three peds into one car with -1, 0
+and 1). Why the game still answered the copy's seat after the redirect (the player's own enter
+input, a stale answer, or the task itself going for the driver) is not known; seating needs no
+get-in task at all. The log line now names the seat the game answered, to tell next time.
 
-**In game.** Ann drives; Bob walks to her car and presses enter at the driver's door: he should go
-round to a passenger seat, Ann's copy staying at the wheel. The log says "the seat you went for has
+**Why enter goes for the copy's seat at all.** Since 9827727 (2026-12-08) copies are in the civilian
+relationship group when friendly fire is on; before, a protagonist model came up as the player's
+ally, and enter near an ally's car may have chosen a passenger seat by itself. Not checked.
+
+**Tests.** `getting_into_a_players_seat_takes_a_free_one` (loopback): Bob's game keeps saying he goes
+for the driver's seat of his copy of Ann's car whatever is done; he is put in seat 0 once, with no
+get-in task, Ann's copy stays at the wheel, and the guard line is logged once. Going for a free seat
+is left alone; a full car only stops him, said once.
+
+**In game.** Ann drives; Bob walks to her car and presses enter at the driver's door: he should be
+put in a passenger seat, Ann's copy staying at the wheel. The log says "the seat you went for has
 another player in it".
 
 ## T13. Ped commands that crash on far pedestrians: all three guarded (their A112)
