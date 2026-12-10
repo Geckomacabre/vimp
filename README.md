@@ -60,6 +60,7 @@ What was **seen in a real two-player game** is kept apart from what is only writ
 | 📝 | Car lock, doors, windows, tyres, health, looks and switches | In the code, not yet confirmed |
 | 📝 | Entering and leaving cars with the game's animations | In the code, not yet confirmed |
 | 📝 | Riding as a passenger: others' copies sit in the seat they sit in; F7 > Co-op > "Get in a friend's car" (`/board`) puts you in a free seat of the nearest friend's car | In the code, not yet confirmed |
+| 📝 | Car paint (primary, secondary, third colour, paint type) and livery, read with plain natives (no script lock) | New, not yet seen; both players need this build |
 | 🧪 | Car paint, parts and styling: a GTA VI car's look is its list of fitted items (130-160), copied whole | **Off by default** (`car_fitted = 1`): reading the list froze the game 0.5-1 s every 3 s while driving; found by [ReVIved-MP](https://github.com/DerpyLeader/ReVIved-MP) |
 | 📝 | Bug reports: F9 saves what your game knows about every player and the nearest NPCs and cars to `home\logs`; `tools\send-logs.ps1` zips your logs with addresses, codes, passwords and paths taken out | New, not yet used in a session |
 | ❌ | Plate text, indicators | No way found yet on this build |
@@ -190,10 +191,11 @@ session without the launcher the same way it does: write a session file
   of those the owner's game could read; about twice a second the owner sends the rest (looks,
   lock, damage, health), each field only when readable. Copies change only where something
   differs from what was last applied. The server keeps each car's last detail for late joiners.
-- **Car looks.** GTA VI styles cars with recipes (joaat hashes such as
-  `EXTERIOR_PAINT1_COLOUR_BLACK`), one per look category. The owner reads the recipe in each
-  category; copies swap theirs to match (`crates/vimp-asi/src/carlook.rs`). Each change is read
-  back two seconds later and logged.
+- **Car looks.** GTA VI styles cars with recipes (joaat hashes), one per look category. The
+  categories synced are those in the game's scripts: `PAINT1_COLOUR`, `PAINT2_COLOUR`,
+  `PAINT3_COLOUR`, `PAINT1_TYPE`, `LIVERY`. The owner reads the recipe in each category; copies
+  swap theirs to match (`crates/vimp-asi/src/carlook.rs`). Each change is read back two seconds
+  later, made again a few times if it did not take, and logged.
 - **Entities.** Networked cars, peds and objects have server net ids and one owner who simulates
   and streams them. A car's driver owns it; an entity whose owner left goes to the nearest
   player; a far owner hands it to a much nearer one. When another player gets into a car your

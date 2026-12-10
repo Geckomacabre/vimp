@@ -3018,10 +3018,12 @@ impl Game for LarpGame {
     //   SET_VEHICLE_TYRE_FIXED(v, i) (wheels 0, 1, 4, 5 in the scripts);
     // - health: GET/SET_VEHICLE_BODY_HEALTH, _ENGINE_HEALTH, _PETROL_TANK_HEALTH (floats; the
     //   scripts set body and engine to 0..1, the tank to 1000.0); a repair: SET_VEHICLE_FIXED(v).
-    // - looks (paint, neon, tint, styling): recipes per category, carlook.rs.
+    // - looks: paint (primary, secondary, third colour, paint type) and livery are recipes in
+    //   look categories, read and put on with plain natives, carlook.rs (never the script lock).
     // - switches (vehicle_switches): engine, lights, full beam, siren and horn, partly by hash.
-    // Not synced, no pair in the table: colours (GET_VEHICLE_COLOURS only), mods
-    // (SET_VEHICLE_MOD_KIT only), plate text, livery (neither); indicators (setter only).
+    // Not synced, no pair in the table: colour indices (the native the table names
+    // GET_VEHICLE_COLOURS fills two vectors the scripts subtract, a size, not colours), mods
+    // (SET_VEHICLE_MOD_KIT only), plate text; indicators (setter only).
     // Writers run only on vehicles another player owns: replicas vimp made and holds as its own
     // mission entities (a car of ours someone else now drives keeps its maker's script).
 
