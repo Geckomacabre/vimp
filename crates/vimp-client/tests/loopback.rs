@@ -1475,6 +1475,93 @@ fn vehicle_details_reach_replicas_and_late_joiners() {
     rig.until("Cat's copy shows the car as it is", |r| r.c(c).phase == Phase::Ready && shows(r, c, &now));
 }
 
+/// GTA VI paint and livery (recipes in look categories, read with plain natives on the owner's
+/// side): Ann's red and white car with a livery shows so on Bob's copy and on a late joiner's; a
+/// repaint is one change, a livery taken off is taken off, nothing is made again while nothing
+/// changes.
+#[test]
+fn car_paint_and_livery_reach_every_copy() {
+    use vimp_client::VehicleOp;
+    use vimp_proto::{VehicleDetail, detail};
+    // The look categories the asi reads (joaat of PAINT1_COLOUR, PAINT2_COLOUR, LIVERY) and recipes.
+    const PAINT1: u32 = 0xFDB5_08CB;
+    const PAINT2: u32 = 0x9685_3611;
+    const LIVERY: u32 = 0x805D_8F10;
+    const RED: u32 = 0x1111_0001;
+    const BLUE: u32 = 0x1111_0002;
+    const WHITE: u32 = 0x2222_0001;
+    const STRIPES: u32 = 0x3333_0001;
+    let looks = |l: &[(u32, u32)]| {
+        let mut l = l.to_vec();
+        l.sort_by_key(|x| x.0);
+        VehicleDetail { has: detail::LOOKS, looks: l, ..Default::default() }
+    };
+    let mut rig = Rig::new(Box::new(OneResource { data: b"print('hi')".to_vec(), lie: false }), ServerConfig::default());
+    let a = rig.add("Ann", [100.0, 200.0, 30.0], "");
+    let b = rig.add("Bob", [110.0, 200.0, 30.0], "");
+    let car = rig.g(a).make(EntityKind::Vehicle, CAR, [104.0, 200.0, 30.0], 1.5);
+    let painted = looks(&[(PAINT1, RED), (PAINT2, WHITE), (LIVERY, STRIPES)]);
+    rig.g(a).entities.get_mut(&car).unwrap().detail = Some(painted.clone());
+    rig.until("both joined", |r| r.c(a).phase == Phase::Ready && r.c(b).phase == Phase::Ready);
+    assert!(rig.clients[a].0.network_entity(car, EntityKind::Vehicle));
+    let copy_of = |r: &Rig, i: usize| -> Option<vimp_client::GameRef> {
+        let net = r.c(a).entity_refs().into_iter().find(|(_, _, g)| *g == Some(car))?.0;
+        r.c(i).entity_refs().into_iter().find(|(id, _, _)| *id == net)?.2
+    };
+    let shows = |r: &Rig, i: usize, d: &VehicleDetail| copy_of(r, i).is_some_and(|c| r.g(i).entities.get(&c).is_some_and(|e| e.detail.as_ref() == Some(d)));
+    rig.until("Bob's copy is red and white with stripes", |r| shows(r, b, &painted));
+    let cb = copy_of(&rig, b).unwrap();
+    let ops = rig.g(b).entities[&cb].vehicle_ops.clone();
+    assert_eq!(ops.iter().filter(|o| matches!(o, VehicleOp::Look { .. })).count(), 3, "{ops:?}");
+
+    rig.run_for(1500);
+    assert_eq!(rig.g(b).entities[&cb].vehicle_ops.len(), ops.len(), "nothing made again: {:?}", rig.g(b).entities[&cb].vehicle_ops);
+
+    // Ann repaints it blue and takes the stripes off.
+    let repainted = looks(&[(PAINT1, BLUE), (PAINT2, WHITE), (LIVERY, 0)]);
+    rig.g(a).entities.get_mut(&car).unwrap().detail = Some(repainted.clone());
+    rig.until("Bob's copy is blue, no stripes", |r| shows(r, b, &repainted));
+    rig.run_for(1500);
+    let after = rig.g(b).entities[&cb].vehicle_ops[ops.len()..].to_vec();
+    assert_eq!(after, vec![VehicleOp::Look { category: LIVERY, recipe: 0 }, VehicleOp::Look { category: PAINT1, recipe: BLUE }], "{after:?}");
+
+    let c = rig.add("Cat", [104.0, 210.0, 30.0], "");
+    rig.until("Cat's copy is blue too", |r| r.c(c).phase == Phase::Ready && shows(r, c, &repainted));
+}
+
+/// The bug as players saw it: Bob's game has its own parked car of the model where Ann got into
+/// hers and uses it for hers; Bob's is blue, Ann's red. It is repainted to Ann's colours.
+#[test]
+fn a_car_both_games_have_gets_the_owners_paint() {
+    use vimp_proto::{VehicleDetail, detail};
+    const PAINT1: u32 = 0xFDB5_08CB;
+    const PAINT2: u32 = 0x9685_3611;
+    let looks = |p1: u32, p2: u32| VehicleDetail { has: detail::LOOKS, looks: vec![(PAINT2, p2), (PAINT1, p1)], ..Default::default() };
+    let mut rig = Rig::new(Box::new(OneResource { data: b"x".to_vec(), lie: false }), ServerConfig::default());
+    let a = rig.add("Ann", [100.0, 200.0, 30.0], "");
+    let b = rig.add("Bob", [110.0, 200.0, 30.0], "");
+    rig.until("both joined", |r| r.c(a).phase == Phase::Ready && r.c(b).phase == Phase::Ready);
+    rig.until("Ann's ped at Bob's", |r| !r.c(b).remote_peds().is_empty());
+    let spot = [105.0, 205.0, 30.0];
+    let twin = rig.g(b).make_ambient(EntityKind::Vehicle, CAR, [106.0, 206.0, 30.0]);
+    rig.g(b).entities.get_mut(&twin).unwrap().detail = Some(looks(0x1111_0002, 0x2222_0002));
+    let red = looks(0x1111_0001, 0x2222_0001);
+    let car = {
+        let mut g = rig.g(a);
+        let c = g.make(EntityKind::Vehicle, CAR, spot, 0.0);
+        g.entities.get_mut(&c).unwrap().detail = Some(red.clone());
+        g.local_vehicle = Some(c);
+        g.walk(spot, 0.0, [0.0; 3]);
+        c
+    };
+    rig.until("the car is networked", |r| r.c(a).entity_refs().iter().any(|(_, _, g)| *g == Some(car)));
+    let net = rig.c(a).entity_refs().iter().find(|(_, _, g)| *g == Some(car)).unwrap().0;
+    rig.until("Bob's own car stands for Ann's", |r| r.c(b).entity_refs().iter().any(|(id, _, g)| *id == net && *g == Some(twin)));
+    let mut want = red.clone();
+    want.looks.sort_by_key(|l| l.0);
+    rig.until("Bob's car has Ann's paint", |r| r.g(b).entities[&twin].detail.as_ref().is_some_and(|d| d.looks == want.looks));
+}
+
 /// A client of another protocol (an old vimp.asi saying 8) gets the clear refusal, never a
 /// half-joined session: Hello's layout is the same in every protocol, so the server reads it and
 /// answers with a Reject that names both protocols.
