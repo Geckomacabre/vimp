@@ -321,6 +321,8 @@ struct NetEnt {
     guarded: bool,
     /// A placed replica vehicle left alone because it stands where its owner's does.
     resting: bool,
+    /// A replica vehicle in the air with its gravity off ([`hold_in_air`]).
+    floating: bool,
     /// A ped replica knocked down here because its original is down ([`entity_flags::DOWN`]).
     down: bool,
     /// A blended replica vehicle: its blender ([`motion::LinBlend`]) and the velocity set on it last tick.
@@ -1522,6 +1524,7 @@ impl Client {
                         next_detail_ms: 0,
                         guarded: false,
                         resting: false,
+                        floating: false,
                         down: false,
                         lin: motion::LinBlend::default(),
                         last_set_vel: None,
@@ -3623,6 +3626,7 @@ fn drive_on_foot(g: &mut dyn Game, mc: &MotionConfig, r: &mut Foot, ped: GameRef
 /// steering and engine follow too. Steering by velocity (below) left cars standing still under
 /// Larp and teleporting every `vehicle_snap` metres: a slide show (2026-12-08).
 fn place_vehicle(g: &mut dyn Game, mc: &MotionConfig, e: &mut NetEnt, entity: GameRef, t: &EntityState, err: f32) {
+    hold_in_air(g, mc, e, entity);
     if !e.engine && t.vehicle_known & vehicle_flags::ENGINE == 0 && motion::horizontal_speed(t.vel) > 1.0 {
         g.engine_on(entity);
         e.engine = true;
@@ -3663,6 +3667,27 @@ fn place_vehicle(g: &mut dyn Game, mc: &MotionConfig, e: &mut NetEnt, entity: Ga
     }
 }
 
+/// Gravity off for a replica up in the air (`vehicle_air_hold`), on again near the ground.
+pub(crate) const AIR_OFF_M: f32 = 3.0;
+pub(crate) const AIR_ON_M: f32 = 1.5;
+
+/// `vehicle_air_hold`: a replica vehicle in the air and more than [`AIR_OFF_M`] above the ground
+/// has its gravity off, so between its owner's updates it keeps the velocity it was given instead
+/// of falling and being put back each update (a helicopter was a slide show, 2026-12-09). Its
+/// gravity is back on under [`AIR_ON_M`] or when it touches something, so a car on the road or a
+/// boat in the water is left to its own physics.
+fn hold_in_air(g: &mut dyn Game, mc: &MotionConfig, e: &mut NetEnt, entity: GameRef) {
+    if !mc.vehicle_air_hold {
+        return;
+    }
+    let Some((up, h)) = g.in_air(entity) else { return };
+    let float = if e.floating { up || h > AIR_ON_M } else { up && h > AIR_OFF_M };
+    if float != e.floating {
+        g.set_gravity(entity, !float);
+        e.floating = float;
+    }
+}
+
 /// `vehicle_motion = blend` (default): GTA V's blender ([`motion::LinBlend`]) on the owner's newest
 /// state. Returns the error (m), whether it was put in place at once, how far it is behind its
 /// target along its owner's motion (m, negative ahead), and the share of the velocity set last tick
@@ -3671,6 +3696,7 @@ fn place_vehicle(g: &mut dyn Game, mc: &MotionConfig, e: &mut NetEnt, entity: Ga
 fn blend_vehicle(g: &mut dyn Game, mc: &MotionConfig, e: &mut NetEnt, entity: GameRef, t: &EntityState, age_ms: i64, cur: Option<[f32; 3]>, now_ms: u64) -> (f32, bool, f32, Option<f32>, Option<f32>) {
     let dt = e.last_drive_ms.map_or(1.0 / 30.0, |l| now_ms.saturating_sub(l).clamp(1, 250) as f32 / 1000.0);
     e.last_drive_ms = Some(now_ms);
+    hold_in_air(g, mc, e, entity);
     if !e.engine && t.vehicle_known & vehicle_flags::ENGINE == 0 && motion::horizontal_speed(t.vel) > 1.0 {
         g.engine_on(entity);
         e.engine = true;

@@ -487,6 +487,7 @@ fn motion_config(ini: &Ini) -> MotionConfig {
         vehicle_smoothing: ini.get("vehicle_motion").trim().eq_ignore_ascii_case("steer"),
         vehicle_snap: ini.num("vehicle_snap", d.vehicle_snap).clamp(0.5, 100.0),
         vehicle_tilt: on("vehicle_tilt", d.vehicle_tilt),
+        vehicle_air_hold: on("vehicle_air_hold", d.vehicle_air_hold),
         vehicle_steer: on("vehicle_steer", d.vehicle_steer),
         vehicle_turn: ini.num("vehicle_turn", d.vehicle_turn).clamp(0.01, 1.0),
         adaptive_delay: on("adaptive_delay", d.adaptive_delay),

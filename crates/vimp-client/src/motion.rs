@@ -57,6 +57,9 @@ pub struct MotionConfig {
     pub vehicle_turn: f32,
     /// Also follow the sender's pitch and roll (false: yaw only, physics tilts it).
     pub vehicle_tilt: bool,
+    /// A replica in the air (a helicopter or plane flying) has its gravity off, so it holds the
+    /// height its owner's updates give it instead of falling between them and being put back.
+    pub vehicle_air_hold: bool,
     /// Turn a replica's wheels to the steering its turn rate implies.
     pub vehicle_steer: bool,
     /// Interpolation delay grows to the sender's real update spacing (see interp::Buffer).
@@ -86,6 +89,7 @@ impl Default for MotionConfig {
             vehicle_snap: 4.0,
             vehicle_turn: 0.25,
             vehicle_tilt: true,
+            vehicle_air_hold: true,
             vehicle_steer: true,
             adaptive_delay: true,
         }

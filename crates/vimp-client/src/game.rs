@@ -123,6 +123,12 @@ pub trait Game {
     }
     /// Sets a replica's angular velocity (rad/s, world axes), as GTA V's blender gives a clone its owner's.
     fn spin_entity(&mut self, _entity: GameRef, _w: [f32; 3]) {}
+    /// Whether an entity is in the air (touching nothing) and how high above the ground under it (m), if known.
+    fn in_air(&mut self, _entity: GameRef) -> Option<(bool, f32)> {
+        None
+    }
+    /// Turns an entity's gravity on or off.
+    fn set_gravity(&mut self, _entity: GameRef, _on: bool) {}
     /// A vehicle's steering as the game holds it (-1 right .. 1 left of full lock), if readable.
     fn steering(&mut self, _vehicle: GameRef) -> Option<f32> {
         None

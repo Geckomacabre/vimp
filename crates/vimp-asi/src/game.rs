@@ -2217,6 +2217,18 @@ impl Game for LarpGame {
         self.n.call("SET_ENTITY_ANGULAR_VELOCITY", &[entity[0], entity[1], pack_xy(w[0], w[1]), f2c(w[2])]);
     }
 
+    /// IS_ENTITY_IN_AIR(e) and GET_ENTITY_HEIGHT_ABOVE_GROUND(e): the game's scripts.
+    fn in_air(&mut self, entity: GameRef) -> Option<(bool, f32)> {
+        let up = self.n.call("IS_ENTITY_IN_AIR", &[entity[0], entity[1]])?[0] & 0xFF != 0;
+        let h = self.n.call("GET_ENTITY_HEIGHT_ABOVE_GROUND", &[entity[0], entity[1]]).map(|r| c2f(r[0]))?;
+        h.is_finite().then_some((up, h))
+    }
+
+    /// SET_ENTITY_HAS_GRAVITY(e, on): the game's scripts.
+    fn set_gravity(&mut self, entity: GameRef, on: bool) {
+        self.n.call("SET_ENTITY_HAS_GRAVITY", &[entity[0], entity[1], u64::from(on)]);
+    }
+
     /// The title's own steering value (`crate::vehctl`).
     fn steering(&mut self, vehicle: GameRef) -> Option<f32> {
         crate::vehctl::get(vehicle)

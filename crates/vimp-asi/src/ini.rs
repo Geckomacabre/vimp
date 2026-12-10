@@ -111,6 +111,9 @@ vehicle_motion = blend
 ; Teleport a car when this far off (m); follow its pitch and roll (1) or yaw only (0).
 vehicle_snap = 4.0
 vehicle_tilt = 1
+; Another player's helicopter or plane in the air: its copy holds the height its owner's updates
+; give it (gravity off up there) instead of dropping between updates and being put back (1).
+vehicle_air_hold = 1
 ; Rotation catch-up per 1/60 s (0..1; the same at any frame rate); turn a car's wheels to its
 ; turn rate (1).
 vehicle_turn = 0.25
