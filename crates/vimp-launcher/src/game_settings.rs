@@ -86,11 +86,12 @@ pub const OPTIONS: &[Opt] = &[
     p("sync_interval", "Vertical sync interval", "Screen refreshes per game frame. It only sets the frame rate when the frame-rate cap is off.", &["1", "2", "3", "4"]),
     p("hud_placement", "Minimap placement", "Experimental: where the minimap sits on an ultrawide screen, centered as on a 16:9 screen or at the screen edges.", &["centered", "screen edges"]),
     p("hud_scale", "Minimap size", "Experimental: size of the minimap, anchored at the bottom left of the screen.", &["50%", "75%", "100%", "125%", "150%"]),
-    p("first_person", "First-person view", "Plays from the character's eyes, on foot and in vehicles. larp's F6 key switches it in game too; works on game build 1.0.2.1 only.", SWITCH),
+    p("first_person", "First-person view", "Plays from the character's eyes, on foot and in vehicles. larp's F10 menu switches it in game too; works on game build 1.0.2.1 only.", SWITCH),
     p("nvapi_cvv", "NVIDIA memory access (Resizable BAR)", "Lets the processor write straight into video memory on NVIDIA cards with Resizable BAR when Windows cannot do it itself (RTX 20 cards, or Windows 10 and Windows 11 before 24H2). Off unless you need it.", SWITCH),
     p("language", "larp menu language", "Language of larp's own F10 menu, performance overlay and advisor. The game's own language does not change.", &["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR"]),
     // The game's own options. larp's file lists four more (desired_fps, graphics_quality_preset,
-    // texture_quality, sharpen_intensity) that nothing in the game reads; they are left out.
+    // texture_quality, sharpen_intensity) that larp itself marks as having no effect; they are
+    // left out.
     u("directional_shadow_quality", "Sun shadow quality", "Sharpness and distance of the shadows cast by the sun. Higher looks better and is heavier.", QUALITY),
     u("global_illumination_quality", "Global illumination quality", "Quality of the light bouncing between surfaces (indirect lighting). Higher is more realistic and heavier.", QUALITY),
     u("lighting_quality", "Lighting quality", "Overall quality of the lights. Higher looks better and is heavier.", QUALITY),
@@ -191,7 +192,7 @@ pub const START_OPTIONS: &[StartOpt] = &[
     StartOpt {
         key: "perf_overlay",
         label: "Performance overlay",
-        help: "larp's panel over the game with the frame rate, frame times and memory use. F9 in game shows or hides it.",
+        help: "larp's panel over the game with the frame rate, frame times and memory use.",
         values: &[("0", "Off"), ("1", "On")],
     },
     StartOpt {
@@ -391,7 +392,7 @@ impl GameSettings {
     /// Sets one option and writes settings.ini again: read anew first, so that only this key
     /// changes in what is on disk.
     pub fn set(&mut self, o: &Opt, value: Option<&str>) -> std::io::Result<()> {
-        self.ini = IniFile::parse(&std::fs::read_to_string(&self.path).unwrap_or_default());
+        self.ini = IniFile::parse(&read(&self.path)?);
         self.ini.set(o.key, value, o.section);
         write(&self.path, &self.ini.text())
     }
@@ -399,18 +400,27 @@ impl GameSettings {
     /// Sets one start option and writes menu_style.ini again (read anew first).
     pub fn set_start(&mut self, o: &StartOpt, value: &str) -> std::io::Result<()> {
         let path = self.path.with_file_name(START_FILE);
-        self.start = StartFile::parse(&std::fs::read_to_string(&path).unwrap_or_default());
+        self.start = StartFile::parse(&read(&path)?);
         self.start.set(o.key, (value != o.values[0].0).then_some(value));
         write(&path, &self.start.text())
     }
 
     /// Every option of `section` back to its default, in one write.
     pub fn reset(&mut self, section: Section) -> std::io::Result<()> {
-        self.ini = IniFile::parse(&std::fs::read_to_string(&self.path).unwrap_or_default());
+        self.ini = IniFile::parse(&read(&self.path)?);
         for o in OPTIONS.iter().filter(|o| o.section == section) {
             self.ini.set(o.key, None, o.section);
         }
         write(&self.path, &self.ini.text())
+    }
+}
+
+/// A file's text before a change: none yet reads as empty; any other error stops the change, so
+/// that a file that cannot be read is never written over.
+fn read(path: &Path) -> std::io::Result<String> {
+    match std::fs::read_to_string(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        r => r,
     }
 }
 
@@ -602,6 +612,27 @@ mod tests {
         for o in OPTIONS.iter().filter(|o| o.section == Section::Untested) {
             assert_eq!(default_text(o.key), "the game's own", "{}", o.key);
         }
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_not_written_over() {
+        let dir = std::env::temp_dir().join(format!("vimp-game-settings-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("home")).unwrap();
+        let path = settings_path(&dir);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // Not UTF-8 (a comment saved in another code page).
+        let bytes = b"; R\xe9glages\n[picture]\nreflex = boost\n".to_vec();
+        std::fs::write(&path, &bytes).unwrap();
+        std::fs::write(start_path(&dir), b"style = \xff\n").unwrap();
+        let mut g = GameSettings::load(&dir);
+        let upscaler = OPTIONS.iter().find(|o| o.key == "upscaler").unwrap();
+        assert!(g.set(upscaler, Some("fsr")).is_err());
+        assert!(g.reset(Section::Picture).is_err());
+        assert!(g.set_start(&START_OPTIONS[0], "borderless").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "left as it was");
+        assert_eq!(std::fs::read(start_path(&dir)).unwrap(), b"style = \xff\n");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
