@@ -4227,6 +4227,39 @@ fn hide_addresses(text: &str) -> String {
 }
 
 #[cfg(test)]
+mod download_tests {
+    use super::*;
+    use crate::stub::StubGame;
+
+    /// A file asked for again while an earlier request was on its way: the earlier transfer's
+    /// complete copy of the older version (same size, other hash) is let go once, and the new
+    /// version that follows completes it. Without `superseded` such a piece ends the session.
+    #[test]
+    fn a_superseded_download_lets_one_older_copy_go() {
+        let new = b"new!".to_vec();
+        for superseded in [true, false] {
+            let game = Rc::new(RefCell::new(StubGame::new(0, [0.0; 3])));
+            let mut c = Client::new(ClientConfig::default(), game, Box::new(NoClientScripts));
+            let info = FileInfo { path: "f".into(), size: 4, hash: file_hash(&new) };
+            c.downloads.push(Partial { resource: "r".into(), path: "f".into(), info, data: Vec::new(), done: false, requested: true, superseded });
+            // The rest of a transfer begun before (no start seen): let go while superseded.
+            c.on_chunk("r", "f", 2, 4, b"d!".to_vec());
+            if !superseded {
+                assert!(matches!(&c.phase, Phase::Failed(w) if w.contains("invalid")), "{:?}", c.phase);
+                continue;
+            }
+            assert!(!matches!(c.phase, Phase::Failed(_)) && c.downloads[0].data.is_empty(), "{:?}", c.phase);
+            // A complete copy of the older version: let go once.
+            c.on_chunk("r", "f", 0, 4, b"old!".to_vec());
+            assert!(!matches!(c.phase, Phase::Failed(_)), "{:?}", c.phase);
+            assert!(!c.downloads[0].done && c.downloads[0].data.is_empty() && !c.downloads[0].superseded);
+            c.on_chunk("r", "f", 0, 4, new.clone());
+            assert!(c.downloads[0].done && c.downloads[0].data == new && !matches!(c.phase, Phase::Failed(_)));
+        }
+    }
+}
+
+#[cfg(test)]
 mod hide_tests {
     #[test]
     fn chat_lines_hide_addresses() {

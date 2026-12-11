@@ -63,17 +63,24 @@ fn hex(hash: &[u8]) -> String {
 
 #[test]
 fn restarting_a_resource_mid_download_keeps_the_player() {
-    restart_twice((4 << 20) + 4096);
+    restart_twice(3, (4 << 20) + 4096);
 }
 
 /// The same with a second version of the same size: the end of the first transfer, complete but
 /// of the older version, can arrive before the new one.
 #[test]
 fn restarting_with_a_same_size_file_mid_download_keeps_the_player() {
-    restart_twice(4 << 20);
+    restart_twice(3, 4 << 20);
 }
 
-fn restart_twice(second_size: usize) {
+/// A restart that changes nothing in the file being downloaded: the transfer starts again from
+/// the beginning (the file is not read again) and completes.
+#[test]
+fn restarting_with_the_file_unchanged_mid_download_keeps_the_player() {
+    restart_twice(2, 4 << 20);
+}
+
+fn restart_twice(second_version: u64, second_size: usize) {
     let root = Fixture::new();
     let boot = Boot::from_text("endpoint_add_udp \"127.0.0.1:0\"\nensure bigres\n", &root.0);
     let mut server = vimp_server::boot(&boot, &[]).expect("boots");
@@ -114,7 +121,7 @@ fn restart_twice(second_size: usize) {
     }
 
     // Second change while the first is still on its way.
-    let v3 = root.write_big(3, second_size);
+    let v3 = root.write_big(second_version, second_size);
     server.console("restart bigres");
     let want = root.cache().join(hex(&vimp_proto::file_hash(&v3)));
     until("the second version is cached", &mut server, &mut client, &mut step, &|c| {

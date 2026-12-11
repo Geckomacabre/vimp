@@ -153,6 +153,8 @@ struct FileTransfer {
     resource: String,
     path: String,
     data: Option<Vec<u8>>,
+    /// The advertised hash of the version `data` was read for.
+    hash: Option<[u8; 16]>,
     offset: usize,
 }
 
@@ -1050,19 +1052,23 @@ impl Server {
     }
 
     fn request_file(&mut self, id: u16, resource: String, path: String) {
-        if !self.resources.iter().any(|r| r.name == resource && r.files.iter().any(|f| f.path == path)) {
+        let advertised = self.resources.iter().filter(|r| r.name == resource).flat_map(|r| &r.files).find(|f| f.path == path).map(|f| f.hash);
+        if advertised.is_none() {
             self.send_to(id, Channel::Reliable, &ServerMsg::FileChunk { resource, path, offset: 0, total: 0, data: Vec::new() });
             return;
         }
         let pending = self.downloads.entry(id).or_default();
         match pending.iter_mut().find(|f| f.resource == resource && f.path == path) {
-            // Asked for again while on its way (the resource restarted): send it from the start,
-            // as it is now. The client lets the rest of the earlier transfer go.
+            // Asked for again while on its way (its resource restarted): sent again from the start,
+            // which the client waits for (it lets the rest of the earlier transfer go). Read again
+            // only if the file changed since it was read: asking over and over costs no reads.
             Some(f) => {
-                f.data = None;
+                if f.hash != advertised {
+                    f.data = None;
+                }
                 f.offset = 0;
             }
-            None => pending.push_back(FileTransfer { resource, path, data: None, offset: 0 }),
+            None => pending.push_back(FileTransfer { resource, path, data: None, hash: None, offset: 0 }),
         }
     }
 
@@ -1076,15 +1082,13 @@ impl Server {
                 if queued >= DOWNLOAD_QUEUE_BYTES {
                     break;
                 }
-                let data = file.data.get_or_insert_with(|| {
+                if file.data.is_none() {
                     // Recheck the advertised list when opening a file queued before a resource stop.
-                    let listed = self.resources.iter().any(|r| r.name == file.resource && r.files.iter().any(|f| f.path == file.path));
-                    if listed {
-                        self.scripts.client_file(&file.resource, &file.path).unwrap_or_default()
-                    } else {
-                        Vec::new()
-                    }
-                });
+                    let listed = self.resources.iter().filter(|r| r.name == file.resource).flat_map(|r| &r.files).find(|f| f.path == file.path).map(|f| f.hash);
+                    file.hash = listed;
+                    file.data = Some(if listed.is_some() { self.scripts.client_file(&file.resource, &file.path).unwrap_or_default() } else { Vec::new() });
+                }
+                let Some(data) = file.data.as_ref() else { break };
                 let end = (file.offset + CHUNK).min(data.len());
                 let msg = ServerMsg::FileChunk {
                     resource: file.resource.clone(),
@@ -1360,6 +1364,31 @@ pub fn death_line(victim: &str, killer: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file asked for again while on its way is sent again from the start; it is read again only
+    /// if its resource now advertises another version, so asking over and over costs no reads.
+    #[test]
+    fn a_file_asked_for_again_restarts_and_is_reread_only_when_changed() {
+        let cfg = ServerConfig { endpoint: "127.0.0.1:0".parse().unwrap(), ..Default::default() };
+        let mut s = Server::new(cfg, Box::new(NoScripts)).unwrap();
+        let info = |hash| vimp_proto::msg::FileInfo { path: "web/a.bin".into(), size: 4, hash };
+        s.resources = vec![ResourceInfo { name: "res".into(), files: vec![info([1; 16])] }];
+        s.request_file(7, "res".into(), "web/a.bin".into());
+        {
+            let f = s.downloads.get_mut(&7).unwrap().front_mut().unwrap();
+            // As pump_downloads leaves it after opening the file and sending a chunk.
+            f.data = Some(b"old!".to_vec());
+            f.hash = Some([1; 16]);
+            f.offset = 2;
+        }
+        s.request_file(7, "res".into(), "web/a.bin".into());
+        let f = s.downloads[&7].front().unwrap();
+        assert_eq!((s.downloads[&7].len(), f.offset, f.data.as_deref()), (1, 0, Some(&b"old!"[..])), "restarted, not read again");
+        s.resources = vec![ResourceInfo { name: "res".into(), files: vec![info([2; 16])] }];
+        s.request_file(7, "res".into(), "web/a.bin".into());
+        let f = s.downloads[&7].front().unwrap();
+        assert!(f.data.is_none() && f.offset == 0, "changed: read again when sent");
+    }
 
     #[test]
     fn local_endpoints() {
