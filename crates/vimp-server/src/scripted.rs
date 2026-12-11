@@ -729,9 +729,8 @@ impl Scripts for ResourceScripts {
         self.rt.client_resources()
     }
     fn client_file(&self, resource: &str, path: &str) -> Option<Vec<u8>> {
-        if !self.rt.client_files(resource).iter().any(|f| f == path) {
-            return None;
-        }
+        // The server checks its advertised file list before reading. Rebuilding the list here
+        // would scan the entire resource for each file and block the server during joins.
         self.rt.read_file(resource, path)
     }
     fn take_resource_changes(&mut self) -> Vec<ServerMsg> {

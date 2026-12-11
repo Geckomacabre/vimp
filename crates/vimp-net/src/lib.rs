@@ -5,7 +5,9 @@
 //!   delivered: player snapshots) and [`Channel::Unreliable`].
 //! - Packet-level acks (latest sequence + 32-bit history) carried by every data packet;
 //!   reliable messages are resent after an RTO derived from the measured round trip.
-//! - Connection handshake with salts, heartbeats every 250 ms, a 10 s timeout.
+//! - Connection handshake with salts, heartbeats every 250 ms, a 10 s timeout ([`Host::set_timeout`]).
+//! - Congestion control for the reliable channel: a window that starts small and grows with acks, so a
+//!   big download (270 files) is paced instead of thrown at a socket that is read a few times a second.
 //! - Out-of-band packets (`\xFF\xFF\xFF\xFF` + text, Quake/FiveM style) are handed to the
 //!   application unchanged: `getinfo`, `rcon`, and the rendezvous protocol use them.
 //!
@@ -72,8 +74,20 @@ pub fn unreliable_runs<T>(items: &[T], encode: impl Fn(&[T]) -> Vec<u8>) -> Vec<
     }
     out
 }
-/// Reliable messages in flight at once.
+/// Reliable fragments in flight at once, at most; also the span of sequence numbers (from the oldest
+/// unacked) the sender uses, so the receiver's window (twice this) always holds what is sent.
 const WINDOW: usize = 512;
+/// The congestion window starts here (fragments), grows by one per acked fragment up to [`WINDOW`], and
+/// halves (not below [`CWND_MIN`]) when fragments time out. Start with about 32 KiB so a slow
+/// receiver has a chance to drain its socket before the window grows.
+const CWND_START: f32 = 32.0;
+const CWND_MIN: f32 = 8.0;
+/// Receive buffer asked of the OS (Windows' default 64 KiB drops a burst while the game is not reading).
+#[cfg(windows)]
+const RCVBUF: usize = 4 << 20;
+/// A bare ack goes out from `update` after this many data packets were received without one (the ack
+/// history is 32 packets: a host read a few times a second would otherwise leave most unacked).
+const ACK_EVERY: u32 = 16;
 /// Bytes queued for one peer before it is dropped (a peer that never acks).
 const MAX_QUEUED: usize = 64 << 20;
 const HEARTBEAT: Duration = Duration::from_millis(250);
@@ -122,7 +136,7 @@ enum State {
 }
 
 struct Pending {
-    mseq: u16,
+    mseq: u64,
     more: bool,
     data: Vec<u8>,
     sent: Option<Instant>,
@@ -148,13 +162,13 @@ struct Conn {
     last_connect_try: Instant,
     // Outgoing.
     next_seq: u16,
-    rel_next: u16,
+    rel_next: u64,
     rel_queue: VecDeque<Pending>,
     queued_bytes: usize,
     seq_next: u16,
     unrel_out: Vec<(Channel, u16, Vec<u8>)>,
     /// Packet seq -> (sent at, reliable mseqs it carried).
-    in_flight: HashMap<u16, (Instant, Vec<u16>)>,
+    in_flight: HashMap<u16, (Instant, Vec<u64>)>,
     // Incoming.
     remote_seq: u16,
     remote_bits: u32,
@@ -166,6 +180,10 @@ struct Conn {
     seq_last: Option<u16>,
     stats: Stats,
     srtt: f32,
+    cwnd: f32,
+    ssthresh: f32,
+    last_loss: Instant,
+    recv_since_ack: u32,
 }
 
 impl Conn {
@@ -179,7 +197,8 @@ impl Conn {
             last_recv: now,
             last_send: now - HEARTBEAT,
             last_connect_try: now - CONNECT_RETRY,
-            next_seq: 0,
+            // Zero in an initial header also means the peer has no ack to send yet.
+            next_seq: 1,
             rel_next: 0,
             rel_queue: VecDeque::new(),
             queued_bytes: 0,
@@ -196,6 +215,10 @@ impl Conn {
             seq_last: None,
             stats: Stats::default(),
             srtt: 100.0,
+            cwnd: CWND_START,
+            ssthresh: WINDOW as f32,
+            last_loss: now,
+            recv_since_ack: 0,
         }
     }
 
@@ -212,7 +235,7 @@ impl Conn {
         let n = chunks.len();
         for (i, c) in chunks.into_iter().enumerate() {
             let mseq = self.rel_next;
-            self.rel_next = self.rel_next.wrapping_add(1);
+            self.rel_next += 1;
             self.queued_bytes += c.len();
             self.rel_queue.push_back(Pending { mseq, more: i + 1 < n, data: c.to_vec(), sent: None });
         }
@@ -220,7 +243,6 @@ impl Conn {
 
     /// Records a received packet seq for acking; false if it is a duplicate.
     fn note_remote(&mut self, seq: u16) -> bool {
-        self.need_ack = true;
         if !self.have_remote {
             self.have_remote = true;
             self.remote_seq = seq;
@@ -258,10 +280,18 @@ impl Conn {
                 self.stats.rtt_ms = self.srtt;
                 if !mseqs.is_empty() {
                     let before = self.rel_queue.len();
-                    self.rel_queue.retain(|p| !mseqs.contains(&p.mseq));
-                    if self.rel_queue.len() != before {
-                        self.queued_bytes = self.rel_queue.iter().map(|p| p.data.len()).sum();
+                    self.rel_queue.retain(|p| {
+                        if mseqs.contains(&p.mseq) {
+                            self.queued_bytes -= p.data.len();
+                            return false;
+                        }
+                        true
+                    });
+                    for _ in self.rel_queue.len()..before {
+                        // Count each fragment once, even if an original and its resend both arrive.
+                        self.cwnd += if self.cwnd < self.ssthresh { 1.0 } else { 1.0 / self.cwnd };
                     }
+                    self.cwnd = self.cwnd.min(WINDOW as f32);
                 }
             }
         }
@@ -278,13 +308,9 @@ impl Conn {
         if mseq.wrapping_sub(self.rel_expect) as usize > WINDOW * 2 {
             return; // far outside the window
         }
-        self.rel_buffer.entry(mseq.wrapping_sub(self.rel_expect)).or_insert((more, data));
-        // Re-key relative to the expected sequence each time it advances.
-        loop {
-            let Some((more, data)) = self.rel_buffer.remove(&0) else { break };
+        self.rel_buffer.entry(mseq).or_insert((more, data));
+        while let Some((more, data)) = self.rel_buffer.remove(&self.rel_expect) {
             self.rel_expect = self.rel_expect.wrapping_add(1);
-            let rest = std::mem::take(&mut self.rel_buffer);
-            self.rel_buffer = rest.into_iter().map(|(k, v)| (k.wrapping_sub(1), v)).collect();
             if self.partial.len() + data.len() > MAX_MESSAGE {
                 self.partial.clear();
                 continue;
@@ -338,6 +364,7 @@ pub struct Host {
     salt_rng: u64,
     lossy: Lossy,
     buf: Vec<u8>,
+    timeout: Duration,
 }
 
 fn salt(state: &mut u64) -> u64 {
@@ -358,6 +385,7 @@ impl Host {
     fn bind(addr: SocketAddr, server: Option<usize>) -> io::Result<Self> {
         let socket = UdpSocket::bind(addr)?;
         socket.set_nonblocking(true)?;
+        os_buffers(&socket);
         let mut seed = seed_now();
         if let Ok(a) = socket.local_addr() {
             seed ^= u64::from(a.port()) << 48;
@@ -372,6 +400,7 @@ impl Host {
             salt_rng: seed,
             lossy: Lossy::default(),
             buf: vec![0u8; 2048],
+            timeout: TIMEOUT,
         })
     }
 
@@ -383,6 +412,16 @@ impl Host {
     /// A client host (bind `0.0.0.0:0` or `127.0.0.1:0`).
     pub fn client(addr: SocketAddr) -> io::Result<Self> {
         Self::bind(addr, None)
+    }
+
+    /// Sets the period of network silence allowed before dropping a peer. `None` restores 10 seconds.
+    pub fn set_timeout(&mut self, timeout: Option<Duration>) {
+        self.timeout = timeout.unwrap_or(TIMEOUT);
+    }
+
+    /// Reliable bytes awaiting an ack, including bytes still waiting to be sent.
+    pub fn queued_reliable_bytes(&self, id: ConnId) -> Option<usize> {
+        Some(self.conns.get(self.ids.get(&id)?)?.queued_bytes)
     }
 
     pub fn set_lossy(&mut self, lossy: Lossy) {
@@ -518,6 +557,7 @@ impl Host {
                 Ok((n, from)) => {
                     let data = self.buf[..n].to_vec();
                     self.on_packet(from, &data, now);
+                    self.ack_if_due(from, now);
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 // Windows reports an ICMP port-unreachable for an earlier send as a recv
@@ -528,7 +568,7 @@ impl Host {
         }
         let mut dead = Vec::new();
         for (addr, c) in &self.conns {
-            if now.saturating_duration_since(c.last_recv) > TIMEOUT {
+            if now.saturating_duration_since(c.last_recv) > self.timeout {
                 dead.push((*addr, if c.state == State::Connecting { "connection timed out" } else { "timed out" }));
             } else if c.queued_bytes > MAX_QUEUED {
                 dead.push((*addr, "send queue overflow"));
@@ -537,6 +577,23 @@ impl Host {
         for (addr, why) in dead {
             self.drop_conn(addr, why, true);
         }
+    }
+
+    /// A bare ack when many packets came in since the last one (see [`ACK_EVERY`]).
+    fn ack_if_due(&mut self, addr: SocketAddr, now: Instant) {
+        let Some(c) = self.conns.get_mut(&addr) else { return };
+        if c.state != State::Connected || c.recv_since_ack < ACK_EVERY {
+            return;
+        }
+        let packet = start_packet(c);
+        let seq = c.next_seq;
+        c.in_flight.insert(seq, (now, Vec::new()));
+        c.next_seq = c.next_seq.wrapping_add(1);
+        c.stats.sent_packets += 1;
+        c.last_send = now;
+        c.need_ack = false;
+        c.recv_since_ack = 0;
+        self.raw_send(addr, &packet);
     }
 
     fn on_packet(&mut self, from: SocketAddr, data: &[u8], now: Instant) {
@@ -626,6 +683,10 @@ impl Host {
         c.stats.recv_packets += 1;
         c.on_ack(ack, bits, now);
         let fresh = c.note_remote(seq);
+        if body.len() > 16 {
+            c.need_ack = true;
+            c.recv_since_ack += 1;
+        }
         if !fresh {
             return;
         }
@@ -713,6 +774,31 @@ impl Host {
     }
 }
 
+/// Asks the OS for bigger socket buffers (best effort; only Windows needs it, where the default
+/// receive buffer is small enough that a burst is dropped while the game is busy).
+#[cfg(windows)]
+fn os_buffers(socket: &UdpSocket) {
+    use std::os::windows::io::AsRawSocket;
+    #[link(name = "ws2_32")]
+    unsafe extern "system" {
+        fn setsockopt(s: usize, level: i32, name: i32, val: *const u8, len: i32) -> i32;
+    }
+    const SOL_SOCKET: i32 = 0xFFFF;
+    const SO_SNDBUF: i32 = 0x1001;
+    const SO_RCVBUF: i32 = 0x1002;
+    let size = RCVBUF as i32;
+    let raw = socket.as_raw_socket() as usize;
+    for opt in [SO_RCVBUF, SO_SNDBUF] {
+        // SAFETY: a valid socket handle and a pointer to a live i32 of the length given.
+        unsafe {
+            setsockopt(raw, SOL_SOCKET, opt, (&raw const size).cast(), 4);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn os_buffers(_socket: &UdpSocket) {}
+
 fn accept_packet(client_salt: u64, server_salt: u64) -> Vec<u8> {
     let mut p = MAGIC.to_vec();
     p.push(K_ACCEPT);
@@ -760,9 +846,10 @@ const HEADER: usize = 5 + 16;
 fn build_packets(c: &mut Conn, now: Instant, out: &mut Vec<Vec<u8>>) {
     let rto = c.rto();
     let mut packet = start_packet(c);
-    let mut carried: Vec<u16> = Vec::new();
+    let mut carried: Vec<u64> = Vec::new();
     let mut resent = 0;
-    let finish = |c: &mut Conn, packet: &mut Vec<u8>, carried: &mut Vec<u16>, out: &mut Vec<Vec<u8>>| {
+    let finish = |c: &mut Conn, packet: &mut Vec<u8>, carried: &mut Vec<u64>, out: &mut Vec<Vec<u8>>| {
+        c.recv_since_ack = 0;
         let seq = c.next_seq;
         c.in_flight.insert(seq, (now, std::mem::take(carried)));
         c.next_seq = c.next_seq.wrapping_add(1);
@@ -772,20 +859,39 @@ fn build_packets(c: &mut Conn, now: Instant, out: &mut Vec<Vec<u8>>) {
         out.push(std::mem::take(packet));
         *packet = start_packet(c);
     };
-    // Reliable: everything unsent or overdue, within the window.
-    let mut taken = 0;
+    // Reliable: what is unsent or overdue, within the sequence span from the oldest unacked and the
+    // congestion window (fragments believed in flight count against it).
+    let head = c.rel_queue.front().map(|p| p.mseq);
+    let mut in_flight = c
+        .rel_queue
+        .iter()
+        .filter(|p| p.sent.is_some_and(|t| now.saturating_duration_since(t) < rto))
+        .count();
+    let overdue = c.rel_queue.iter().any(|p| p.sent.is_some_and(|t| now.saturating_duration_since(t) >= rto));
+    if overdue && now.saturating_duration_since(c.last_loss) >= rto {
+        // A loss round: fragments timed out. Halve the window, once per round trip.
+        c.last_loss = now;
+        c.ssthresh = (c.cwnd / 2.0).max(CWND_MIN);
+        c.cwnd = c.ssthresh;
+    }
+    let limit = c.cwnd as usize;
     for i in 0..c.rel_queue.len() {
-        if taken >= WINDOW {
+        let Some(head) = head else { break };
+        if c.rel_queue[i].mseq - head >= WINDOW as u64 {
             break;
         }
-        taken += 1;
-        let due = match c.rel_queue[i].sent {
+        let was_sent = c.rel_queue[i].sent;
+        let due = match was_sent {
             None => true,
             Some(t) => now.saturating_duration_since(t) >= rto,
         };
         if !due {
             continue;
         }
+        if in_flight >= limit {
+            break;
+        }
+        in_flight += 1;
         let need = 1 + 3 + 3 + c.rel_queue[i].data.len();
         if packet.len() + need > MTU {
             finish(c, &mut packet, &mut carried, out);
@@ -796,7 +902,7 @@ fn build_packets(c: &mut Conn, now: Instant, out: &mut Vec<Vec<u8>>) {
         }
         p.sent = Some(now);
         packet.push(Channel::Reliable as u8);
-        packet.extend_from_slice(&p.mseq.to_le_bytes());
+        packet.extend_from_slice(&(p.mseq as u16).to_le_bytes());
         packet.push(u8::from(p.more));
         write_var(&mut packet, p.data.len());
         packet.extend_from_slice(&p.data);
@@ -1035,5 +1141,37 @@ mod tests {
         }
         assert_eq!(oob.as_deref(), Some(&b"getinfo x"[..]));
         assert!(denied);
+    }
+}
+
+#[cfg(test)]
+mod download_tests {
+    use super::*;
+
+    #[test]
+    fn oldest_unacked_fragment_limits_the_sequence_span() {
+        let now = Instant::now();
+        let mut conn = Conn::new(1, State::Connected, 1, 2, now);
+        conn.cwnd = WINDOW as f32;
+        conn.rel_next = (u16::MAX - 63).into();
+        let oldest = conn.rel_next;
+        for _ in 0..(WINDOW * 3) {
+            conn.queue_reliable(&[0]);
+        }
+
+        let mut packets = Vec::new();
+        let first = conn.next_seq;
+        build_packets(&mut conn, now, &mut packets);
+        // The first packet is lost. Acks for later packets must not open the window past the gap.
+        for seq in first + 1..conn.next_seq {
+            conn.on_ack(seq, 0, now + Duration::from_millis(40));
+        }
+        build_packets(&mut conn, now + Duration::from_millis(41), &mut packets);
+        assert!(conn.rel_queue.front().is_some_and(|p| p.mseq == oldest));
+        assert!(conn.rel_queue.iter().all(|p| p.sent.is_none() || (p.mseq.wrapping_sub(oldest) as usize) < WINDOW));
+
+        conn.on_ack(first, 0, now + Duration::from_millis(80));
+        build_packets(&mut conn, now + Duration::from_millis(81), &mut packets);
+        assert!(conn.rel_queue.iter().any(|p| p.sent.is_some() && p.mseq.wrapping_sub(oldest) as usize >= WINDOW));
     }
 }

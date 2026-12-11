@@ -846,8 +846,8 @@ fn a_crashed_player_rejoining_takes_its_old_place() {
     let b = rig.add("Bob", [110.0, 200.0, 30.0], "");
     rig.until("both joined", |r| r.c(a).phase == Phase::Ready && r.c(b).phase == Phase::Ready);
     let old = rig.c(a).me();
-    // Ann's game vanishes: no more ticks, no goodbye.
-    let crashed = rig.clients.remove(a);
+    // A process crash also stops its UDP worker. Dropping the client sends no goodbye.
+    drop(rig.clients.remove(a));
     let b = b - 1;
     rig.run_for(1800);
     assert!(rig.c(b).world.borrow().players.contains_key(&old), "not timed out yet (10 s)");
@@ -860,7 +860,6 @@ fn a_crashed_player_rejoining_takes_its_old_place() {
         w.players.values().filter(|p| p.name.eq_ignore_ascii_case("ann")).count() == 1 && w.players.values().any(|p| p.name == "ann")
     });
     assert!(t.elapsed() < Duration::from_secs(5), "at once, not after the timeout");
-    drop(crashed);
 }
 
 /// A death with nobody to blame (or long after the last hit) is announced as "died"; with

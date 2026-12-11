@@ -471,6 +471,10 @@ impl Ui {
 
     /// The bottom-right panel: chat (recent lines, or all while typing) and its input line.
     pub fn hud_text(&self, now_ms: u64) -> Option<String> {
+        self.hud_text_with_status(now_ms, None)
+    }
+
+    pub(crate) fn hud_text_with_status(&self, now_ms: u64, status: Option<&str>) -> Option<String> {
         let typing = self.chat_open();
         let lines: Vec<&ChatLine> = self
             .chat
@@ -479,10 +483,13 @@ impl Ui {
             .filter(|l| typing || now_ms.saturating_sub(l.at_ms) < CHAT_FADE_MS)
             .take(CHAT_LINES)
             .collect();
-        if lines.is_empty() && !typing && self.compass.is_empty() {
+        if lines.is_empty() && !typing && self.compass.is_empty() && status.is_none() {
             return None;
         }
         let mut p = Panel::new();
+        if let Some(status) = status {
+            p.row('P', &[(1, "t", status)]);
+        }
         for row in &self.compass {
             p.row('P', &[(1, "#5db6e5", ">"), (3, "d", row)]);
         }

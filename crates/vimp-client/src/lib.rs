@@ -4,6 +4,7 @@
 pub mod bot;
 pub mod capture;
 pub mod client;
+mod transport;
 pub mod combat;
 pub mod game;
 pub mod interp;

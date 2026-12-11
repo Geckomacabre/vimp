@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use vimp_net::{Channel, ConnId, Event, Host};
 use vimp_proto::joincode::{JoinTarget, parse_join};
@@ -24,6 +24,7 @@ use crate::population::{self, PopulationConfig, Role};
 use crate::game::{Game, GameRef, SpawnStatus, Ticket, valid};
 use crate::interp::Buffer;
 use crate::motion::{self, JumpDetector, MotionConfig, RemoteMotion};
+use crate::transport::ClientNet;
 use crate::ui::{Status, Ui, UiAction};
 use crate::world::{ClientWorld, EntityInfo, PlayerInfo, ScriptRequest};
 use crate::look::{AppearanceConfig, LookSender, RemoteLook};
@@ -346,12 +347,16 @@ const GONE_LET_GO_MS: u64 = 3000;
 /// A wreck's copy farther than this (m) from its owner's is put where that is.
 const WRECK_SNAP_M: f32 = 2.0;
 
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
+const DOWNLOAD_FILE_WINDOW: usize = 8;
+
 struct Partial {
     resource: String,
     path: String,
     info: FileInfo,
     data: Vec<u8>,
     done: bool,
+    requested: bool,
 }
 
 pub struct Client {
@@ -360,7 +365,7 @@ pub struct Client {
     pub world: CShared,
     pub ui: Ui,
     scripts: Box<dyn ClientScripts>,
-    net: Option<Host>,
+    net: Option<ClientNet>,
     conn: ConnId,
     pub phase: Phase,
     server: Option<SocketAddr>,
@@ -392,6 +397,7 @@ pub struct Client {
     resources: Vec<ResourceInfo>,
     manifest: [u8; 16],
     downloads: Vec<Partial>,
+    download_progress: Option<Instant>,
     last_send_ms: u64,
     shown_menu: Option<String>,
     shown_hud: Option<String>,
@@ -512,6 +518,7 @@ impl Client {
             resources: Vec::new(),
             manifest: [0; 16],
             downloads: Vec::new(),
+            download_progress: None,
             last_send_ms: 0,
             shown_menu: None,
             shown_hud: None,
@@ -652,9 +659,9 @@ impl Client {
                     return;
                 };
                 self.disconnect("joining another server");
-                match Host::client("0.0.0.0:0".parse().expect("constant")) {
-                    Ok(mut h) => {
-                        h.send_oob(rv, format!("rv lookup {code}").as_bytes());
+                match Host::client("0.0.0.0:0".parse().expect("constant")).and_then(ClientNet::new) {
+                    Ok(h) => {
+                        h.with_host(|h| h.send_oob(rv, format!("rv lookup {code}").as_bytes()));
                         self.net = Some(h);
                         let now = self.now_ms();
                         self.rv_sent_ms = now;
@@ -671,9 +678,9 @@ impl Client {
     pub fn connect(&mut self, addr: SocketAddr) {
         self.disconnect("joining another server");
         let bind = if addr.ip().is_loopback() { "127.0.0.1:0" } else { "0.0.0.0:0" };
-        match Host::client(bind.parse().expect("constant")) {
-            Ok(mut h) => {
-                self.conn = h.connect(addr, Instant::now());
+        match Host::client(bind.parse().expect("constant")).and_then(ClientNet::new) {
+            Ok(h) => {
+                self.conn = h.with_host(|h| h.connect(addr, Instant::now()));
                 self.net = Some(h);
                 self.server = Some(addr);
                 self.phase = Phase::Connecting;
@@ -683,12 +690,14 @@ impl Client {
         }
     }
 
-    fn connect_with(&mut self, mut h: Host, addr: SocketAddr) {
-        for _ in 0..5 {
-            h.send_punch(addr);
-        }
-        self.conn = h.connect(addr, Instant::now());
-        self.net = Some(h);
+    fn connect_with(&mut self, addr: SocketAddr) {
+        let Some(net) = &self.net else { return };
+        self.conn = net.with_host(|h| {
+            for _ in 0..5 {
+                h.send_punch(addr);
+            }
+            h.connect(addr, Instant::now())
+        });
         self.server = Some(addr);
         self.phase = Phase::Connecting;
         self.set_status(format!("connecting to {addr}..."));
@@ -779,17 +788,19 @@ impl Client {
     /// [`vimp_net::Host::parting`]): the server then lets the others know at once instead of after
     /// its timeout. `None` unless connected.
     pub fn parting(&self) -> Option<vimp_net::Parting> {
-        self.net.as_ref()?.parting(self.conn, "game closed")
+        self.net.as_ref()?.with_host(|h| h.parting(self.conn, "game closed"))
     }
 
     /// Leaves the server: scripts stop, replicas go.
     pub fn disconnect(&mut self, reason: &str) {
-        if let Some(mut h) = self.net.take() {
-            if h.is_connected(self.conn) {
-                h.send(self.conn, Channel::Reliable, &ClientMsg::Bye.encode());
-                h.flush(Instant::now());
-                h.disconnect(self.conn, reason);
-            }
+        if let Some(net) = self.net.take() {
+            net.with_host(|h| {
+                if h.is_connected(self.conn) {
+                    h.send(self.conn, Channel::Reliable, &ClientMsg::Bye.encode());
+                    h.flush(Instant::now());
+                    h.disconnect(self.conn, reason);
+                }
+            });
         }
         self.teardown();
         if self.phase != Phase::Idle {
@@ -841,6 +852,7 @@ impl Client {
         self.external.clear();
         self.shared.clear();
         self.downloads.clear();
+        self.download_progress = None;
         self.role = Role::Solo;
         {
             let mut g = self.game.borrow_mut();
@@ -867,8 +879,9 @@ impl Client {
     }
 
     fn send(&mut self, ch: Channel, m: &ClientMsg) {
-        if let Some(h) = self.net.as_mut() {
-            h.send(self.conn, ch, &m.encode());
+        if let Some(net) = &self.net {
+            let data = m.encode();
+            net.with_host(|h| h.send(self.conn, ch, &data));
         }
     }
 
@@ -1361,30 +1374,25 @@ impl Client {
         }
         let t = Instant::now();
         self.draw(now_ms);
-        let t = self.tick_times.part("draw", t);
-        if let Some(h) = self.net.as_mut() {
-            h.flush(Instant::now());
-        }
-        self.tick_times.part("flush", t);
+        self.tick_times.part("draw", t);
         self.tick_times.end(started);
     }
 
     fn pump(&mut self, now_ms: u64) {
-        let Some(mut h) = self.net.take() else { return };
-        h.update(Instant::now());
+        let Some(net) = &self.net else { return };
+        let events: Vec<_> = net.with_host(|h| std::iter::from_fn(|| h.poll()).collect());
         let mut msgs = Vec::new();
         let mut dropped = None;
         let mut connected = false;
         let mut oob = Vec::new();
-        while let Some(ev) = h.poll() {
-            match ev {
+        for event in events {
+            match event {
                 Event::Connected(..) => connected = true,
                 Event::Disconnected(_, r) => dropped = Some(r),
                 Event::Message(_, _, data) => msgs.push(data),
                 Event::Oob(from, data) => oob.push((from, data)),
             }
         }
-        self.net = Some(h);
         for (from, data) in oob {
             self.on_oob(from, &data);
         }
@@ -1419,6 +1427,9 @@ impl Client {
             self.net = None;
             self.teardown();
             self.fail(&format!("connection lost: {r}"));
+        } else if self.download_progress.is_some_and(|last| last.elapsed() > DOWNLOAD_TIMEOUT) {
+            self.disconnect("download stalled");
+            self.fail("resource download stalled (no progress for 60 seconds)");
         }
     }
 
@@ -1428,9 +1439,7 @@ impl Client {
         let code = code.clone();
         match vimp_net::punch::parse_reply(&text) {
             Some(vimp_net::punch::RvReply::Found { host, .. }) => {
-                if let Some(h) = self.net.take() {
-                    self.connect_with(h, host);
-                }
+                self.connect_with(host);
             }
             Some(vimp_net::punch::RvReply::Unknown { .. }) => {
                 self.net = None;
@@ -1456,6 +1465,10 @@ impl Client {
                 self.resources = resources;
                 self.manifest = manifest;
                 self.phase = Phase::Downloading;
+                self.download_progress = Some(Instant::now());
+                if let Some(net) = &self.net {
+                    net.with_host(|h| h.set_timeout(Some(DOWNLOAD_TIMEOUT)));
+                }
                 self.set_status(format!("joining {server_name} as player {player_id}: resources..."));
                 self.start_downloads();
             }
@@ -1469,6 +1482,10 @@ impl Client {
             ServerMsg::FileChunk { resource, path, offset, total, data } => self.on_chunk(&resource, &path, offset, total, data),
             ServerMsg::Ready => {
                 self.phase = Phase::Ready;
+                self.download_progress = None;
+                if let Some(net) = &self.net {
+                    net.with_host(|h| h.set_timeout(None));
+                }
                 let name = self.world.borrow().server_name.clone();
                 self.set_status(format!("playing on {name}"));
                 let loaded = self.loaded_resources();
@@ -1701,12 +1718,17 @@ impl Client {
                     // Fetched like at join; started when complete.
                     self.resources.retain(|r| r.name != info.name);
                     self.resources.push(info.clone());
-                    self.request_files(&info);
+                    self.prepare_files(&info);
+                    self.check_downloads();
                 }
             }
             ServerMsg::ResourceStop { name } => {
                 self.resources.retain(|r| r.name != name);
                 self.scripts.resource_stopped(&self.world, &name);
+                if self.phase == Phase::Ready {
+                    self.downloads.retain(|d| d.resource != name);
+                    self.check_downloads();
+                }
             }
         }
     }
@@ -1722,40 +1744,52 @@ impl Client {
         self.downloads.clear();
         let list = self.resources.clone();
         for r in &list {
-            self.request_files(r);
+            self.prepare_files(r);
         }
         self.check_downloads();
     }
 
-    fn request_files(&mut self, r: &ResourceInfo) {
+    fn prepare_files(&mut self, r: &ResourceInfo) {
         for f in &r.files {
             let cached = self.cache_path(&f.hash).and_then(|p| std::fs::read(p).ok()).filter(|d| file_hash(d) == f.hash);
             let done = cached.is_some();
             self.downloads.retain(|d| !(d.resource == r.name && d.path == f.path));
-            self.downloads.push(Partial { resource: r.name.clone(), path: f.path.clone(), info: f.clone(), data: cached.unwrap_or_default(), done });
-            if !done {
-                self.send(Channel::Reliable, &ClientMsg::RequestFile { resource: r.name.clone(), path: f.path.clone() });
-            }
-        }
-        if self.phase == Phase::Ready {
-            self.check_downloads();
+            self.downloads.push(Partial {
+                resource: r.name.clone(), path: f.path.clone(), info: f.clone(),
+                data: cached.unwrap_or_default(), done, requested: false,
+            });
         }
     }
 
+    fn request_pending_files(&mut self) {
+        let in_flight = self.downloads.iter().filter(|d| d.requested && !d.done).count();
+        let Some(net) = &self.net else { return };
+        net.with_host(|h| {
+            for d in self.downloads.iter_mut().filter(|d| !d.requested && !d.done).take(DOWNLOAD_FILE_WINDOW.saturating_sub(in_flight)) {
+                let msg = ClientMsg::RequestFile { resource: d.resource.clone(), path: d.path.clone() };
+                d.requested = h.send(self.conn, Channel::Reliable, &msg.encode());
+            }
+        });
+    }
+
     fn on_chunk(&mut self, resource: &str, path: &str, offset: u32, total: u32, data: Vec<u8>) {
-        let Some(i) = self.downloads.iter().position(|d| d.resource == resource && d.path == path && !d.done) else { return };
+        let Some(i) = self.downloads.iter().position(|d| d.resource == resource && d.path == path && d.requested && !d.done) else { return };
         if total == 0 && data.is_empty() && self.downloads[i].info.size != 0 {
             self.disconnect("download failed");
             self.fail(&format!("the server could not send {resource}/{path}"));
             return;
         }
         let d = &mut self.downloads[i];
-        if offset as usize != d.data.len() || total != d.info.size {
-            d.data.clear();
+        if offset as usize != d.data.len() || total != d.info.size || data.len() > (total as usize).saturating_sub(d.data.len()) {
+            self.disconnect("download failed");
+            self.fail(&format!("{resource}/{path} arrived with an invalid file chunk"));
             return;
         }
         d.data.extend_from_slice(&data);
-        if d.data.len() >= total as usize {
+        if !data.is_empty() || total == 0 {
+            self.download_progress = Some(Instant::now());
+        }
+        if d.data.len() == total as usize {
             d.done = true;
             if file_hash(&d.data) != d.info.hash {
                 let what = format!("{resource}/{path}");
@@ -1776,9 +1810,14 @@ impl Client {
     }
 
     fn check_downloads(&mut self) {
-        if !self.downloads.iter().all(|d| d.done) {
-            let done = self.downloads.iter().filter(|d| d.done).count();
-            self.status_line = format!("downloading resources {done} / {}", self.downloads.len());
+        let done = self.downloads.iter().filter(|d| d.done).count();
+        if done < self.downloads.len() {
+            self.download_progress.get_or_insert_with(Instant::now);
+            self.request_pending_files();
+            let bytes: u64 = self.downloads.iter().map(|d| d.data.len() as u64).sum();
+            let total: u64 = self.downloads.iter().map(|d| u64::from(d.info.size)).sum();
+            let percent = (bytes * 100).checked_div(total).unwrap_or(0);
+            self.status_line = format!("downloading resources {done} / {} ({percent}%)", self.downloads.len());
             return;
         }
         if self.phase == Phase::Downloading {
@@ -1800,8 +1839,10 @@ impl Client {
                 .collect();
             let manifest = manifest_hash(&infos);
             self.send(Channel::Reliable, &ClientMsg::ResourcesReady { manifest });
+            self.download_progress = Some(Instant::now());
             self.set_status("resources ready; entering...");
         } else if self.phase == Phase::Ready {
+            self.download_progress = None;
             // A resource (re)started while playing.
             let names: Vec<String> = self.downloads.iter().map(|d| d.resource.clone()).collect();
             let mut started = Vec::new();
@@ -2138,10 +2179,12 @@ impl Client {
         let mut packets = vimp_net::fit_unreliable(&states, |c| ClientMsg::EntityStates(c.to_vec()).encode());
         // Sent again every interval: a lost one is made good by the next.
         packets.extend(vimp_net::fit_unreliable(&details, |c| ClientMsg::VehicleDetails(c.to_vec()).encode()));
-        if let Some(h) = self.net.as_mut() {
-            for p in packets {
-                h.send(self.conn, Channel::Unreliable, &p);
-            }
+        if let Some(net) = &self.net {
+            net.with_host(|h| {
+                for p in packets {
+                    h.send(self.conn, Channel::Unreliable, &p);
+                }
+            });
         }
     }
 
@@ -3511,8 +3554,8 @@ impl Client {
     pub fn status(&self) -> Status {
         let w = self.world.borrow();
         let mut players: Vec<(u16, String, u32)> = w.players.iter().map(|(id, p)| (*id, p.name.clone(), 0)).collect();
-        if let Some(h) = self.net.as_ref()
-            && let Some(s) = h.stats(self.conn)
+        if let Some(net) = &self.net
+            && let Some(s) = net.with_host(|h| h.stats(self.conn))
             && let Some(me) = players.iter_mut().find(|p| p.0 == w.me)
         {
             me.2 = s.rtt_ms as u32;
@@ -3524,7 +3567,11 @@ impl Client {
         self.ui.nui_focus = self.scripts.wants_focus();
         let page = self.scripts.page();
         let menu = if self.ui.menu_open() { self.ui.menu_text(&self.status()) } else { page };
-        let hud = self.ui.hud_text(now_ms);
+        let hud = if self.download_progress.is_some() {
+            self.ui.hud_text_with_status(now_ms, Some(&self.status_line))
+        } else {
+            self.ui.hud_text(now_ms)
+        };
         let mut g = self.game.borrow_mut();
         if menu != self.shown_menu {
             g.show_menu(menu.as_deref());
