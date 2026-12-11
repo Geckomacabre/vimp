@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
+use vimp_client::prefetch_resources;
 use vimp_client::stub::StubGame;
 use vimp_client::{Client, ClientConfig, ClientResources, NoClientScripts, Phase};
 use vimp_net::Lossy;
@@ -171,5 +172,55 @@ fn slow_join_survives_a_paused_game_and_reuses_the_hash_cache() {
     eprintln!(
         "cold join with an 11 s game pause: {:?}; cached join: {:?}",
         cold.elapsed, warm.elapsed
+    );
+}
+
+#[test]
+fn launcher_prefetch_caches_files_before_the_game_join() {
+    let root = Fixture::new();
+    let boot = Boot::from_text("endpoint_add_udp \"127.0.0.1:0\"\nensure bigres\n", &root.0);
+    let mut server = vimp_server::boot(&boot, &[]).expect("boots");
+    let target = server.local_addr().to_string();
+    let cache = root.cache();
+    let corrupt = root.0.join("resources/bigres/web/f000.bin");
+    let key = vimp_proto::file_hash(&std::fs::read(corrupt).unwrap())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::write(cache.join(key), "corrupt cache entry").unwrap();
+    let worker = std::thread::spawn(move || {
+        let cfg = ClientConfig {
+            name: "Ann".into(),
+            cache_dir: Some(cache),
+            ..Default::default()
+        };
+        let mut updates = Vec::new();
+        let result = prefetch_resources(cfg, &target, |progress| updates.push(progress), || false);
+        (result, updates)
+    });
+    let start = Instant::now();
+    let mut log = Vec::new();
+    while !worker.is_finished() || !server.world.borrow().players.is_empty() {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "prefetch did not complete and release its player slot"
+        );
+        server.tick(Instant::now());
+        log.extend(server.take_log());
+        assert_eq!(server.world.borrow().active().count(), 0);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let (result, updates) = worker.join().unwrap();
+    let final_progress = result.expect("prefetch completes");
+    assert!(updates.iter().any(|p| p.bytes_done < p.bytes_total));
+    assert_eq!(updates.last(), Some(&final_progress));
+    assert_eq!(final_progress.files_done, FILES + 2);
+    assert_eq!(final_progress.bytes_done, final_progress.bytes_total);
+    assert!(log.iter().any(|line| line.starts_with("connecting: Ann")));
+    assert!(!log.iter().any(|line| line.starts_with("joined:")));
+    assert!(
+        join(&root, false).progress.is_empty(),
+        "the game fetches no files from a warm cache"
     );
 }

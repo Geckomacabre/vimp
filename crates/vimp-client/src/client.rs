@@ -4,9 +4,11 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{self, Write};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use vimp_net::{Channel, ConnId, Event, Host};
@@ -347,7 +349,102 @@ const GONE_LET_GO_MS: u64 = 3000;
 /// A wreck's copy farther than this (m) from its owner's is put where that is.
 const WRECK_SNAP_M: f32 = 2.0;
 
+/// Shared by the launcher and the game plugin, next to vimp.asi.
+pub const RESOURCE_CACHE_DIR: &str = "vimp-cache";
+
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
+// Room resolution and handshake can precede the server's 60-second deferral window.
+const PREFETCH_MANIFEST_TIMEOUT: Duration = Duration::from_secs(85);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ResourceProgress {
+    pub files_done: usize,
+    pub files_total: usize,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+}
+
+impl ResourceProgress {
+    pub fn fraction(self) -> f32 {
+        if self.files_done == self.files_total {
+            1.0
+        } else if self.bytes_total > 0 {
+            // Leave room for hash verification and empty files at the end of the download.
+            (self.bytes_done as f32 / self.bytes_total as f32).min(0.999)
+        } else {
+            self.files_done as f32 / self.files_total as f32
+        }
+    }
+}
+
+#[derive(Default)]
+struct Prefetch {
+    progress: Option<ResourceProgress>,
+    complete: bool,
+}
+
+fn write_cache(path: &Path, data: &[u8]) -> io::Result<()> {
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let temp = path.with_extension(format!("tmp-{}-{}", std::process::id(), NEXT_TEMP.fetch_add(1, Ordering::Relaxed)));
+    let mut file = std::fs::File::create_new(&temp)?;
+    let written = file.write_all(data);
+    drop(file);
+    let result = written.and_then(|()| std::fs::rename(&temp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
+/// Uses the regular join handshake to cache its advertised client files. The temporary
+/// connection closes before acknowledging resource readiness, so no player enters the game.
+pub fn prefetch_resources(
+    cfg: ClientConfig,
+    target: &str,
+    mut report: impl FnMut(ResourceProgress),
+    cancelled: impl Fn() -> bool,
+) -> Result<ResourceProgress, String> {
+    if cfg.cache_dir.is_none() {
+        return Err("a resource cache is required before starting the game".into());
+    }
+    if cancelled() {
+        return Err("resource download cancelled".into());
+    }
+    let game = Rc::new(RefCell::new(crate::stub::StubGame::new(0, [0.0; 3])));
+    let mut client = Client::new(cfg, game, Box::new(NoClientScripts));
+    client.prefetch = Some(Prefetch::default());
+    client.join(target);
+    let start = Instant::now();
+    let mut last = None;
+    loop {
+        if cancelled() {
+            client.disconnect("resource download cancelled");
+            return Err("resource download cancelled".into());
+        }
+        client.tick();
+        if let Phase::Failed(why) = &client.phase {
+            return Err(why.clone());
+        }
+        let state = client.prefetch.as_ref().expect("prefetch client");
+        if let Some(progress) = state.progress {
+            if last != Some(progress) {
+                report(progress);
+                last = Some(progress);
+            }
+            if state.complete {
+                client.disconnect("resource download complete");
+                return Ok(progress);
+            }
+        } else if start.elapsed() >= PREFETCH_MANIFEST_TIMEOUT {
+            client.disconnect("no resource list");
+            return Err("the server did not send its resource list".into());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
 const DOWNLOAD_FILE_WINDOW: usize = 8;
 
 struct Partial {
@@ -398,6 +495,7 @@ pub struct Client {
     manifest: [u8; 16],
     downloads: Vec<Partial>,
     download_progress: Option<Instant>,
+    prefetch: Option<Prefetch>,
     last_send_ms: u64,
     shown_menu: Option<String>,
     shown_hud: Option<String>,
@@ -519,6 +617,7 @@ impl Client {
             manifest: [0; 16],
             downloads: Vec::new(),
             download_progress: None,
+            prefetch: None,
             last_send_ms: 0,
             shown_menu: None,
             shown_hud: None,
@@ -1481,6 +1580,11 @@ impl Client {
             }
             ServerMsg::FileChunk { resource, path, offset, total, data } => self.on_chunk(&resource, &path, offset, total, data),
             ServerMsg::Ready => {
+                if self.prefetch.is_some() {
+                    self.disconnect("unexpected join during resource download");
+                    self.fail("the server started the session before its resources were cached");
+                    return;
+                }
                 self.phase = Phase::Ready;
                 self.download_progress = None;
                 if let Some(net) = &self.net {
@@ -1751,7 +1855,7 @@ impl Client {
 
     fn prepare_files(&mut self, r: &ResourceInfo) {
         for f in &r.files {
-            let cached = self.cache_path(&f.hash).and_then(|p| std::fs::read(p).ok()).filter(|d| file_hash(d) == f.hash);
+            let cached = self.cache_path(&f.hash).and_then(|p| std::fs::read(p).ok()).filter(|d| d.len() == f.size as usize && file_hash(d) == f.hash);
             let done = cached.is_some();
             self.downloads.retain(|d| !(d.resource == r.name && d.path == f.path));
             self.downloads.push(Partial {
@@ -1798,26 +1902,33 @@ impl Client {
                 return;
             }
             let hash = d.info.hash;
-            let data = d.data.clone();
-            if let Some(p) = self.cache_path(&hash) {
-                if let Some(dir) = p.parent() {
-                    let _ = std::fs::create_dir_all(dir);
-                }
-                let _ = std::fs::write(p, data);
+            if let Some(p) = self.cache_path(&hash)
+                && let Err(error) = write_cache(&p, &self.downloads[i].data)
+                && self.prefetch.is_some()
+            {
+                self.disconnect("resource cache write failed");
+                self.fail(&format!("could not cache {resource}/{path} ({})", error.kind()));
+                return;
             }
         }
         self.check_downloads();
     }
 
     fn check_downloads(&mut self) {
-        let done = self.downloads.iter().filter(|d| d.done).count();
-        if done < self.downloads.len() {
+        let progress = ResourceProgress {
+            files_done: self.downloads.iter().filter(|d| d.done).count(),
+            files_total: self.downloads.len(),
+            bytes_done: self.downloads.iter().map(|d| d.data.len() as u64).sum(),
+            bytes_total: self.downloads.iter().map(|d| u64::from(d.info.size)).sum(),
+        };
+        if let Some(prefetch) = &mut self.prefetch {
+            prefetch.progress = Some(progress);
+        }
+        if progress.files_done < progress.files_total {
             self.download_progress.get_or_insert_with(Instant::now);
             self.request_pending_files();
-            let bytes: u64 = self.downloads.iter().map(|d| d.data.len() as u64).sum();
-            let total: u64 = self.downloads.iter().map(|d| u64::from(d.info.size)).sum();
-            let percent = (bytes * 100).checked_div(total).unwrap_or(0);
-            self.status_line = format!("downloading resources {done} / {} ({percent}%)", self.downloads.len());
+            let percent = (100.0 * progress.fraction()) as u32;
+            self.status_line = format!("downloading resources {} / {} ({percent}%)", progress.files_done, progress.files_total);
             return;
         }
         if self.phase == Phase::Downloading {
@@ -1838,6 +1949,15 @@ impl Client {
                 })
                 .collect();
             let manifest = manifest_hash(&infos);
+            if let Some(prefetch) = &mut self.prefetch {
+                if manifest != self.manifest {
+                    self.disconnect("resource manifest mismatch");
+                    self.fail("the downloaded resources do not match the server's manifest");
+                } else {
+                    prefetch.complete = true;
+                }
+                return;
+            }
             self.send(Channel::Reliable, &ClientMsg::ResourcesReady { manifest });
             self.download_progress = Some(Instant::now());
             self.set_status("resources ready; entering...");

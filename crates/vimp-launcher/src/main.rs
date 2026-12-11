@@ -12,11 +12,13 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use eframe::egui::text::{LayoutJob, TextFormat, TextWrapping};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Rect, RichText, Sense, Stroke, StrokeKind, Vec2, pos2, vec2};
+use vimp_client::{ClientConfig, RESOURCE_CACHE_DIR, ResourceProgress, prefetch_resources};
 use vimp_launcher::browser::{Browser, Status, Verdict, key_of, resolve};
 use vimp_launcher::launch::{Console, KEEP_RAM_MAX, LaunchSpec, Mode, Outcome, Running, Said, clean_name, newest_log, parse_line};
 use vimp_launcher::list::{self, Row, SortBy};
@@ -183,6 +185,7 @@ enum Phase {
     /// Asking the server for its status (the join rule waits for it).
     Server,
     Pack,
+    Resources,
     Starting,
     Joining,
     Joined,
@@ -194,9 +197,10 @@ impl Phase {
         match self {
             Phase::Server => 0,
             Phase::Pack => 1,
-            Phase::Starting => 2,
-            Phase::Joining => 3,
-            Phase::Joined => 4,
+            Phase::Resources => 2,
+            Phase::Starting => 3,
+            Phase::Joining => 4,
+            Phase::Joined => 5,
             Phase::Failed(_) => 0,
         }
     }
@@ -205,6 +209,7 @@ impl Phase {
         Some(match s {
             "server" => Phase::Server,
             "pack" => Phase::Pack,
+            "resources" => Phase::Resources,
             "starting" => Phase::Starting,
             "joining" => Phase::Joining,
             "joined" => Phase::Joined,
@@ -230,9 +235,30 @@ struct Connect {
     /// When the server was last asked whether we are in.
     asked: Option<Instant>,
     joined_at: Option<Instant>,
+    resources: Option<ResourceProgress>,
     /// Demo: a fixed step (screenshots), or a made-up progression.
     demo: bool,
     frozen: Option<Phase>,
+}
+
+enum PrefetchEvent {
+    Progress(ResourceProgress),
+    Finished(Result<ResourceProgress, String>),
+}
+
+struct PrefetchJob {
+    events: mpsc::Receiver<PrefetchEvent>,
+    cancel: Arc<AtomicBool>,
+    pack_dir: PathBuf,
+    target: String,
+    password: String,
+    server_name: String,
+}
+
+impl Drop for PrefetchJob {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
 }
 
 /// Demo mode: invented rows, nothing asked, started or saved.
@@ -275,6 +301,7 @@ struct App {
     show_output: bool,
     /// A Connect waiting for the server's status: (target, since).
     pending: Option<(String, Instant)>,
+    prefetch: Option<PrefetchJob>,
     /// The master list being read, when it was last asked for, and why it could not be read.
     master_rx: Option<mpsc::Receiver<Result<Vec<vimp_proto::master::Listed>, String>>>,
     master_read: Option<Instant>,
@@ -435,6 +462,7 @@ impl App {
             toast: None,
             show_output: false,
             pending: None,
+            prefetch: None,
             master_rx: None,
             master_read: None,
             master_error: None,
@@ -780,6 +808,9 @@ impl App {
         if self.pending.is_some() {
             return Some("asking the server first".into());
         }
+        if self.prefetch.is_some() {
+            return Some("downloading resources first".into());
+        }
         if self.upd.busy() {
             return Some("updating the pack: wait a moment".into());
         }
@@ -840,7 +871,7 @@ impl App {
             decision = JoinDecision::Go(Some("the server did not answer the status query; trying to join anyway".into()));
         }
         self.pending = None;
-        let note = match decision {
+        match decision {
             JoinDecision::Refuse(why) => {
                 let advice = match verdict(&status, self.pack.protocol()) {
                     Verdict::Mismatch { server, ours } => format!(" {}", update::mismatch_advice(server, ours, self.latest_protocol())),
@@ -849,15 +880,83 @@ impl App {
                 self.message = Some((format!("{why}{advice}"), RED));
                 return;
             }
-            JoinDecision::Go(note) => note,
-            JoinDecision::Wait => None,
+            JoinDecision::Go(_) => self.start_prefetch(key),
+            JoinDecision::Wait => {}
+        }
+    }
+
+    fn start_prefetch(&mut self, target: String) {
+        self.recheck_pack();
+        if let Some(why) = self.blocked() {
+            self.message = Some((why, RED));
+            return;
+        }
+
+        let pack_dir = self.pack.dir.clone();
+        let script_dir = Path::new(pack::VIMP_ASI).parent().expect("vimp.asi lives in the scripts folder");
+        let cfg = ClientConfig {
+            name: clean_name(&self.settings.name),
+            password: self.password.clone(),
+            default_port: self.settings.port,
+            cache_dir: Some(pack_dir.join(script_dir).join(RESOURCE_CACHE_DIR)),
+            rendezvous: resolve(&self.rendezvous()),
+            ..Default::default()
         };
-        let name = self.browser.get(&key).and_then(|e| e.info()).map(|i| i.hostname.clone()).unwrap_or_default();
-        if self.start(Mode::Join { target: key.clone(), password: self.password.clone() }) {
-            self.settings.add_recent(&key, &name);
+        let (send, events) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::clone(&cancel);
+        let download_target = target.clone();
+        let worker = std::thread::Builder::new().name("vimp-prefetch".into()).spawn(move || {
+            let result = prefetch_resources(cfg, &download_target, |progress| {
+                let _ = send.send(PrefetchEvent::Progress(progress));
+            }, || cancelled.load(Ordering::Relaxed));
+            let _ = send.send(PrefetchEvent::Finished(result));
+        });
+        if let Err(error) = worker {
+            self.message = Some((format!("could not start resource download ({})", error.kind()), RED));
+            return;
+        }
+        let server_name = self.browser.get(&target).and_then(|e| e.info()).map(|i| i.hostname.clone()).unwrap_or_default();
+        self.prefetch = Some(PrefetchJob { events, cancel, pack_dir, target, password: self.password.clone(), server_name });
+        if let Some(connect) = &mut self.connect {
+            connect.reached = Phase::Resources.step();
+        }
+    }
+
+    fn poll_prefetch(&mut self) {
+        let Some(job) = &self.prefetch else { return };
+        let result = loop {
+            match job.events.try_recv() {
+                Ok(PrefetchEvent::Progress(progress)) => {
+                    if let Some(connect) = &mut self.connect {
+                        connect.resources = Some(progress);
+                    }
+                }
+                Ok(PrefetchEvent::Finished(result)) => break result,
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => break Err("the resource download stopped unexpectedly".into()),
+            }
+        };
+        let job = self.prefetch.take().expect("active resource download");
+        let progress = match result {
+            Ok(progress) => progress,
+            Err(error) => {
+                self.message = Some((error, RED));
+                return;
+            }
+        };
+        if let Some(connect) = &mut self.connect {
+            connect.resources = Some(progress);
+        }
+        self.recheck_pack();
+        if self.pack.dir != job.pack_dir {
+            self.message = Some(("the game pack changed during the resource download".into(), RED));
+            return;
+        }
+        if self.start(Mode::Join { target: job.target.clone(), password: job.password.clone() }) {
+            self.settings.add_recent(&job.target, &job.server_name);
             self.changed();
-            let msg = format!("starting the game, joining {}{}", if name.is_empty() { key.clone() } else { format!("{name} ({key})") }, note.map(|n| format!(" ({n})")).unwrap_or_default());
-            self.message = Some((msg, GREEN));
+            self.message = Some(("resources ready; starting the game".into(), GREEN));
         }
     }
 
@@ -1023,7 +1122,7 @@ impl App {
 impl App {
     fn open_connect(&mut self, key: &str) {
         let name = self.row(key).map(|r| r.title()).unwrap_or_else(|| key.to_string());
-        self.connect = Some(Connect { key: key.to_string(), name, opened: Instant::now(), launched: false, reached: 0, asked: None, joined_at: None, demo: self.demo.is_some(), frozen: None });
+        self.connect = Some(Connect { key: key.to_string(), name, opened: Instant::now(), launched: false, reached: 0, asked: None, joined_at: None, resources: None, demo: self.demo.is_some(), frozen: None });
         if self.demo.is_none() {
             self.join(key);
         }
@@ -1061,13 +1160,17 @@ impl App {
             return match t {
                 t if t < 1.4 => Phase::Server,
                 t if t < 2.2 => Phase::Pack,
-                t if t < 5.5 => Phase::Starting,
-                t if t < 9.0 => Phase::Joining,
+                t if t < 5.0 => Phase::Resources,
+                t if t < 7.0 => Phase::Starting,
+                t if t < 10.0 => Phase::Joining,
                 _ => Phase::Joined,
             };
         }
         if self.pending.as_ref().is_some_and(|(k, _)| *k == c.key) {
             return Phase::Server;
+        }
+        if self.prefetch.is_some() {
+            return Phase::Resources;
         }
         if let Some(g) = &self.game {
             if c.joined_at.is_some() {
@@ -1134,13 +1237,21 @@ impl App {
         };
         let output_line = self.game.as_ref().and_then(|g| g.output.iter().rev().find(|l| !l.trim().is_empty()).cloned()).map(|l| self.scrub(&l));
         let ours = self.ours();
+        let resources = if c.demo && reached >= Phase::Resources.step() {
+            let fraction = if reached > Phase::Resources.step() { 1.0 } else if c.frozen.is_some() { 0.62 }
+                else { ((c.opened.elapsed().as_secs_f32() - 2.2) / 2.8).clamp(0.0, 1.0) };
+            Some(ResourceProgress { files_done: (270.0 * fraction) as usize, files_total: 270,
+                bytes_done: (4_000_000.0 * fraction) as u64, bytes_total: 4_000_000 })
+        } else {
+            c.resources
+        };
         let mut cancel = false;
         let screen = ctx.content_rect();
         egui::Area::new(egui::Id::unique("connect-overlay")).order(egui::Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
             let (r, _) = ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
             let p = ui.painter();
             p.rect_filled(r, CornerRadius::ZERO, Color32::from_black_alpha(165));
-            let card = Rect::from_center_size(r.center(), vec2(600.0, 440.0));
+            let card = Rect::from_center_size(r.center(), vec2(600.0, 470.0));
             p.rect_filled(card, CornerRadius::same(4), glass(242));
             // The server's icon and name.
             let tile = Rect::from_min_size(card.min + vec2(32.0, 32.0), Vec2::splat(64.0));
@@ -1155,7 +1266,7 @@ impl App {
             p.text(pos2(tile.right() + 18.0, tile.top() + 4.0), Align2::LEFT_TOP, title, font(15.0), DIM);
             let g = p.layout_job(name_job(&title_name, 24.0, false, card.right() - tile.right() - 50.0, false, TEXT));
             p.galley(pos2(tile.right() + 18.0, tile.top() + 26.0), g, TEXT);
-            let steps = ["Asking the server", "Checking your pack", "Starting the game", "Joining the server"];
+            let steps = ["Asking the server", "Checking your pack", "Loading resources", "Starting the game", "Joining the server"];
             let mut y = tile.bottom() + 46.0;
             for (i, s) in steps.iter().enumerate() {
                 let at = pos2(card.left() + 46.0, y);
@@ -1183,9 +1294,12 @@ impl App {
                 let note = match i {
                     0 if reached == 0 && failed.is_none() => Some("waiting for its status".to_string()),
                     1 if reached >= 1 => Some(format!("protocol {ours}")),
-                    2 if reached == 2 => output_line.clone().or_else(|| Some("play.ps1 is starting the game".into())),
-                    3 if reached == 3 => Some("the game joins once it has loaded".into()),
-                    3 if ph == Phase::Joined => Some("joined".into()),
+                    2 if reached >= 2 => resources.map(|p| {
+                        format!("{} / {} files   {:.0}%", p.files_done, p.files_total, (p.fraction() * 100.0).floor())
+                    }).or_else(|| (failed.is_none()).then(|| "waiting for the file list".into())),
+                    3 if reached == 3 => output_line.clone().or_else(|| Some("play.ps1 is starting the game".into())),
+                    4 if reached == 4 => Some("the game joins once it has loaded".into()),
+                    4 if ph == Phase::Joined => Some("joined".into()),
                     _ => None,
                 };
                 if let Some(n) = note {
@@ -1194,7 +1308,7 @@ impl App {
                 }
                 y += 40.0;
             }
-            let frac = if ph == Phase::Joined { 1.0 } else { (reached as f32 + if failed.is_some() { 0.0 } else { 0.5 }) / 4.0 };
+            let frac = resources.map_or(0.0, ResourceProgress::fraction);
             let bar = Rect::from_min_size(pos2(card.left() + 32.0, y - 4.0), vec2(card.width() - 64.0, 4.0));
             p.rect_filled(bar, CornerRadius::same(2), glass_hi(255));
             p.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * frac.clamp(0.0, 1.0), bar.height())), CornerRadius::same(2), ACCENT);
@@ -1204,7 +1318,7 @@ impl App {
             }
             let label = match (&ph, failed.is_some()) {
                 (_, true) | (Phase::Joined, _) => "Close",
-                (Phase::Server, _) => "Cancel",
+                (Phase::Server | Phase::Resources, _) => "Cancel",
                 _ => "Hide",
             };
             let btn = Rect::from_min_size(pos2(card.right() - 32.0 - 140.0, card.bottom() - 32.0 - 40.0), vec2(140.0, 40.0));
@@ -1215,8 +1329,9 @@ impl App {
             }
         });
         if cancel {
-            if ph == Phase::Server && self.pending.as_ref().is_some_and(|(k, _)| Some(k) == self.connect.as_ref().map(|c| &c.key)) {
+            if matches!(ph, Phase::Server | Phase::Resources) && !c.demo {
                 self.pending = None;
+                self.prefetch = None;
                 self.message = Some(("cancelled".into(), AMBER));
             }
             self.connect = None;
@@ -3208,6 +3323,11 @@ impl eframe::App for App {
         self.sort_menu(&ctx, full);
         self.direct_modal(&ctx);
         self.connect_overlay(&ctx);
+        if ui.input(|i| i.viewport().close_requested()) {
+            self.prefetch = None;
+        } else {
+            self.poll_prefetch();
+        }
         if let Some(from) = self.restart_from.take() {
             // The launcher was replaced: start the new one (same path) and close this one.
             if self.dirty.is_some() {
