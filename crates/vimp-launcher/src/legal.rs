@@ -17,7 +17,7 @@ pub const NOTICES: &[(&str, &str)] = &[
     ),
     (
         "Licence and no warranty",
-        "vimp is free software under the GNU General Public License, version 3 or later: you may share and change it under that licence, and its source comes with it. It comes with no warranty of any kind: use it at your own risk, and keep backups of your saves.",
+        "vimp is free for noncommercial use under the PolyForm Noncommercial License 1.0.0: you may use, share and change it for any noncommercial purpose, but not to make money with it. Its source comes with it. It comes with no warranty of any kind: use it at your own risk, and keep backups of your saves.",
     ),
     (
         "Other people's work",

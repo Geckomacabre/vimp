@@ -6,7 +6,7 @@
 
 Runs on **larp** (the emulator that plays GTA VI's Xbox Series build b99f876b on Windows) as a Script Hook VI plugin
 
-[**⬇️ Download the latest pack**](https://github.com/Geckomacabre/vimp/releases/latest) · GPL-3.0-or-later
+[**⬇️ Download the latest pack**](https://github.com/Geckomacabre/vimp/releases/latest) · free for noncommercial use ([licence](LICENSE))
 
 </div>
 
@@ -91,7 +91,7 @@ These are the other GTA VI PC multiplayer projects listed on [PortWatch](https:/
 | Story co-op | 📝 off by default | ✅ | ❌ | ❌ | ❌ | ✅ |
 | Works with other Script Hook VI plugins (VI Menu and others) | ✅ | Chains other `dxgi.dll` mods | Not stated (a `dxgi.dll` mod of its own) | Kerosene addons | ❌ | ✅ |
 | Bug-report tools | ✅ F9 capture, Send-Logs | ❌ | ❌ | ❌ | ❌ | ❌ |
-| Open source | ✅ GPL-3.0-or-later | Partly (core closed; protocol and relay MIT) | ✅ GPL-3.0 | ✅ | ✅ GPL-3.0 | ✅ |
+| Open source | 📝 source available, noncommercial use only (PolyForm Noncommercial 1.0.0) | Partly (core closed; protocol and relay MIT) | ✅ GPL-3.0 | ✅ | ✅ GPL-3.0 | ✅ |
 | Runs on | larp (Windows) | larp and other Windows runners | larp | VIctory (Linux) | VI-SP | larp |
 
 **Where vimp leads:**
@@ -485,7 +485,13 @@ overlay's side panel:
 
 ## 🙏 Licence and credits
 
-GPL-3.0-or-later. The default resources are original code shaped like FiveM's cfx-server-data resources (MIT), with nothing copied.
+**vimp is free for noncommercial use**, under the [PolyForm Noncommercial License 1.0.0](LICENSE). You may use, share and change it for any noncommercial purpose: playing, hosting, learning, modding. You may not use it to make money, for example by selling it or charging for access to a server that runs it. This paragraph is a summary; the licence text decides.
+
+Contributions are welcome under the same licence: by sending a pull request you agree that your contribution is licensed under it.
+
+Versions published up to commit c4a47fe and release v2026.12.09-c were released under GPL-3.0-or-later, and copies of those versions keep that licence.
+
+Parts made by others keep their own licences and are not covered by vimp's: VI Menu (`vimenu/vimenu.asi`, GPL-3.0) and the projects below. The default resources are original code shaped like FiveM's cfx-server-data resources (MIT), with nothing copied.
 
 **Ideas only, no code copied:**
 - **[RageCoop](https://github.com/RAGECOOP/RAGECOOP-V)** (MIT): the car detail sync design.

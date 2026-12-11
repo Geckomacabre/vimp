@@ -687,7 +687,7 @@ keeps the logs of the last ten sessions. Their Join-Larp also remembers what was
 
 **What we did.**
 - **Legal page** (Settings > Legal notices; text in `vimp_launcher::legal`, written for vimp): an
-  unofficial fan project, no game files, private sessions only, GPL-3.0-or-later and no warranty,
+  unofficial fan project, no game files, private sessions only, its licence and no warranty,
   other projects' work (larp, Script Hook VI, VI Menu, ReVIved-MP's findings) and what data goes where.
 - **Ten sessions of logs** (`launch::prune_logs`, before each start from the launcher): in the
   pack's `home\logs` only the newest 10 `play-*.log` (with a `.err` beside one) and the newest 10

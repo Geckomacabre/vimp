@@ -13,7 +13,8 @@
 //! The tables follow the keys and values of the larp build the packs ship; larp ignores keys and
 //! values it does not know.
 //!
-//! Setting descriptions partly adapted from VI-SP (github.com/elaaabozak/VI-SP, GPL-3.0).
+//! VI-SP (github.com/elaaabozak/VI-SP) showed which of larp's settings to describe; the descriptions
+//! here are vimp's own.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -68,16 +69,16 @@ const fn u(key: &'static str, label: &'static str, help: &'static str, values: &
 pub const OPTIONS: &[Opt] = &[
     p("resolution", "Resolution", "Size of the game's window and of the picture it draws. Higher is sharper but heavier on the graphics card.", &["3840x2160", "3440x1440", "2560x1440", "1920x1080", "1664x936", "1280x720"]),
     p("frame_rate", "Frame-rate cap", "Frames per second the game aims for. Pick one your PC can hold steadily: the game times its frames by it.", &["30", "40", "60"]),
-    p("upscaler", "Upscaler", "What rebuilds the full picture from a smaller one: NVIDIA DLSS, AMD FSR (FSR 4 on cards that have it, else FSR 3.1) or DittoSR (needs its own dittosr folder beside larp.exe, not in the pack). Off uses the game's own, which renders at two thirds of the output size.", &["off", "dlss", "fsr", "dittosr"]),
+    p("upscaler", "Upscaler", "Draws the game below your screen's resolution and scales it up with NVIDIA DLSS, AMD FSR (version 4 where the card supports it, otherwise 3.1) or DittoSR, which needs a dittosr folder next to larp.exe that the pack does not include. Off keeps the game's built-in scaling, drawn at two thirds of the output resolution.", &["off", "dlss", "fsr", "dittosr"]),
     p("upscaler_mode", "Upscaler quality", "Size the game renders at before DLSS, FSR or DittoSR upscales it. Native is the sharpest and heaviest, Quality and Balanced are good compromises, and the Performance modes give the most frames per second with a softer picture.", &["native", "ultra quality", "quality", "balanced", "performance", "ultra performance"]),
-    p("upscaler_sharpening", "Upscaler sharpening", "Extra sharpening after upscaling: FSR's own under FSR, NVIDIA Image Scaling under DLSS (DittoSR uses its own dittosr.ini). Higher makes details crisper but can add halos.", &["off", "0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "1"]),
+    p("upscaler_sharpening", "Upscaler sharpening", "How much the scaled-up picture is sharpened: by FSR with FSR, by NVIDIA Image Scaling with DLSS, and by DittoSR's own dittosr.ini with DittoSR. More shows finer detail but can put bright outlines on edges.", &["off", "0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "1"]),
     p("frame_generation", "Frame generation", "Adds generated pictures between the game's real frames (2x to 4x; FSR and DittoSR add one) for smoother motion, at a little more input delay. Needs DLSS, FSR or DittoSR as the upscaler.", &["off", "2x", "3x", "4x"]),
     p("frame_generator", "Frame generator", "What makes the extra frames: NVIDIA DLSS, AMD FSR, MVFG (larp's own, from the game's motion vectors, on any graphics card) or DittoSR (frame_gen=1 in its ini). Each works with each upscaler.", &["dlss", "fsr", "mvfg", "ditto"]),
     p("reflex", "NVIDIA Reflex", "Lowers the delay between your controls and the screen on NVIDIA cards. Boost also keeps the graphics card at its highest clock (more power used).", &["off", "on", "boost"]),
-    p("texture_detail", "Texture detail", "Loads textures one or two levels less detailed; each level down takes about three quarters off the nearest textures' video memory. Use it if your graphics card runs out of video memory (stutters, textures popping).", &["full", "1 level down", "2 levels down"]),
+    p("texture_detail", "Texture detail", "Uses textures one or two steps below full detail, and each step leaves close-up textures about a quarter of the video memory they used. Pick it when the graphics card runs out of video memory and the game stutters or textures arrive late.", &["full", "1 level down", "2 levels down"]),
     p("exposure", "Brightness (exposure)", "Makes the whole finished picture darker (negative values) or brighter (positive values), in EV steps.", &["-2.0", "-1.5", "-1.0", "-0.75", "-0.5", "-0.25", "0.0", "+0.25", "+0.5", "+0.75", "+1.0", "+1.5", "+2.0"]),
     p("gamma", "Gamma", "Brightness of the dark and middle tones. The game's default is 15.", &["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30"]),
-    p("vignette", "Vignette", "The darkened corners and edges of the picture, also while aiming and driving fast; off removes them (effects that ask for their own still show it). Works on game build 1.0.2.1 only.", SWITCH),
+    p("vignette", "Vignette", "The game's shading of the screen's corners and edges, which deepens while aiming or at speed in a car; off takes it away, though an effect with a shading of its own still shows it. Only on game build 1.0.2.1.", SWITCH),
     p("motion_blur", "Motion blur", "Blurs fast movement for a cinematic look. Turn it off for a sharper picture in motion.", SWITCH),
     p("motion_blur_limit", "Motion blur length", "Longest blur trail allowed; lower gives shorter, subtler blur. The game's default is 16.", &["4", "8", "12", "16", "24", "32"]),
     p("motion_blur_scale", "Motion blur strength", "How strong the motion blur is. The game's default is 1.", &["0.25", "0.5", "0.75", "1", "1.5", "2"]),
@@ -86,7 +87,7 @@ pub const OPTIONS: &[Opt] = &[
     p("sync_interval", "Vertical sync interval", "Screen refreshes per game frame. It only sets the frame rate when the frame-rate cap is off.", &["1", "2", "3", "4"]),
     p("hud_placement", "Minimap placement", "Experimental: where the minimap sits on an ultrawide screen, centered as on a 16:9 screen or at the screen edges.", &["centered", "screen edges"]),
     p("hud_scale", "Minimap size", "Experimental: size of the minimap, anchored at the bottom left of the screen.", &["50%", "75%", "100%", "125%", "150%"]),
-    p("first_person", "First-person view", "Plays from the character's eyes, on foot and in vehicles. larp's F10 menu switches it in game too; works on game build 1.0.2.1 only.", SWITCH),
+    p("first_person", "First-person view", "A first-person camera for walking and driving, which larp's F10 menu can also switch during play. Only on game build 1.0.2.1.", SWITCH),
     p("nvapi_cvv", "NVIDIA memory access (Resizable BAR)", "Lets the processor write straight into video memory on NVIDIA cards with Resizable BAR when Windows cannot do it itself (RTX 20 cards, or Windows 10 and Windows 11 before 24H2). Off unless you need it.", SWITCH),
     p("language", "larp menu language", "Language of larp's own F10 menu, performance overlay and advisor. The game's own language does not change.", &["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR"]),
     // The game's own options. larp's file lists four more (desired_fps, graphics_quality_preset,
@@ -138,8 +139,8 @@ pub const OPTIONS: &[Opt] = &[
     u("pom_quality", "Surface relief quality", "Fake depth on flat surfaces such as bricks and cobblestones (parallax occlusion). Higher is deeper and heavier.", QUALITY),
     u("rt_directional_shadows", "Ray-traced sun shadows", "Sun shadows computed with ray tracing: precise and soft, but heavy.", QUALITY),
     u("rt_local_shadows", "Ray-traced light shadows", "Shadows of lamps and headlights computed with ray tracing: more realistic, but heavy.", QUALITY),
-    u("rt_lod_light_shadows", "Ray-traced distant light shadows", "Ray-traced shadows of distant lights. Off saves work.", SWITCH),
-    u("rt_dynamic_shadows", "Ray-traced moving shadows", "Ray-traced shadows of moving objects such as cars and people. Off saves work.", SWITCH),
+    u("rt_lod_light_shadows", "Ray-traced distant light shadows", "Shadows that far-away lamps cast, traced with rays. Turning it off lightens the graphics card's load.", SWITCH),
+    u("rt_dynamic_shadows", "Ray-traced moving shadows", "Shadows of things in motion, like people and cars, traced with rays. Turning it off lightens the graphics card's load.", SWITCH),
     u("shadow_alpha_shadow_quality", "See-through object shadows", "Quality of shadows cast by fences, foliage and other see-through objects. Higher is finer and heavier.", QUALITY),
     u("shadow_alpha_tinted_shadows", "Coloured glass shadows", "Coloured shadows behind tinted glass.", SWITCH),
     u("shadow_grass_shadows", "Grass shadows", "Quality of the shadows cast by grass. Higher is more detailed and heavier.", QUALITY),
@@ -204,7 +205,7 @@ pub const START_OPTIONS: &[StartOpt] = &[
     StartOpt {
         key: "ds_triggers",
         label: "DualSense adaptive triggers",
-        help: "Passes the game's adaptive trigger effects and trigger rumble to a PlayStation DualSense pad, over USB or Bluetooth.",
+        help: "Gives a PlayStation DualSense controller, on USB or Bluetooth, the game's trigger resistance and trigger vibration.",
         values: &[("0", "Off"), ("1", "On")],
     },
 ];
