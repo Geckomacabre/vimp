@@ -3,7 +3,7 @@ name = "vimp-server"
 description = "vimp server: players, entities, state bags, resources; listen or dedicated"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 
 [dependencies]

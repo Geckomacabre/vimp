@@ -3,7 +3,7 @@ name = "vimp-asi"
 description = "vimp.asi: the vimp client (and listen server) as a Script Hook VI plugin for Larp"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 
 [lib]

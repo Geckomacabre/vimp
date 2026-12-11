@@ -6,7 +6,7 @@
 
 Runs on **larp** (the emulator that plays GTA VI's Xbox Series build b99f876b on Windows) as a Script Hook VI plugin
 
-[**⬇️ Download the latest pack**](https://github.com/Geckomacabre/vimp/releases/latest) · free for noncommercial use ([licence](LICENSE))
+[**⬇️ Download the latest pack**](https://github.com/Geckomacabre/vimp/releases/latest) · free, credit required, not for sale ([licence](LICENSE))
 
 </div>
 
@@ -91,7 +91,7 @@ These are the other GTA VI PC multiplayer projects listed on [PortWatch](https:/
 | Story co-op | 📝 off by default | ✅ | ❌ | ❌ | ❌ | ✅ |
 | Works with other Script Hook VI plugins (VI Menu and others) | ✅ | Chains other `dxgi.dll` mods | Not stated (a `dxgi.dll` mod of its own) | Kerosene addons | ❌ | ✅ |
 | Bug-report tools | ✅ F9 capture, Send-Logs | ❌ | ❌ | ❌ | ❌ | ❌ |
-| Open source | 📝 source available, noncommercial use only (PolyForm Noncommercial 1.0.0) | Partly (core closed; protocol and relay MIT) | ✅ GPL-3.0 | ✅ | ✅ GPL-3.0 | ✅ |
+| Open source | 📝 source available: free, credit required, not for sale ([vimp Licence](LICENSE)) | Partly (core closed; protocol and relay MIT) | ✅ GPL-3.0 | ✅ | ✅ GPL-3.0 | ✅ |
 | Runs on | larp (Windows) | larp and other Windows runners | larp | VIctory (Linux) | VI-SP | larp |
 
 **Where vimp leads:**
@@ -485,9 +485,9 @@ overlay's side panel:
 
 ## 🙏 Licence and credits
 
-**vimp is free for noncommercial use**, under the [PolyForm Noncommercial License 1.0.0](LICENSE). You may use, share and change it for any noncommercial purpose: playing, hosting, learning, modding. You may not use it to make money, for example by selling it or charging for access to a server that runs it. This paragraph is a summary; the licence text decides.
+**vimp is free, and it is not for sale.** Under the [vimp Licence 1.0](LICENSE) you may use it, change it, share it and run servers with it. When you share vimp or a changed version of it, credit Geckomacabre with a link to this repository, and don't present your version as the official one. Nobody may sell vimp or any version of it. Servers may take money, for example donations, subscriptions or perks, but never through gambling for money, loot boxes, selling in-game currency, selling Rockstar's content, brand sponsorships, ads or crypto. Your own resources and scripts are yours. This paragraph is a summary; the licence text decides.
 
-Contributions are welcome under the same licence: by sending a pull request you agree that your contribution is licensed under it.
+Contributions are welcome. By sending a pull request you agree to section 9 of the licence: you keep your copyright, and Geckomacabre may use your contribution in vimp under this licence or a later one.
 
 Versions published up to commit c4a47fe and release v2026.12.09-c were released under GPL-3.0-or-later, and copies of those versions keep that licence.
 

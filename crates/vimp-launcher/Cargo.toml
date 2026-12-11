@@ -3,7 +3,7 @@ name = "vimp-launcher"
 description = "vimp's launcher: a server browser (LAN, favourites, recent, direct connect, codes) that starts the game through the pack's play.ps1"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 
 [dependencies]

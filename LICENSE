@@ -1,84 +1,190 @@
-Required Notice: Copyright Geckomacabre (https://github.com/Geckomacabre/vimp)
+vimp Licence 1.0
 
-The licence below covers vimp's own code and files in this repository. Parts made by others keep
-their own licences and are not covered by it: README.md ("Licence and credits") lists them, among
-them VI Menu (vimenu/vimenu.asi, GPL-3.0).
+Copyright (c) 2026 Geckomacabre (https://github.com/Geckomacabre/vimp). All rights reserved,
+except the rights this licence gives you.
 
-Versions of vimp published before this licence was added (up to commit c4a47fe and release
-v2026.12.09-c) were released under GPL-3.0-or-later; copies of those versions keep that licence.
+In short: vimp is free. You may use it, change it, share it and run servers with it. When you share
+it, you must credit Geckomacabre. Nobody may sell vimp or any version of it. Servers may take money,
+but only in the ways section 6 allows. This summary is not part of the licence: the sections below
+decide.
 
----
 
-# PolyForm Noncommercial License 1.0.0
+1. Words used here
 
-<https://polyformproject.org/licenses/noncommercial/1.0.0>
+"Geckomacabre" means the author of vimp, who owns the GitHub account Geckomacabre.
 
-## Acceptance
+"The software" means vimp: its source code, its programs and the other files in this repository
+and in vimp's releases, and any part of them. It does not include the parts made by others that
+section 12 names.
 
-In order to get any license under these terms, you must agree to them as both strict obligations and conditions to all your licenses.
+"A fork" means a changed copy of the software, or anything that includes the software's code or is
+based on it.
 
-## Copyright License
+"Share" means give anyone a copy, as source code or as programs, by any means: a download, a pack,
+a mod page, a disk.
 
-The licensor grants you a copyright license for the software to do everything you might do with the software that would otherwise infringe the licensor's copyright in it for any permitted purpose.  However, you may only distribute the software according to [Distribution License](#distribution-license) and make changes or new works based on the software according to [Changes and New Works License](#changes-and-new-works-license).
+"A server" means a vimp server, including a game that hosts, together with its resources and
+settings.
 
-## Distribution License
+"Your content" means resources, scripts, maps, mods and other work you make to run with vimp that
+include none of the software's code.
 
-The licensor grants you an additional copyright license to distribute copies of the software.  Your license to distribute covers distributing the software with changes and new works permitted by [Changes and New Works License](#changes-and-new-works-license).
+"Money" means real money or anything with real-money value, such as payments, donations,
+subscriptions, gift cards and cryptocurrency.
 
-## Notices
 
-You must ensure that anyone who gets a copy of any part of the software from you also gets a copy of these terms or the URL for them above, as well as copies of any plain-text lines beginning with `Required Notice:` that the licensor provided with the software.  For example:
+2. What you may do
 
-> Required Notice: Copyright Yoyodyne, Inc. (http://example.com)
+If you follow these terms, Geckomacabre gives you a worldwide, non-exclusive, royalty-free licence,
+which you may not transfer or sublicense, to:
 
-## Changes and New Works License
+  (a) use and run the software, play on servers and host servers;
+  (b) read, study and change the software, and make forks; and
+  (c) share the software and forks free of charge, as sections 3 to 5 say.
 
-The licensor grants you an additional copyright license to make changes and new works based on the software for any permitted purpose.
+Anyone who gets a copy from you gets their own licence from Geckomacabre under these terms, not
+from you. Your licence lasts until it ends under section 10.
 
-## Patent License
 
-The licensor grants you a patent license for the software that covers patent claims the licensor can license, or becomes able to license, that you would infringe by using the software.
+3. Credit
 
-## Noncommercial Purposes
+When you share the software, any part of it, or a fork, you must:
 
-Any noncommercial purpose is a permitted purpose.
+  (a) include this licence, with the copyright line at its top, unchanged;
+  (b) credit Geckomacabre as the author of vimp, with a link to
+      https://github.com/Geckomacabre/vimp, where the people who get it will see it: on its
+      download page or in its README or description, and on its credits or about screen if it has
+      one. If you share programs without source code, also put the credit in a text file next to
+      them; and
+  (c) not remove, hide or change the credit and notices the software already shows, such as the
+      launcher's Legal page.
 
-## Personal Uses
+When you share a fork, you must also say clearly that it is a changed version of vimp.
 
-Personal use for research, experiment, and testing for the benefit of public knowledge, personal study, private entertainment, hobby projects, amateur pursuits, or religious observance, without any anticipated commercial application, is use for a permitted purpose.
+A server that runs the software and sends its resources to its players, as vimp does, does not need
+to add credit of its own, as long as it follows (c).
 
-## Noncommercial Organizations
 
-Use by any charitable organization, educational institution, public research organization, public safety or health organization, environmental protection organization, or government institution is use for a permitted purpose regardless of the source of funding or obligations resulting from the funding.
+4. Forks
 
-## Fair Use
+You may make forks and share them if:
 
-You may have "fair use" rights for the software under the law. These terms do not limit them.
+  (a) you share them free of charge (section 5) and under this licence, without adding terms that
+      take away any right it gives;
+  (b) you give credit as section 3 says; and
+  (c) a fork's name, logo and description do not suggest that it is the original vimp, or that
+      Geckomacabre made, approved or supports it. Saying that it is "based on vimp" is fine.
 
-## No Other Rights
+Your changes in a fork are under this licence too, so others may use and share them under it.
 
-These terms do not allow you to sublicense or transfer any of your licenses to anyone else, or prevent the licensor from granting licenses to anyone else.  These terms do not imply any other licenses.
 
-## Patent Defense
+5. Not for sale
 
-If you make any written claim that the software infringes or contributes to infringement of any patent, your patent license for the software granted under these terms ends immediately. If your company makes such a claim, your patent license ends immediately for work on behalf of your company.
+The software is free, and every fork must be free too. You may not:
 
-## Violations
+  (a) sell, rent or license the software, any part of it or a fork, or take money for a copy, a
+      download, an installer, a key or access to any of them;
+  (b) include the software or a fork in anything you sell, such as a paid pack, mod, bundle or
+      program; or
+  (c) charge players for the software itself, even where section 6 lets a server take money.
 
-The first time you are notified in writing that you have violated any of these terms, or done anything with the software not covered by your licenses, your licenses can nonetheless continue if you come into full compliance with these terms, and take practical steps to correct past violations, within 32 days of receiving notice.  Otherwise, all your licenses end immediately.
+A server running the software or a fork may still take money as section 6 allows. A hosting company
+may charge for the machine, bandwidth and work of running a server, as long as it does not charge
+for the software. Videos and streams of vimp, paid or monetised or not, are allowed: they do not
+sell the software.
 
-## No Liability
 
-***As far as the law allows, the software comes as is, without any warranty or condition, and the licensor will not be liable to you for any damages arising out of these terms or the use or nature of the software, under any kind of legal claim.***
+6. Servers and money
 
-## Definitions
+A server may take money from its players, for example as donations, a subscription, a place in a
+queue or perks, but never by any of these methods:
 
-The **licensor** is the individual or entity offering these terms, and the **software** is the software the licensor makes available under these terms.
+  (1) any way to pay money in and take money or its value back out, including gambling for money of
+      any kind, such as slot machines, blackjack, poker and other casino games;
+  (2) loot boxes, gacha, random draws, sweepstakes or anything else that works by chance, offered
+      for money or for in-game currency;
+  (3) selling in-game currency for money;
+  (4) selling items, vehicles, characters or other content made by Rockstar Games, or selling access
+      to them;
+  (5) running a server for, on behalf of, or in an ongoing business arrangement with another brand
+      or a sponsor, for example as a brand's "official" server;
+  (6) a store, marketplace or other way of collecting content made by other people and selling or
+      licensing it to server owners for money;
+  (7) advertising, promoting, endorsing or sponsoring anyone else, in game on the server or in
+      content made for it; or
+  (8) using, selling or promoting cryptocurrency, NFTs, tokens or other crypto assets.
 
-**You** refers to the individual or entity agreeing to these terms.
+A server's owner is responsible for following the laws that apply to money they take, such as tax,
+consumer protection and the privacy of their players' data.
 
-**Your company** is any legal entity, sole proprietorship, or other kind of organization that you work for, plus all organizations that have control over, are under the control of, or are under common control with that organization.  **Control** means ownership of substantially all the assets of an entity, or the power to direct its management and policies by vote, contract, or otherwise.  Control can be direct or indirect.
 
-**Your licenses** are all the licenses granted to you for the software under these terms.
+7. No endorsement
 
-**Use** means anything you do with the software requiring one of your licenses.
+  (a) Do not present a server, a fork or your content as official vimp, or as approved, sponsored or
+      supported by Geckomacabre.
+  (b) Every website, store page or other public page about a server must clearly name who runs the
+      server, give a working way to contact them, and include a notice like this one:
+      "[SERVER NAME] IS NOT APPROVED, SPONSORED OR ENDORSED BY GECKOMACABRE OR ROCKSTAR GAMES."
+      The server's entry in vimp's server list does not need the notice.
+  (c) A server's owner is responsible for the server: what is on it, the player data it keeps, and
+      following the law.
+
+
+8. Your content
+
+Your content is yours. This licence does not cover it, and you may share, license or sell it as you
+choose, as long as servers that use it follow section 6. Anything you make that includes the
+software's code is a fork, and that part stays under this licence.
+
+
+9. Contributions
+
+If you send a contribution to vimp, such as a pull request, a patch or code in an issue, you agree
+that:
+
+  (a) Geckomacabre may use, change and share it as part of vimp, under this licence or under any
+      later licence Geckomacabre chooses for vimp;
+  (b) you keep the copyright in it; and
+  (c) it is your own work, or you have the right to send it under these terms.
+
+
+10. Breaking these terms
+
+If you break these terms, your licence ends. If Geckomacabre tells you about a break for the first
+time and you fix it within 30 days of being told, your licence comes back as if it had not ended.
+Otherwise it ends for good, unless Geckomacabre gives it back in writing.
+
+Geckomacabre may also remove a server or fork that breaks these terms from vimp's server list and
+the other services vimp runs.
+
+
+11. No warranty, no liability, not affiliated
+
+The software comes as it is, with no warranty or promise of any kind, including that it works, that
+it suits any purpose or that it will keep working after game updates. As far as the law allows,
+Geckomacabre is not liable for any loss or damage from using it, including lost saves, lost data,
+bans or damage to your PC. Servers, forks and content made by others are their makers'
+responsibility, not Geckomacabre's.
+
+vimp is an unofficial fan project. It is not made, approved, sponsored or supported by Rockstar
+Games or Take-Two Interactive. Their names, games and trademarks belong to them, and this licence
+gives no rights in them, in their games or in the games' files.
+
+
+12. Parts made by others; earlier versions
+
+This licence covers vimp's own code and files. Parts made by others keep their own licences and
+are not covered by it: README.md ("Licence and credits") lists them, among them VI Menu
+(vimenu/vimenu.asi, GPL-3.0).
+
+Versions of vimp published before this licence (up to commit c4a47fe and release v2026.12.09-c)
+were released under GPL-3.0-or-later, and copies of those versions keep that licence.
+
+
+13. Everything else
+
+Geckomacabre keeps every right this licence does not give. It gives no right to use the name "vimp",
+vimp's logo or the name Geckomacabre, except to give the credit section 3 asks for and to say
+truthfully that something is based on vimp or runs on it. If a part of this licence cannot be
+enforced, the rest still applies. Geckomacabre may publish later versions of this licence; a copy
+you already have stays under the version it came with, unless you choose to follow a later one.

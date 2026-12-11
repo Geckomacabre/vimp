@@ -3,7 +3,7 @@ name = "vimp-client"
 description = "vimp client core: connection, resources, remote players and entities, UI; the game behind a trait"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 
 [dependencies]

@@ -17,7 +17,7 @@ pub const NOTICES: &[(&str, &str)] = &[
     ),
     (
         "Licence and no warranty",
-        "vimp is free for noncommercial use under the PolyForm Noncommercial License 1.0.0: you may use, share and change it for any noncommercial purpose, but not to make money with it. Its source comes with it. It comes with no warranty of any kind: use it at your own risk, and keep backups of your saves.",
+        "vimp is free under the vimp Licence: you may use, share and change it if you credit Geckomacabre, but nobody may sell vimp or any version of it. Servers may take money only in the ways the licence allows. Its source comes with it. It comes with no warranty of any kind: use it at your own risk, and keep backups of your saves.",
     ),
     (
         "Other people's work",

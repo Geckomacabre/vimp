@@ -3,7 +3,7 @@ name = "vimp-script"
 description = "vimp's Lua 5.4 runtime with FiveM's scripting API surface"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 
 [dependencies]
