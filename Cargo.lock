@@ -2230,6 +2230,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "ureq",
+ "vimp-client",
  "vimp-net",
  "vimp-proto",
  "vimp-server",

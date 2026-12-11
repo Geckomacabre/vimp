@@ -393,7 +393,7 @@ fn run() {
         default_port: ini.num("port", 30120u16),
         send_rate: ini.num("send_rate", 20u32).clamp(5, 60),
         interp_delay_ms: ini.num("interp_delay_ms", 100i64).clamp(0, 1000),
-        cache_dir: Some(dir.join("vimp-cache")),
+        cache_dir: Some(dir.join(vimp_client::RESOURCE_CACHE_DIR)),
         rendezvous,
         motion: motion_config(&ini),
         combat: combat_config(&ini),

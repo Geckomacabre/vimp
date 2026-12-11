@@ -2,7 +2,7 @@
 //! entities and their owners. Scripts (resources) plug in through [`Scripts`].
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -145,6 +145,17 @@ impl Default for ServerConfig {
     }
 }
 
+// Limit both the work per peer in a frame and the backlog competing with gameplay traffic.
+const DOWNLOAD_CHUNKS_PER_TICK: usize = 8;
+const DOWNLOAD_QUEUE_BYTES: usize = 256 * 1024;
+
+struct FileTransfer {
+    resource: String,
+    path: String,
+    data: Option<Vec<u8>>,
+    offset: usize,
+}
+
 pub struct Server {
     pub net: Host,
     pub world: Shared,
@@ -158,6 +169,7 @@ pub struct Server {
     last_snapshot: Instant,
     last_owner_pass: Instant,
     resources: Vec<ResourceInfo>,
+    downloads: HashMap<u16, VecDeque<FileTransfer>>,
     manifest: [u8; 16],
     /// Players waiting on deferrals: (id, since).
     deferred: Vec<(u16, Instant)>,
@@ -205,6 +217,7 @@ impl Server {
             last_snapshot: now,
             last_owner_pass: now,
             resources: Vec::new(),
+            downloads: HashMap::new(),
             manifest: [0; 16],
             deferred: Vec::new(),
             rcon_password: String::new(),
@@ -408,6 +421,7 @@ impl Server {
         self.world_pass(now_ms, elect);
         self.look_pass(now_ms);
         self.flush_out();
+        self.pump_downloads();
         self.net.flush(now);
     }
 
@@ -616,7 +630,11 @@ impl Server {
         let Some(phase) = phase else { return };
         match m {
             ClientMsg::Hello { .. } => {}
-            ClientMsg::RequestFile { resource, path } => self.send_file(id, &resource, &path),
+            ClientMsg::RequestFile { resource, path } => {
+                if matches!(phase, Phase::Downloading | Phase::Active) {
+                    self.request_file(id, resource, path);
+                }
+            }
             ClientMsg::ResourcesReady { manifest } => {
                 if phase != Phase::Downloading {
                     return;
@@ -625,6 +643,7 @@ impl Server {
                     self.print(format!("player {id}: resource hash mismatch: refused"));
                     self.reject(conn, "your resources do not match the server's (hash mismatch); reconnect to download again");
                     self.conn_player.remove(&conn);
+                    self.downloads.remove(&id);
                     self.world.borrow_mut().players.remove(&id);
                     return;
                 }
@@ -1006,6 +1025,7 @@ impl Server {
     }
 
     fn refuse(&mut self, id: u16, reason: &str) {
+        self.downloads.remove(&id);
         let conn = self.world.borrow_mut().players.remove(&id).map(|p| p.conn);
         if let Some(conn) = conn {
             self.print(format!("refused [{id}]: {reason}"));
@@ -1029,22 +1049,54 @@ impl Server {
         self.send_to(id, Channel::Reliable, &msg);
     }
 
-    fn send_file(&mut self, id: u16, resource: &str, path: &str) {
-        let listed = self.resources.iter().any(|r| r.name == resource && r.files.iter().any(|f| f.path == path));
-        let data = if listed { self.scripts.client_file(resource, path) } else { None };
-        let Some(data) = data else {
-            self.send_to(id, Channel::Reliable, &ServerMsg::FileChunk { resource: resource.into(), path: path.into(), offset: 0, total: 0, data: Vec::new() });
-            return;
-        };
-        let total = data.len() as u32;
-        if data.is_empty() {
-            self.send_to(id, Channel::Reliable, &ServerMsg::FileChunk { resource: resource.into(), path: path.into(), offset: 0, total, data });
+    fn request_file(&mut self, id: u16, resource: String, path: String) {
+        if !self.resources.iter().any(|r| r.name == resource && r.files.iter().any(|f| f.path == path)) {
+            self.send_to(id, Channel::Reliable, &ServerMsg::FileChunk { resource, path, offset: 0, total: 0, data: Vec::new() });
             return;
         }
-        for (i, c) in data.chunks(CHUNK).enumerate() {
-            let m = ServerMsg::FileChunk { resource: resource.into(), path: path.into(), offset: (i * CHUNK) as u32, total, data: c.to_vec() };
-            self.send_to(id, Channel::Reliable, &m);
+        let pending = self.downloads.entry(id).or_default();
+        if !pending.iter().any(|f| f.resource == resource && f.path == path) {
+            pending.push_back(FileTransfer { resource, path, data: None, offset: 0 });
         }
+    }
+
+    fn pump_downloads(&mut self) {
+        let world = self.world.borrow();
+        self.downloads.retain(|id, pending| {
+            let Some(player) = world.players.get(id) else { return false };
+            for _ in 0..DOWNLOAD_CHUNKS_PER_TICK {
+                let Some(file) = pending.front_mut() else { break };
+                let Some(queued) = self.net.queued_reliable_bytes(player.conn) else { return false };
+                if queued >= DOWNLOAD_QUEUE_BYTES {
+                    break;
+                }
+                let data = file.data.get_or_insert_with(|| {
+                    // Recheck the advertised list when opening a file queued before a resource stop.
+                    let listed = self.resources.iter().any(|r| r.name == file.resource && r.files.iter().any(|f| f.path == file.path));
+                    if listed {
+                        self.scripts.client_file(&file.resource, &file.path).unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    }
+                });
+                let end = (file.offset + CHUNK).min(data.len());
+                let msg = ServerMsg::FileChunk {
+                    resource: file.resource.clone(),
+                    path: file.path.clone(),
+                    offset: file.offset as u32,
+                    total: data.len() as u32,
+                    data: data[file.offset..end].to_vec(),
+                };
+                if !self.net.send(player.conn, Channel::Reliable, &msg.encode()) {
+                    return false;
+                }
+                file.offset = end;
+                if end == data.len() {
+                    pending.pop_front();
+                }
+            }
+            !pending.is_empty()
+        });
     }
 
     fn activate(&mut self, id: u16) {
@@ -1097,6 +1149,7 @@ impl Server {
     }
 
     fn player_gone(&mut self, id: u16, reason: &str) {
+        self.downloads.remove(&id);
         let p = self.world.borrow().players.get(&id).cloned();
         let Some(p) = p else { return };
         self.deferred.retain(|(d, _)| *d != id);
