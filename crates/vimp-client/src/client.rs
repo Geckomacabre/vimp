@@ -3164,10 +3164,14 @@ impl Client {
                         if target.has(entity_flags::DEAD) {
                             // A body: left where it fell. A wreck: where its owner's is (2026-12-09:
                             // one lay 18 m from it, thrown by its own explosion here), then left be.
-                            if e.kind == EntityKind::Vehicle
-                                && g.entity_pos(entity).is_none_or(|p| dist(p, target.pos) > WRECK_SNAP_M)
-                            {
-                                g.drive_entity(entity, &EntityState { vel: [0.0; 3], ..target }, true);
+                            // Its owner's newest report, not the interpolated target: the dead flag
+                            // comes with the newer sample once halfway, so the target can still be
+                            // short of the wreck (2026-12-11: a copy left 1.1 m short of its owner's).
+                            if e.kind == EntityKind::Vehicle {
+                                let wreck = e.buf.latest().copied().filter(|s| s.has(entity_flags::DEAD)).unwrap_or(target);
+                                if g.entity_pos(entity).is_none_or(|p| dist(p, wreck.pos) > WRECK_SNAP_M) {
+                                    g.drive_entity(entity, &EntityState { vel: [0.0; 3], ..wreck }, true);
+                                }
                             }
                             continue;
                         }
