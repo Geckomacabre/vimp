@@ -454,6 +454,10 @@ struct Partial {
     data: Vec<u8>,
     done: bool,
     requested: bool,
+    /// Asked for again while an earlier request for this path was on its way (a resource restarted
+    /// mid-download): the rest of that earlier transfer, an older version, may still arrive first
+    /// and is let go instead of ending the session.
+    superseded: bool,
 }
 
 pub struct Client {
@@ -494,6 +498,8 @@ pub struct Client {
     resources: Vec<ResourceInfo>,
     manifest: [u8; 16],
     downloads: Vec<Partial>,
+    /// Files of a resource stopped while they were on their way: (resource, path).
+    stopped_downloads: HashSet<(String, String)>,
     download_progress: Option<Instant>,
     prefetch: Option<Prefetch>,
     last_send_ms: u64,
@@ -616,6 +622,7 @@ impl Client {
             resources: Vec::new(),
             manifest: [0; 16],
             downloads: Vec::new(),
+            stopped_downloads: HashSet::new(),
             download_progress: None,
             prefetch: None,
             last_send_ms: 0,
@@ -951,6 +958,7 @@ impl Client {
         self.external.clear();
         self.shared.clear();
         self.downloads.clear();
+        self.stopped_downloads.clear();
         self.download_progress = None;
         self.role = Role::Solo;
         {
@@ -1830,6 +1838,9 @@ impl Client {
                 self.resources.retain(|r| r.name != name);
                 self.scripts.resource_stopped(&self.world, &name);
                 if self.phase == Phase::Ready {
+                    for d in self.downloads.iter().filter(|d| d.resource == name && d.requested && !d.done) {
+                        self.stopped_downloads.insert((d.resource.clone(), d.path.clone()));
+                    }
                     self.downloads.retain(|d| d.resource != name);
                     self.check_downloads();
                 }
@@ -1857,10 +1868,13 @@ impl Client {
         for f in &r.files {
             let cached = self.cache_path(&f.hash).and_then(|p| std::fs::read(p).ok()).filter(|d| d.len() == f.size as usize && file_hash(d) == f.hash);
             let done = cached.is_some();
+            let key = (r.name.clone(), f.path.clone());
+            let on_its_way = self.downloads.iter().any(|d| d.resource == r.name && d.path == f.path && d.requested && !d.done);
+            let superseded = self.stopped_downloads.remove(&key) || on_its_way;
             self.downloads.retain(|d| !(d.resource == r.name && d.path == f.path));
             self.downloads.push(Partial {
                 resource: r.name.clone(), path: f.path.clone(), info: f.clone(),
-                data: cached.unwrap_or_default(), done, requested: false,
+                data: cached.unwrap_or_default(), done, requested: false, superseded: superseded && !done,
             });
         }
     }
@@ -1884,7 +1898,18 @@ impl Client {
             return;
         }
         let d = &mut self.downloads[i];
-        if offset as usize != d.data.len() || total != d.info.size || data.len() > (total as usize).saturating_sub(d.data.len()) {
+        if offset == 0 && total == d.info.size {
+            // A transfer starts (again: the server restarts one asked for twice).
+            d.data.clear();
+        } else if offset as usize != d.data.len() || total != d.info.size {
+            if d.superseded {
+                return; // the rest of the transfer of an older version
+            }
+            self.disconnect("download failed");
+            self.fail(&format!("{resource}/{path} arrived with an invalid file chunk"));
+            return;
+        }
+        if data.len() > (total as usize).saturating_sub(d.data.len()) {
             self.disconnect("download failed");
             self.fail(&format!("{resource}/{path} arrived with an invalid file chunk"));
             return;
@@ -1894,6 +1919,13 @@ impl Client {
             self.download_progress = Some(Instant::now());
         }
         if d.data.len() == total as usize {
+            if file_hash(&d.data) != d.info.hash && d.superseded {
+                // An older version of the same size, sent for the earlier request: the new one
+                // follows (asked for again, see `superseded`).
+                d.superseded = false;
+                d.data.clear();
+                return;
+            }
             d.done = true;
             if file_hash(&d.data) != d.info.hash {
                 let what = format!("{resource}/{path}");
@@ -1975,6 +2007,9 @@ impl Client {
                 self.scripts.resource_started(&self.world, r);
             }
             self.downloads.clear();
+            // The status said "downloading resources" until the next change otherwise.
+            let name = self.world.borrow().server_name.clone();
+            self.set_status(format!("playing on {name}"));
         }
     }
 

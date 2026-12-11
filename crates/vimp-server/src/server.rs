@@ -1055,8 +1055,14 @@ impl Server {
             return;
         }
         let pending = self.downloads.entry(id).or_default();
-        if !pending.iter().any(|f| f.resource == resource && f.path == path) {
-            pending.push_back(FileTransfer { resource, path, data: None, offset: 0 });
+        match pending.iter_mut().find(|f| f.resource == resource && f.path == path) {
+            // Asked for again while on its way (the resource restarted): send it from the start,
+            // as it is now. The client lets the rest of the earlier transfer go.
+            Some(f) => {
+                f.data = None;
+                f.offset = 0;
+            }
+            None => pending.push_back(FileTransfer { resource, path, data: None, offset: 0 }),
         }
     }
 
