@@ -1,5 +1,6 @@
 //! A resource restarted (with a changed client file) while a player is still downloading that
-//! file: the player gets the new file and stays connected.
+//! file: the player gets the new file and stays connected. And a game that stops ticking for
+//! good is timed out by the server, though the connection's own thread could keep it alive.
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -122,3 +123,42 @@ fn restart_twice(second_size: usize) {
     assert_eq!(std::fs::read(&want).unwrap(), v3);
 }
 
+#[test]
+fn a_frozen_game_is_timed_out_by_the_server() {
+    let root = Fixture::new();
+    let boot = Boot::from_text("endpoint_add_udp \"127.0.0.1:0\"\nensure bigres\n", &root.0);
+    let mut server = vimp_server::boot(&boot, &[]).expect("boots");
+    let game = Rc::new(RefCell::new(StubGame::new(PLAYER_MODEL, [0.0; 3])));
+    let cfg = ClientConfig {
+        name: "Ann".into(),
+        cache_dir: Some(root.cache()),
+        game_stall: Duration::from_secs(2),
+        ..Default::default()
+    };
+    let mut client = Client::new(cfg, game.clone(), Box::new(NoClientScripts));
+    client.connect(server.local_addr());
+    let t = Instant::now();
+    while client.phase != Phase::Ready {
+        assert!(t.elapsed() < Duration::from_secs(20), "joined: {:?} / {}", client.phase, client.status_line);
+        server.tick(Instant::now());
+        client.tick();
+        game.borrow_mut().step();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // A long frame (shorter than game_stall): the connection keeps itself alive.
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_millis(1500) {
+        server.tick(Instant::now());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(server.world.borrow().active().count(), 1, "kept through a long frame");
+    // The game hangs for good: game_stall, then the server's 10 s timeout.
+    let t = Instant::now();
+    while server.world.borrow().active().count() > 0 {
+        assert!(t.elapsed() < Duration::from_secs(20), "a hung game was never timed out");
+        server.tick(Instant::now());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(t.elapsed() >= Duration::from_secs(9), "timed out after the stall, not at once");
+    drop(client);
+}

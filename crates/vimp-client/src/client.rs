@@ -88,6 +88,9 @@ pub struct ClientConfig {
     pub cache_dir: Option<PathBuf>,
     /// The rendezvous service for room codes.
     pub rendezvous: Option<SocketAddr>,
+    /// The connection keeps itself alive (acks, heartbeats) through long game frames, up to this
+    /// long without a tick; past it, the server is left to time a frozen game out.
+    pub game_stall: std::time::Duration,
     /// Remote peds further than this many metres from their target are teleported.
     pub snap_distance: f32,
     /// How remote players and replica vehicles move (vimp.ini: remote_motion, jumps,
@@ -126,6 +129,7 @@ impl Default for ClientConfig {
             interp_delay_ms: 100,
             cache_dir: None,
             rendezvous: None,
+            game_stall: GAME_STALL,
             snap_distance: 6.0,
             motion: MotionConfig::default(),
             combat: CombatConfig::default(),
@@ -353,6 +357,9 @@ const WRECK_SNAP_M: f32 = 2.0;
 pub const RESOURCE_CACHE_DIR: &str = "vimp-cache";
 
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
+/// See [`ClientConfig::game_stall`]: longer than any loading pause, short enough that a hung game
+/// leaves the others' screens within a minute or so.
+pub const GAME_STALL: Duration = Duration::from_secs(60);
 // Room resolution and handshake can precede the server's 60-second deferral window.
 const PREFETCH_MANIFEST_TIMEOUT: Duration = Duration::from_secs(85);
 
@@ -765,7 +772,7 @@ impl Client {
                     return;
                 };
                 self.disconnect("joining another server");
-                match Host::client("0.0.0.0:0".parse().expect("constant")).and_then(ClientNet::new) {
+                match Host::client("0.0.0.0:0".parse().expect("constant")).and_then(|h| ClientNet::new(h, self.cfg.game_stall)) {
                     Ok(h) => {
                         h.with_host(|h| h.send_oob(rv, format!("rv lookup {code}").as_bytes()));
                         self.net = Some(h);
@@ -784,7 +791,7 @@ impl Client {
     pub fn connect(&mut self, addr: SocketAddr) {
         self.disconnect("joining another server");
         let bind = if addr.ip().is_loopback() { "127.0.0.1:0" } else { "0.0.0.0:0" };
-        match Host::client(bind.parse().expect("constant")).and_then(ClientNet::new) {
+        match Host::client(bind.parse().expect("constant")).and_then(|h| ClientNet::new(h, self.cfg.game_stall)) {
             Ok(h) => {
                 self.conn = h.with_host(|h| h.connect(addr, Instant::now()));
                 self.net = Some(h);
